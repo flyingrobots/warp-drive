@@ -5,8 +5,9 @@
 Usage: file_lease.py FILE
 
 Takes leases on FILE and has a second process open it. Prints one line for
-each thing found, as "name: value". Run by staging_programs.rs, because the
-workspace forbids unsafe Rust and no dependency wraps F_SETLEASE.
+each thing found, as "name: value". Run by staging_programs.rs and
+speculation_scope.rs, because the workspace forbids unsafe Rust and no
+dependency wraps F_SETLEASE.
 
 Linux only. It ends itself after ten seconds.
 """
@@ -46,7 +47,8 @@ def main(path):
     signal.signal(signal.SIGIO, lambda *_: breaks.append(True))
 
     holder = os.open(path, os.O_RDWR)
-    print("write lease:", take_lease(holder, fcntl.F_WRLCK))
+    asked = take_lease(holder, fcntl.F_WRLCK)
+    print("write lease:", asked)
     competitor = subprocess.run(
         [sys.executable, "-c", COMPETITOR, path],
         capture_output=True,
@@ -59,7 +61,8 @@ def main(path):
     while not breaks and time.monotonic() < deadline:
         time.sleep(0.01)
     print("holder told:", "yes" if breaks else "no")
-    fcntl.fcntl(holder, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+    if asked == "granted":
+        fcntl.fcntl(holder, fcntl.F_SETLEASE, fcntl.F_UNLCK)
     os.close(holder)
 
     writer = os.open(path, os.O_RDWR)
