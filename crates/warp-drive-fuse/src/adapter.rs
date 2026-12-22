@@ -765,62 +765,52 @@ impl FuseAdapter {
                 OpenRefusal::WouldTruncateShared | OpenRefusal::CutShort => Errno::ESTALE,
                 OpenRefusal::Unavailable => table_unavailable(Unavailable),
             })?;
-        let opened = self.open_file(ino, flags);
-        match opened {
-            Ok((NO_SESSION, _)) => {}
-            Ok((handle, _)) => staging
-                .nodes
-                .writes_through(number.0, handle.0)
-                .map_err(table_unavailable)?,
-            Err(_) => {
+        match self.open_file(ino, flags) {
+            Ok((NO_SESSION, replied)) => {
+                let handle = staging.nodes.name_reader().map_err(table_unavailable)?;
+                Ok((FileHandle(handle), replied))
+            }
+            Ok((handle, replied)) => {
+                staging
+                    .nodes
+                    .writes_through(number.0, handle.0)
+                    .map_err(table_unavailable)?;
+                Ok((handle, replied))
+            }
+            Err(errno) => {
                 staging
                     .nodes
                     .release(number.0, NO_SESSION.0)
                     .map_err(table_unavailable)?;
+                Err(errno)
             }
         }
-        opened
     }
 
     /// Forget an open of the node `number`: its write session, its place in
-    /// the node's count, the `flock()` lock `owner` held through it and,
-    /// when it was the node's last open, every lock taken through the node.
+    /// the node's count, and every lock taken through it.
     ///
     /// The kernel names no owner for an open file description lock when its
-    /// open goes away. Releasing by node is what keeps one from outliving
-    /// everything that could release it.
+    /// open goes away, so its locks are found by its handle. A process that
+    /// closed the open has given up its `fcntl()` locks by then, in `flush`.
     ///
     /// # Errors
     ///
     /// Returns `EIO` when a table cannot be used.
-    fn release_node(
-        &self,
-        number: INodeNo,
-        handle: FileHandle,
-        owner: Option<LockOwner>,
-    ) -> Result<(), Errno> {
+    fn release_node(&self, number: INodeNo, handle: FileHandle) -> Result<(), Errno> {
         let ino = self.file_of(number)?;
         drop(self.release_session(ino, handle));
         let Some(staging) = &self.staging else {
             return Ok(());
         };
-        if let Some(owner) = owner {
-            staging
-                .locks
-                .release(ino, owner.0, 0, u64::MAX)
-                .map_err(table_unavailable)?;
-        }
-        let still_open = staging
+        staging
+            .locks
+            .release_through(ino, handle.0)
+            .map_err(table_unavailable)?;
+        staging
             .nodes
             .release(number.0, handle.0)
-            .map_err(table_unavailable)?;
-        if !still_open {
-            staging
-                .locks
-                .release_through(ino, number.0)
-                .map_err(table_unavailable)?;
-        }
-        Ok(())
+            .map_err(table_unavailable)
     }
 
     /// Take or give up a lock on the file of the node `number`, as a
@@ -845,7 +835,7 @@ impl FuseAdapter {
         let Some(staging) = &self.staging else {
             return Err(UNSUPPORTED);
         };
-        let Some(wanted) = asked.wanted(number)? else {
+        let Some(wanted) = asked.wanted()? else {
             return staging
                 .locks
                 .release(ino, asked.owner, asked.start, asked.end)
@@ -881,7 +871,7 @@ impl FuseAdapter {
         let Some(staging) = &self.staging else {
             return Err(UNSUPPORTED);
         };
-        let Some(wanted) = asked.wanted(number)? else {
+        let Some(wanted) = asked.wanted()? else {
             return Ok(None);
         };
         staging
@@ -908,6 +898,8 @@ impl FuseAdapter {
 #[derive(Debug, Clone, Copy)]
 struct AskedLock {
     owner: u64,
+    /// The open it was asked through.
+    handle: u64,
     pid: u32,
     start: u64,
     end: u64,
@@ -916,13 +908,13 @@ struct AskedLock {
 }
 
 impl AskedLock {
-    /// The lock asked for through the node `number`, or `None` when the
+    /// The lock asked for, or `None` when the
     /// request gives one up.
     ///
     /// # Errors
     ///
     /// Returns `EINVAL` for a type that does not exist.
-    fn wanted(self, number: INodeNo) -> Result<Option<HeldLock>, Errno> {
+    fn wanted(self) -> Result<Option<HeldLock>, Errno> {
         let kind = if self.raw_type == lock_type(libc::F_UNLCK) {
             return Ok(None);
         } else if self.raw_type == lock_type(libc::F_RDLCK) {
@@ -938,7 +930,7 @@ impl AskedLock {
             kind,
             pid: self.pid,
             owner: self.owner,
-            node: number.0,
+            handle: self.handle,
         }))
     }
 }
@@ -1308,7 +1300,7 @@ impl fuser::Filesystem for FuseAdapter {
     ///
     /// A handle with a write session gives it up here, and whatever the
     /// session staged is discarded: nothing keeps bytes past `release` yet.
-    /// Every other handle is `FileHandle(0)` and holds nothing to release.
+    /// Every other handle holds no session. Locks taken through one end with it.
     /// The kernel ignores the reply, so it is always success. A failure to
     /// release was logged.
     fn release(
@@ -1317,11 +1309,11 @@ impl fuser::Filesystem for FuseAdapter {
         ino: INodeNo,
         fh: FileHandle,
         _flags: OpenFlags,
-        lock_owner: Option<LockOwner>,
+        _lock_owner: Option<LockOwner>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        if let Err(errno) = self.release_node(ino, fh, lock_owner) {
+        if let Err(errno) = self.release_node(ino, fh) {
             tracing::error!(node = ino.0, errno = errno.code(), "release failed");
         }
         reply.ok();
@@ -1333,7 +1325,7 @@ impl fuser::Filesystem for FuseAdapter {
         &self,
         _req: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         lock_owner: LockOwner,
         start: u64,
         end: u64,
@@ -1343,6 +1335,7 @@ impl fuser::Filesystem for FuseAdapter {
     ) {
         let asked = AskedLock {
             owner: lock_owner.0,
+            handle: fh.0,
             pid,
             start,
             end,
@@ -1368,7 +1361,7 @@ impl fuser::Filesystem for FuseAdapter {
         &self,
         _req: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         lock_owner: LockOwner,
         start: u64,
         end: u64,
@@ -1379,6 +1372,7 @@ impl fuser::Filesystem for FuseAdapter {
     ) {
         let asked = AskedLock {
             owner: lock_owner.0,
+            handle: fh.0,
             pid,
             start,
             end,

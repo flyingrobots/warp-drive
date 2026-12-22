@@ -46,8 +46,8 @@ pub(crate) struct HeldLock {
     /// Who holds it, as the kernel names owners: one open for `flock()`, and
     /// one process for `fcntl()`.
     pub(crate) owner: u64,
-    /// The kernel node it was taken through.
-    pub(crate) node: u64,
+    /// The handle of the open it was taken through.
+    pub(crate) handle: u64,
 }
 
 impl HeldLock {
@@ -138,16 +138,16 @@ impl Locks {
         Ok(())
     }
 
-    /// Take away every lock on `file` that was taken through the node
-    /// `node`, whoever holds it.
+    /// Take away every lock on `file` that was taken through the open
+    /// `handle`, whoever holds it.
     ///
     /// # Errors
     ///
     /// Returns [`Unavailable`] when the table cannot be used.
-    pub(crate) fn release_through(&self, file: Ino, node: u64) -> Result<(), Unavailable> {
+    pub(crate) fn release_through(&self, file: Ino, handle: u64) -> Result<(), Unavailable> {
         let mut held = self.lock()?;
         if let Some(locks) = held.get_mut(&file) {
-            locks.retain(|lock| lock.node != node);
+            locks.retain(|lock| lock.handle != handle);
             if locks.is_empty() {
                 held.remove(&file);
             }
@@ -201,12 +201,12 @@ mod tests {
             kind,
             pid: 100,
             owner,
-            node: owner,
+            handle: owner,
         }
     }
 
     #[test]
-    fn the_last_open_of_a_node_takes_only_the_locks_taken_through_it() -> Result<(), Unavailable> {
+    fn an_open_that_ends_takes_only_the_locks_taken_through_it() -> Result<(), Unavailable> {
         let locks = Locks::new();
         let (first, second) = (
             lock(1, (0, 9), LockKind::Exclusive),
@@ -215,7 +215,7 @@ mod tests {
         assert_eq!(locks.take(README, first)?, Ok(()));
         assert_eq!(locks.take(README, second)?, Ok(()));
 
-        locks.release_through(README, first.node)?;
+        locks.release_through(README, first.handle)?;
 
         assert_eq!(
             locks.conflict(README, &lock(3, ALL, LockKind::Shared))?,

@@ -31,6 +31,10 @@ use crate::staging::Unavailable;
 /// tree assigns, so a number names a node or a tree inode and never both.
 const FIRST_NODE: u64 = 1 << 48;
 
+/// The first handle given to an open with no write session. Write sessions
+/// count their handles from one, so a handle names one open and never two.
+const FIRST_READER: u64 = 1 << 63;
+
 /// What the kernel holds of one node.
 #[derive(Debug)]
 struct Node {
@@ -70,6 +74,7 @@ pub(crate) struct Nodes {
 #[derive(Debug)]
 struct Table {
     next: u64,
+    next_reader: u64,
     known: HashMap<u64, Node>,
 }
 
@@ -79,6 +84,7 @@ impl Nodes {
         Self {
             table: Mutex::new(Table {
                 next: FIRST_NODE,
+                next_reader: FIRST_READER,
                 known: HashMap::new(),
             }),
         }
@@ -175,22 +181,32 @@ impl Nodes {
         Ok(())
     }
 
-    /// An open of `number` with the handle `handle` was released. Says
-    /// whether another open of it is left.
+    /// A handle for an open that has no write session, never given before.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Unavailable`] when the table cannot be used or has given
+    /// out every handle.
+    pub(crate) fn name_reader(&self) -> Result<u64, Unavailable> {
+        let mut table = self.lock()?;
+        let handle = table.next_reader;
+        table.next_reader = handle.checked_add(1).ok_or(Unavailable)?;
+        Ok(handle)
+    }
+
+    /// An open of `number` with the handle `handle` was released.
     ///
     /// # Errors
     ///
     /// Returns [`Unavailable`] when the table cannot be used.
-    pub(crate) fn release(&self, number: u64, handle: u64) -> Result<bool, Unavailable> {
+    pub(crate) fn release(&self, number: u64, handle: u64) -> Result<(), Unavailable> {
         let mut table = self.lock()?;
-        let mut still_open = false;
         if let Some(node) = table.known.get_mut(&number) {
             node.opens = node.opens.saturating_sub(1);
-            still_open = node.opens > 0;
             node.writers.retain(|&writer| writer != handle);
         }
         table.drop_if_unused(number);
-        Ok(still_open)
+        Ok(())
     }
 
     /// The length to tell the kernel for `number`, when the open it asks

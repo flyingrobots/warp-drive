@@ -392,11 +392,19 @@ fn vim_notices<T>(
         while !ready.exists() && !asked.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
-        let changed = change();
+        // Vim is let go either way, so that the scope can end.
+        let changed = if ready.exists() {
+            change()
+        } else {
+            Err("Vim did not say within ten seconds that it had read the file".to_owned())
+        };
         fs::write(&go, b"").map_err(|e| format!("go: {e}"))?;
         let finished = asked.join().map_err(|_| "the Vim thread panicked")??;
+        let Some(finished) = finished else {
+            return Ok(None);
+        };
         drop(changed?);
-        Ok(finished.map(|output| !output.status.success()))
+        Ok(Some(!finished.status.success()))
     })
 }
 
@@ -599,6 +607,48 @@ fn a_range_lock_of_an_open_excludes_only_its_range_and_ends_with_the_open() -> R
     drop(holder);
 
     assert_eq!(once_closed(&Ok(()), || take(&asking, 0, 100)), Ok(()));
+    Ok(())
+}
+
+/// A lock of an open file description ends with that open, also when another
+/// open shares its node. The kernel names no owner when such an open goes
+/// away, so the mount ends what was taken through the open's own handle.
+#[test]
+fn a_range_lock_ends_with_its_open_though_another_open_shares_the_node() -> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let holder = File::open(path_of(&guard, README)).map_err(|e| format!("open: {e}"))?;
+    let beside = open_to_write(&descriptor_path(&holder))?;
+    let other = open_to_write(&path_of(&guard, README))?;
+    let take = |file: &File, kind: libc::c_int, start| {
+        let range = libc::flock {
+            l_type: kind as libc::c_short,
+            l_whence: libc::SEEK_SET as libc::c_short,
+            l_start: start,
+            l_len: 10,
+            l_pid: 0,
+        };
+        fcntl(file, FcntlArg::F_OFD_SETLK(&range)).map(drop)
+    };
+
+    assert_eq!(take(&holder, libc::F_RDLCK, 0), Ok(()));
+    assert_eq!(take(&beside, libc::F_WRLCK, 50), Ok(()));
+    assert_eq!(
+        take(&other, libc::F_WRLCK, 0),
+        Err(nix::errno::Errno::EAGAIN)
+    );
+    drop(holder);
+
+    assert_eq!(
+        once_closed(&Ok(()), || take(&other, libc::F_WRLCK, 0)),
+        Ok(())
+    );
+    assert_eq!(
+        take(&other, libc::F_WRLCK, 50),
+        Err(nix::errno::Errno::EAGAIN),
+        "the open that is left keeps its own lock"
+    );
     Ok(())
 }
 
@@ -878,6 +928,11 @@ fn a_mount_keeps_few_nodes_however_often_a_file_is_opened() -> Result<(), String
     };
     let path = path_of(&guard, README);
     let nodes = || counted(&guard, "kernel_node_count");
+    // A process another test is starting keeps closed files open a moment.
+    let settled = || {
+        once_closed(&Ok(true), || nodes().map(|count| count <= FEW_NODES))?;
+        nodes()
+    };
 
     let at_first = nodes()?;
     for _ in 0..2_000 {
@@ -885,14 +940,14 @@ fn a_mount_keeps_few_nodes_however_often_a_file_is_opened() -> Result<(), String
         fs::metadata(&path).map_err(|e| format!("stat: {e}"))?;
     }
     let lookups = counted(&guard, "lookup_count")?;
-    let after_cycles = nodes()?;
+    let after_cycles = settled()?;
     let mut open = Vec::new();
     for _ in 0..HELD {
         open.push(open_to_write(&path)?);
     }
     let while_open = nodes()?;
     drop(open);
-    let after_close = nodes()?;
+    let after_close = settled()?;
 
     println!(
         "NODES: {at_first} at first, {after_cycles} after {lookups} lookups, {while_open} with \

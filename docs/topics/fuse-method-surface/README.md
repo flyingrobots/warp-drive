@@ -136,7 +136,7 @@ A session holds at most 16 MiB, `SESSION_BYTE_LIMIT` in `crates/warp-drive-fuse/
 | `open` for writing, on a content file | Granted, with direct I/O and a new write session. With `O_TRUNC` the session starts staged and empty |
 | `open` for writing, on a diagnostic file | `EACCES`. The kernel gives it to an ordinary user, because the file carries no write bit. Root passes that check and the mount gives the same errno |
 | `open` for writing, on a directory | `EISDIR`, from the kernel |
-| `open` for reading | Granted, with direct I/O and handle 0. No session |
+| `open` for reading | Granted, with direct I/O and a handle of its own. No session |
 | `open` for reading with `O_TRUNC` | `EOPNOTSUPP`. A read-only open has no session to stage the truncation on |
 | `read` that names a lock owner, through a handle with a session | What the session holds |
 | Every other `read` | The file's saved bytes |
@@ -147,7 +147,7 @@ A session holds at most 16 MiB, `SESSION_BYTE_LIMIT` in `crates/warp-drive-fuse/
 | Every other `setattr`, `truncate()` on a path included | `EOPNOTSUPP`, as on a writable mount |
 | `flush` or `fsync`, on a staged handle | `EIO`. Nothing is saved, and the session keeps what it holds |
 | `flush` or `fsync`, on a clean handle or one with no session | Success |
-| `release` | The handle's session is discarded with whatever it staged, and so is the `flock()` lock of the open |
+| `release` | The handle's session is discarded with whatever it staged, and so is every lock taken through the open |
 | `flock()` and `fcntl()` locks | Kept by the mount, for the file. `EAGAIN` when another owner's lock excludes the one asked for, and `ENOLCK` when the caller asked to wait for it. See [Locks](#locks) |
 | `forget` | The mount drops the node once no open of it is left |
 | `open` with `O_TRUNC` of a node that is open already | `ESTALE`. A path is then looked up again and gets a node of its own, so only an open through `/proc/PID/fd` or `/dev/stdout` sees the error |
@@ -185,7 +185,7 @@ Two things differ from an ordinary Linux filesystem.
 - **A caller that would have to wait is refused**, with `ENOLCK`. That includes `flock FILE COMMAND` without `-n`, and `flock -w`. The mount could hold the reply until the lock comes free. A process waiting for that reply could not then be interrupted, because `fuser` answers the kernel's `FUSE_INTERRUPT` with `ENOSYS`. A lock that is free is given at once, whether or not the caller would have waited.
 - **`flock()` and `fcntl()` locks exclude each other.** On Linux they are independent. `fuser` reads the flag that tells them apart and does not pass it on. The mount errs toward refusing.
 
-A lock of an open file description (`F_OFD_SETLK`) ends when its node has no open left, because the kernel names no owner for it when the open goes away. If the node is shared, that is when the last of its opens is closed.
+A `flock()` lock and a lock of an open file description (`F_OFD_SETLK`) end with their open, also when another open shares its node. The kernel names no owner for the second when its open goes away. The mount gives every open a handle of its own and ends what was taken through it.
 
 ### What real programs do
 
