@@ -3,7 +3,7 @@
 
 # Write path - consume Echo's file-aperture contract
 
-Status: ACCEPTED with amendments (2026-12-21). The owner approved the direction, required five changes to this record, and ruled on the Echo contract questions it raised. "Rulings" lists all of them. That revision added three rules of its own, on the operation ID, on `close()` and on the stale-save errno. The owner ruled on those three on 2026-12-22, in [#39](https://github.com/flyingrobots/warp-drive/issues/39#issuecomment-7948640263), and this revision applies that ruling. No rule in this record is waiting on the owner.
+Status: ACCEPTED with amendments (2026-12-21). The owner approved the direction, required five changes to this record, and ruled on the Echo contract questions it raised. "Rulings" lists all of them. That revision added three rules of its own, on the operation ID, on `close()` and on the stale-save errno. The owner ruled on those three on 2026-12-22, in [#39](https://github.com/flyingrobots/warp-drive/issues/39#issuecomment-7948640263). Applying that ruling left four rules for this record to choose, and the owner ruled on those four the same day, in [#41](https://github.com/flyingrobots/warp-drive/issues/41#issuecomment-7949944702): three approved and one amended. This revision applies that second ruling. Two rules here are this record's own and are listed under "Choices made here". One question waits on the owner, and it is in Echo: flyingrobots/echo#1756.
 
 Tracking issues: [#20](https://github.com/flyingrobots/warp-drive/issues/20) (G4a) and [#21](https://github.com/flyingrobots/warp-drive/issues/21) (G4b).
 
@@ -52,6 +52,19 @@ Each row of the second table is part of the owner's ruling of 2026-12-22 on the 
 | An acceptance probe covers an early truncation flush that succeeds, a competing writer that then commits, and a final implicit close on the stale basis. It characterizes the shell's actual exit status and proves the refused proposal is recoverable. | [Early flushes](#early-flushes) |
 | Recoverability remains a prerequisite for production readiness. Keep is a candidate for retaining refused proposals. No hard dependency on it is introduced yet. | [Recovery](#recovery) |
 | A stale-basis refusal returns `ESTALE`. The receipt keeps the specific Echo obstruction. Other errno values are reserved for their own failure classes. | [Decisions](#decisions) |
+
+Each row of the third table is part of the owner's second ruling of 2026-12-22. It answered four rules the previous revision of this record had chosen for itself, split the admission task, and reviewed the operation-ID rules Echo had merged. It is quoted in full in [#41](https://github.com/flyingrobots/warp-drive/issues/41#issuecomment-7949944702).
+
+| Ruling | Applied in |
+| --- | --- |
+| A stale basis permanently ends write eligibility on its handle. That rule is not generalized to every obstruction until each kind's semantics are established. Terminal obstructions are told apart from retryable ones. | [Clean and staged handles](#clean-and-staged-handles), [Not settled](#not-settled) |
+| An uncertain handle accepts no new change. It is frozen until its outcome is reconciled. | [Close](#close) |
+| A truncation by path stays refused, for G4a. | [Clean and staged handles](#clean-and-staged-handles) |
+| An infrastructure failure and an indeterminate settlement return `EIO`. The receipt keeps the two apart. | [Decisions](#decisions), [Receipts](#receipts) |
+| An indeterminate settlement is never reclassified as a definitive refusal of the original operation solely because its retry was answered as stale. | [Identifiers](#identifiers), [Close](#close) |
+| Forgetting a decision does not permit a new decision under the same operation identity. Echo's rule for a retry after its record expired is to be reconsidered, in a design issue that blocks neither staging nor the two Echo tasks ahead of admission. | [Identifiers](#identifiers) |
+| Staging is split from admission. Behavior that stages and cannot save sits behind an explicit experimental or test capability until admission exists. A mount started with `--writable` alone keeps refusing writes until then. The page cache and the delivery of a truncation are measured before the staging implementation is chosen. | [Staging before admission](#staging-before-admission) |
+| Keep is approved as a recovery candidate behind a port. No hard dependency. | [Recovery](#recovery) |
 
 ## What was measured
 
@@ -124,9 +137,13 @@ A handle is **staged** once a `write()` or a truncation has changed what it hold
 
 A staged handle always proposes, and the aperture always validates its basis first. That is true when the staged bytes equal what the handle read, and when they equal what the file holds now. The mount never skips a proposal because the bytes look the same.
 
-A handle is **stale** once the aperture has obstructed one of its proposals. Stale is terminal. Every later `write()`, truncation, `fsync()` and `flush()` on the handle returns the obstruction's errno, and nothing more is staged or submitted. The handle's basis can never become valid again, so accepting more bytes on it would be accepting bytes the mount already knows it will refuse. The writer reopens the file. That makes a new handle on a new basis, and the writer decides what to do with what it now reads. The mount never moves a handle to a newer basis on its own.
+A handle is **stale** once the aperture has obstructed one of its proposals for a stale basis. Stale is terminal. Every later `write()`, truncation, `fsync()` and `flush()` on the handle returns `ESTALE`, and nothing more is staged or submitted. The handle's basis can never become valid again, so accepting more bytes on it would be accepting bytes the mount already knows it will refuse. The writer reopens the file. That makes a new handle on a new basis, and the writer decides what to do with what it now reads. The mount never moves a handle to a newer basis on its own.
 
-A handle is **uncertain** when a submission ended with no decision. That is not an obstruction, and the handle is not stale. [Close](#close) says what it does next.
+Only a stale basis does that. The contract has five other kinds of obstruction: unknown basis, footprint conflict, policy denial, missing evidence and unresolved site. The owner ruled on 2026-12-22 that the stale handle's rule is not extended to them until each kind's semantics are established, and none has been. So an obstruction of another kind decides the staged state and leaves the handle as it is. `fsync()` or `flush()` returns that kind's errno. The handle still holds its staged bytes and still reads them back. Its staged state now has a decision, so a later `flush()` or `fsync()` with nothing new staged submits nothing and returns the same errno. A change staged afterwards is a new staged state and goes out as a new operation, on the handle's unchanged basis. This default ends nothing and retries nothing by itself. It is this record's choice and not a ruling, and [Not settled](#not-settled) lists what replaces it.
+
+A handle is **uncertain** when a submission ended with no decision. That is not an obstruction, and the handle is not stale. A handle is **unresolved** when the retry of an uncertain submission was answered with an obstruction, which does not show what happened to the first submission. [Close](#close) covers both.
+
+A truncation by path, `truncate()`, arrives with no handle. There is no basis it was read on, and a path alone grants no authority, so it stays refused. The owner approved that for G4a.
 
 ```mermaid
 stateDiagram-v2
@@ -135,18 +152,21 @@ stateDiagram-v2
     Clean --> Staged: write() or truncation
     Clean --> [*]: close(), nothing proposed
     Staged --> Clean: Committed or Unchanged
-    Staged --> Stale: Obstructed
+    Staged --> Stale: Obstructed, stale basis
+    Staged --> Staged: Obstructed, another kind
     Staged --> Uncertain: no decision
     Uncertain --> Clean: same operation retried, Committed or Unchanged
-    Uncertain --> Stale: same operation retried, Obstructed
+    Uncertain --> Uncertain: same operation retried, no decision
+    Uncertain --> Unresolved: same operation retried, Obstructed
     Staged --> [*]: release(), bytes to recovery
     Uncertain --> [*]: release(), bytes and operation ID to recovery
+    Unresolved --> [*]: release(), bytes and operation ID to recovery
     Stale --> [*]: release(), proposal recoverable
 ```
 
 Every `open()` reads a projection and keeps its basis. Each arrow out of Staged or Uncertain that names a decision is a `flush()` or an `fsync()`.
 
-Stale has no way back to staged. The earlier revision of this record let a `write()` revive an obstructed handle, and the ruling of 2026-12-22 removed that.
+Stale has no way back to staged, and neither has Unresolved. The earlier revision of this record let a `write()` revive an obstructed handle, and the first ruling of 2026-12-22 removed that for the stale handle.
 
 The decisions a staged handle can receive:
 
@@ -190,7 +210,7 @@ sequenceDiagram
 
 - `open()` asks for a projection and keeps its basis token on the handle.
 - `write()` stages bytes on the handle. Nothing reaches the aperture.
-- `fsync()` on a staged handle submits one proposal: the operation ID, the site, the handle's basis token and the staged bytes. `Committed` and `Unchanged` return success, and the handle is clean again on the basis the decision returned. `Obstructed` returns the obstruction's errno, which is `ESTALE` for a stale basis. The file is unchanged and the handle is stale.
+- `fsync()` on a staged handle submits one proposal: the operation ID, the site, the handle's basis token and the staged bytes. `Committed` and `Unchanged` return success, and the handle is clean again on the basis the decision returned. `Obstructed` returns the obstruction's errno and the file is unchanged. For a stale basis the errno is `ESTALE` and the handle is stale.
 - `close()` is covered under [Close](#close).
 - `release()` drops the handle's state. It cannot report a failure.
 
@@ -209,7 +229,9 @@ The aperture answers a proposal with one of three decisions. The mount maps them
 
 An obstruction keeps its kind in the receipt: stale basis, unknown basis, footprint conflict, policy denial, missing evidence, or unresolved site. The receipt carries the obstruction Echo returned and never merges two kinds, including where two kinds share an errno.
 
-A malformed request, an infrastructure failure and an indeterminate settlement are not obstructions. They are reported as errors, and a receipt for one says no decision was reached. For an indeterminate settlement it also says the save may have landed. It does not say the save was refused. None of them returns `ESTALE`, which would tell a writer its basis was stale when nothing has shown that.
+A malformed request, an infrastructure failure and an indeterminate settlement are not obstructions. They are reported as errors, and a receipt for one says no decision was reached. When the proposal had been sent before the failure, it also says the save may have landed. That is every indeterminate settlement, and it is an infrastructure failure that came after the proposal was sent. It does not say the save was refused. None of them returns `ESTALE`, which would tell a writer its basis was stale when nothing has shown that.
+
+An infrastructure failure and an indeterminate settlement both return `EIO`, as the owner ruled on 2026-12-22. `fsync()` returning `EIO` already means "this may not have been written" to every program, and that is exactly what is known. One errno covers two different facts, so the receipt keeps them apart: it says which of the two happened, and only the indeterminate settlement says a submission was accepted. Either one can follow a proposal that was sent, and [Receipts](#receipts) says how the receipt reports that.
 
 ### Basis tokens
 
@@ -245,7 +267,11 @@ Echo's contract fixes the rest. flyingrobots/echo#1746 merged on 2026-12-22 as E
 - **Retention.** The aperture remembers a bounded number of decided operations. The in-memory reference remembers the last 1024, forgets the oldest first, and does not renew a record when it is retried.
 - **After expiry.** A retry whose record is gone is decided as a new operation. It is never applied twice, because a commit moves the basis. A retry of a save that landed is then obstructed as stale.
 
-The last rule reaches the uncertain handle. Its retry gets the first decision only while the aperture still remembers the operation. A handle that retried after more than the retention's worth of other saves could be told `ESTALE` for a save that landed. It is never told a save landed that did not. A mount retries at the handle's next `flush()` or `fsync()`, so on one in-memory aperture that takes 1024 other decided saves between a failed submission and its retry.
+The last rule is under review. The owner reviewed the merged change on 2026-12-22 and found that it lets one operation ID, with one unchanged proposal, receive two different settlements. A save that committed is told it was refused as stale, by its own commit, once its record is gone. An operation that was obstructed commits when it is retried after its record is gone, if what obstructed it has cleared. Echo's tests pin both. The owner's position is that a bounded record is reasonable and that forgetting a decision does not permit a new one under the same identity. flyingrobots/echo#1756 decides what replaces the rule, and Echo's topic marks it as under review.
+
+The mount does not wait for that decision to stop trusting the rule. The owner ruled that an indeterminate settlement is never reclassified as a definitive refusal of the original operation solely because its retry was answered as stale. An uncertain handle's retry gets the first decision only while the aperture still remembers the operation, and the mount cannot tell whether it does. A stale answer to that retry therefore has two readings: the first submission was refused, or it committed, was forgotten, and the retry met its own commit. So the mount reports neither. The handle becomes unresolved, as [Close](#close) describes, and its outcome stays unknown.
+
+The other direction needs no rule in the mount. A stale handle sends nothing more, so the mount never retries an operation it was told was obstructed for a stale basis.
 
 Reusing an operation ID with different input never silently succeeds. Echo's reference asserts that now. Echo's runtime does not keep it yet, because it identifies a submission by its bytes: flyingrobots/echo#1750.
 
@@ -259,14 +285,16 @@ The G4a record said `flush()` never submits and `release()` drops staged bytes. 
 
 The rule that replaces it, as the owner ruled on 2026-12-22:
 
-1. `flush()` and `fsync()` on a staged handle whose staged state has no decision submit the proposal and return the result. `Committed` and `Unchanged` are success, and the handle is clean on the basis the decision returned. `Obstructed` is the obstruction's errno, and the handle is stale.
-2. A staged state is one operation and is submitted once. A `flush()` or `fsync()` that finds nothing staged since the last decision submits nothing. On a clean handle it returns success. On a stale handle it returns the obstruction's errno. So repeated flushes with no staging between them never send a second submission, and a descriptor that was duplicated and closed twice saves once.
+1. `flush()` and `fsync()` on a staged handle whose staged state has no decision submit the proposal and return the result. `Committed` and `Unchanged` are success, and the handle is clean on the basis the decision returned. `Obstructed` is the obstruction's errno. For a stale basis that is `ESTALE` and the handle is stale. For another kind the handle keeps its staged bytes, as [Clean and staged handles](#clean-and-staged-handles) says. This is the rule for a first submission. The retry of an uncertain submission follows the rules below, and an obstruction answered to it returns `EIO`.
+2. A staged state is one operation and is submitted once. A `flush()` or `fsync()` that finds nothing staged since the last decision submits nothing. On a clean handle it returns success. On a stale handle it returns `ESTALE`. On a handle whose staged state was obstructed for another reason it returns that obstruction's errno. So repeated flushes with no staging between them never send a second submission, and a descriptor that was duplicated and closed twice saves once.
 3. `release()` on a handle whose staged state still has no decision does not drop the bytes. It moves them to [Recovery](#recovery).
 4. Callbacks on one handle are applied one at a time, in the order the mount takes them from the kernel. A submission is part of the callback that makes it, so nothing else touches the handle while the aperture decides. A `flush()` taken before a `write()` submits exactly what was staged before it, and the `write()` then stages on whatever state the decision left. A `write()` taken first is part of what the `flush()` submits. No proposal ever holds part of a write.
 
 A staged state with no decision is in one of two situations, and the handle tracks which. It may never have been submitted. Or it may have been submitted and ended in an infrastructure failure or an indeterminate settlement, and then the runtime may already have committed it. The second is the uncertain handle. It is not a terminal obstruction and the handle is not stale: nothing has shown its basis was refused. The mount keeps the two situations apart:
 
-- The uncertain proposal stays frozen as it was submitted. A later `fsync()` or `flush()` retries it under its original operation ID, so a save that did land is not applied a second time. The retry's decision then moves the handle to clean or to stale.
+- The uncertain proposal stays frozen as it was submitted, and the handle is frozen with it. A `write()` or a truncation on an uncertain handle returns `EIO` and stages nothing, because the mount cannot say which basis a new change would be staged on. The owner approved that on 2026-12-22: frozen until reconciled.
+- A later `fsync()` or `flush()` retries the frozen proposal under its original operation ID, so a save that did land is not applied a second time. A retry answered `Committed` or `Unchanged` reconciles the outcome. The bytes are saved, the call returns success, and the handle is clean on the basis the decision returned. A retry that again ends with no decision leaves the handle uncertain.
+- A retry answered `Obstructed` reconciles nothing. Echo answers a retry with the first decision only while it remembers the operation, and decides it afresh once it has forgotten. An obstruction may therefore be the first submission's real refusal, or it may be the first submission's own commit seen from the other side. The call returns `EIO` and not the obstruction's errno. The handle is unresolved: it takes no new change, every later `write()`, truncation, `fsync()` and `flush()` returns `EIO`, and nothing more is sent for it, because the aperture's answer cannot change. The outcome is recorded as unknown, with the answer the retry got beside it. The owner ruled this for a stale answer. This record applies the same rule to the other kinds, because none of them shows the first submission was refused either.
 - A recovery record says "never submitted" only for bytes that never reached the aperture. For a submitted state it says the outcome is unknown and carries the operation ID, so the outcome can still be looked up. A record that said nothing was submitted, when the save may have landed, would invite its reader to replay it.
 
 Many programs ignore what `close()` returns. For those programs an obstruction at `close()` is invisible. Rule 1 cannot fix that, and it is the reason an obstructed proposal has to be recoverable.
@@ -329,13 +357,19 @@ How it is exposed is to be investigated, starting with `/.warp/`: a directory fo
 
 This blocks G4b. A runtime-backed write path that loses refused proposals is not complete, and recoverability is a prerequisite for production readiness. G4a may pass without it.
 
-[Keep](https://github.com/flyingrobots/keep) is a candidate for holding kept proposals. It is content-addressed storage that returns the exact bytes an identity names or refuses, with staging, explicit commit and retention roots. A recovery record that names its original and proposed bytes by Keep identity would get that guarantee for the one set of bytes the membrane holds on its own. The owner ruled Keep an appropriate candidate on 2026-12-22 and ruled out a hard dependency for now. So kept proposals sit behind a port the mount owns, and the investigation says what Keep would have to provide before anything links it. File content is a different matter and is not a candidate: Echo owns admission, and content reaches storage through Echo or not at all.
+[Keep](https://github.com/flyingrobots/keep) is a candidate for holding kept proposals. It is content-addressed storage that returns the exact bytes an identity names or refuses, with staging, explicit commit and retention roots. A recovery record that names its original and proposed bytes by Keep identity would get that guarantee for the one set of bytes the membrane holds on its own. The owner ruled Keep an appropriate candidate on 2026-12-22 and ruled out a hard dependency, and said so again in the second ruling that day: a recovery candidate behind a port. So kept proposals sit behind a port the mount owns, and the investigation says what Keep would have to provide before anything links it. File content is a different matter and is not a candidate: Echo owns admission, and content reaches storage through Echo or not at all.
 
 ### Receipts
 
 `/.warp/intents/last` reports the aperture's decision for the most recent proposal. It reports what the aperture returned and adds nothing.
 
 A receipt accounts for: the disposition; the obstruction kind, if any; the operation ID; the site; digests of the proposed bytes and of the resulting content; the basis the proposal held and the basis that replaced it; and the runtime's identifiers, which for Echo are the submission, the commit, the state roots and the tick.
+
+A proposal that got no decision has a receipt too. It says no decision was reached and which failure that was, an infrastructure failure or an indeterminate settlement. The two return the same errno, and only the second says a submission was accepted.
+
+That receipt also says whether the proposal had been sent when the failure happened. If it had, the receipt says the save may have landed. That covers every indeterminate settlement, and it covers an infrastructure failure after the proposal was sent, because the runtime may have committed a proposal whose answer never arrived. Only a failure before anything was sent is reported as a save that did not happen. A mount that cannot tell whether the proposal was sent reports that it may have been.
+
+"Adds nothing" has one consequence that is easy to get wrong. When the retry of an uncertain submission is answered with an obstruction, the aperture's answer is an obstruction and the first submission's outcome is still unknown. A receipt that reported only the answer would tell its reader the save was refused, which is the reclassification the owner ruled out. So that receipt says it answers a retry, reports the first submission's outcome as not known, and carries the obstruction beside it as what the retry got. Its disposition is not `Obstructed`.
 
 Every field the aperture could not supply is present and marked unavailable, with the reason. A field is never left out so that a reader has to guess, and never filled with a value the membrane made up. The in-memory runtime's receipts mark every runtime identifier unavailable.
 
@@ -355,6 +389,19 @@ G4a starts at once on the parts that do not consume a decision: the dependency, 
 
 G4b needs the runtime binding and needs [Recovery](#recovery).
 
+### Staging before admission
+
+Staging needs no decision from the aperture, so it does not wait for Echo. The owner approved splitting it from admission on 2026-12-22. [#56](https://github.com/flyingrobots/warp-drive/issues/56) gives each `open()` a write session that stages writes and truncations in memory and proposes nothing. [#41](https://github.com/flyingrobots/warp-drive/issues/41) then adds proposing, the three decisions and the retry.
+
+Between the two, a mount that staged would accept writes it cannot save. The owner ruled that out for ordinary use. So #56 puts staging behind an explicit experimental capability, a second flag beside `--writable` whose name and help text say it saves nothing. A mount started with `--writable` alone keeps refusing an `open()` for writing, exactly as it does now, until admission exists. With the capability, `fsync()` and `flush()` on a staged handle return `EIO`, and a failed call leaves what the session holds as it was. #41 removes the capability when `--writable` starts to save.
+
+Two things are measured before the staging code is written, because the design of a session depends on both and neither has been run here:
+
+- **How a truncation reaches the mount.** The kernel sends a `setattr` for an `open()` with `O_TRUNC`. Whether that `setattr` names the handle is not known. If it does not, the mount has to ask the kernel to deliver `O_TRUNC` with the `open()` itself.
+- **Whether the page cache keeps a session's bytes to itself.** The kernel keeps one page cache for a file, not one for each handle. Read from the kernel's FUSE source and not measured: a `write()` on a handle that is not in direct I/O mode is copied into that cache as well as sent to the mount, and a read through any handle can then be served from it. A second reader would then see bytes that were only staged, or bytes the aperture went on to refuse. Direct I/O on the writing open is the expected remedy, and it changes what a shared `mmap` can do.
+
+If either measurement shows a session cannot stage in isolation with what `fuser` offers, #56 stops and this record is amended first.
+
 ## What changes in G4a
 
 | G4a record | Outcome |
@@ -362,7 +409,7 @@ G4b needs the runtime binding and needs [Recovery](#recovery).
 | Decision 1: `Basis(u64)`, a mount-global tick | Replaced. The basis is the contract's opaque token. |
 | Decision 2: `BasisControl.advance()` through an in-process mount | Replaced. A second handle that saves first makes the basis stale. |
 | Decision 3: `IntentId(u64)` minted by the adapter | Replaced. A receipt carries the operation ID and the runtime's identifiers, and marks the ones it lacks unavailable. |
-| Decision 4: a `WriteSession` for each file handle | Kept. It holds the basis token, the staged bytes, the operation ID of a submitted state, and whether the handle is clean, staged, uncertain or stale. |
+| Decision 4: a `WriteSession` for each file handle | Kept. It holds the basis token, the staged bytes, the operation ID of a submitted state, and whether the handle is clean, staged, uncertain, unresolved or stale. Descriptors duplicated from one `open()` share it. |
 | Pure `admit()` in `warp-drive-core` | Removed. The aperture decides. |
 | `fsync()` admits | Kept. A clean handle's `fsync()` submits nothing. |
 | `flush()` never submits | Replaced. See [Close](#close). |
@@ -416,14 +463,17 @@ Each rule the write path must keep, and the assertion that checks it. "Echo" nam
 | WP-13 | Saved bytes survive a restart of the runtime host. | Echo: `a_fresh_host_on_the_same_wal_holds_the_saved_bytes_and_keeps_saving`. Mount: G4b acceptance across a remount. | Echo asserted. Mount planned. |
 | WP-14 | One live host owns a log. | Echo: `a_second_live_host_cannot_open_the_same_wal`. | Echo asserted. |
 | WP-15 | A recovery record tells apart a proposal that was never submitted, one that was submitted with an unknown outcome, and one that was obstructed. A submitted state that is retried keeps its operation ID. | Mount: acceptance for the recovery task, over an aperture that fails after it accepts a submission. | Planned. Blocks G4b. |
-| WP-16 | A truncation stages a handle. A file emptied through `O_TRUNC` or `ftruncate()` and closed is saved as empty. | Mount: acceptance for the admission task ([#41](https://github.com/flyingrobots/warp-drive/issues/41)). | Planned. |
-| WP-17 | A handle whose proposal was obstructed is terminal. Every later `write()`, truncation, `fsync()` and `flush()` on it returns the obstruction's errno, nothing more is submitted, and the same writer saves after it reopens the file. | Mount: acceptance for the admission task. | Planned. |
+| WP-16 | A truncation stages a handle. A file emptied through `O_TRUNC` or `ftruncate()` and closed is saved as empty. | Mount: acceptance for the staging task ([#56](https://github.com/flyingrobots/warp-drive/issues/56)) for the staging, and for the admission task ([#41](https://github.com/flyingrobots/warp-drive/issues/41)) for the save. | Planned. |
+| WP-17 | A handle whose proposal was obstructed for a stale basis is terminal. Every later `write()`, truncation, `fsync()` and `flush()` on it returns `ESTALE`, nothing more is submitted, and the same writer saves after it reopens the file. | Mount: acceptance for the admission task. | Planned. |
 | WP-18 | A staged state is submitted once. Repeated flushes with no staging between them send no second submission. | Mount: acceptance for the close task ([#42](https://github.com/flyingrobots/warp-drive/issues/42)), by counting proposals. | Planned. |
-| WP-19 | An operation's identity and its proposal are frozen at submission. A retry after an uncertain outcome sends the same ID and the same proposal, and a change staged after a settlement gets a new ID. | Echo reference, at `6b4946fac949`, for what a retry may assume: `a_retry_with_the_same_operation_id_and_input_returns_the_first_decision`, `a_retry_of_an_obstructed_operation_returns_the_same_obstruction`, `a_retry_after_its_record_expired_is_decided_as_a_new_operation`. Mount: acceptance for the admission task, over an aperture that fails after it accepts a submission. | Echo reference asserted, at an Echo commit later than the pin. Mount planned. |
-| WP-20 | Callbacks on one handle are applied one at a time. A proposal never holds part of a write. | Mount: a test of the write session with a `flush()` and a `write()` racing on one handle. | Planned. |
+| WP-19 | An operation's identity and its proposal are frozen at submission. A retry after an uncertain outcome sends the same ID and the same proposal, and a change staged after a settlement gets a new ID. | Echo reference, at `6b4946fac949`, for what a retry may assume: `a_retry_with_the_same_operation_id_and_input_returns_the_first_decision`, `a_retry_of_an_obstructed_operation_returns_the_same_obstruction`. Mount: acceptance for the admission task, over an aperture that fails after it accepts a submission. | Echo reference asserted, at an Echo commit later than the pin. What a retry gets after its record expired is under review in flyingrobots/echo#1756, and WP-24 is what the mount does meanwhile. Mount planned. |
+| WP-20 | Callbacks on one handle are applied one at a time. A proposal never holds part of a write, and neither does a session. | Mount: a test of the write session with two `write()` calls racing on one session, in the staging task, and with a `flush()` and a `write()` racing on one handle, in the admission task. | Planned. |
 | WP-21 | An early flush of a staged handle commits what is staged then, and a later save on the same handle is not obstructed by it. | Mount: acceptance for the close task, with a duplicate closed between two writes and with a child spawned between two writes. | Planned. |
 | WP-22 | After an early truncation flush commits and a competing writer then commits, the original writer's final implicit close is obstructed, the shell's exit status is recorded as measured, and the refused proposal is recoverable. | Mount: acceptance for the close task for the status, and for the recovery task ([#46](https://github.com/flyingrobots/warp-drive/issues/46)) for the recovery. | Planned. The recovery half blocks G4b. |
 | WP-23 | A stale-basis refusal returns `ESTALE` from `fsync()` and from `close()`, delivered unchanged by the kernel. No error that is not an obstruction returns `ESTALE`. | Mount: acceptance for the admission task and the close task. | Planned. |
+| WP-24 | An uncertain outcome is never reported as a refusal. When the retry of a submission that ended with no decision is answered with an obstruction, the call returns `EIO` and not the obstruction's errno, the handle takes no new change, nothing more is sent for it, and its receipt and its recovery record say the outcome is unknown. | Mount: a test of the write session in the admission task, over an aperture that forgets an operation and answers its retry as a stale basis. The receipt task ([#43](https://github.com/flyingrobots/warp-drive/issues/43)) and the recovery task ([#46](https://github.com/flyingrobots/warp-drive/issues/46)) each assert their half over the same aperture. | Planned. |
+| WP-25 | Only an obstruction for a stale basis ends a handle. After an obstruction of another kind, answered to a submission that was not the retry of an uncertain one, the handle still reads its staged bytes, a `flush()` or `fsync()` with nothing new staged submits nothing and returns that kind's errno, and a change staged afterwards is submitted as a new operation. An obstruction answered to the retry of an uncertain submission is WP-24's case and not this one. | Mount: a test of the write session in the admission task, over an aperture that answers another kind. | Planned. |
+| WP-26 | Bytes staged on one `open()` are read by that open and its duplicated descriptors only. Every other open reads the file's saved content until a decision commits them, and after a failed `write()`, truncation or synchronization the session holds exactly what it held before. | Mount: acceptance for the staging task, with two independent opens, a duplicated descriptor, an oversized `write()` and `ftruncate()`, and a failed `fsync()`. | Planned. Depends on the page-cache measurement. |
 
 ## Ambyte
 
@@ -433,15 +483,17 @@ The owner's ruling: Echo is the target runtime, file content uses the fixed oper
 
 ## Choices made here
 
-The ruling of 2026-12-22 leaves four things open that the admission task needs a rule for. This record decides them. None is the owner's ruling, and each can be overruled without changing anything the owner ruled.
+The previous revision listed four rules here. The owner ruled on all four on 2026-12-22, and they are in the third table under [Rulings](#rulings): three approved, and "every obstruction ends its handle" amended to the stale basis alone.
 
-- **Every obstruction ends its handle, whatever its kind.** The ruling names the stale handle. An obstruction is a refusal of one frozen proposal, and a handle that kept taking bytes after one would be staging bytes on a refusal it has not understood. So a policy denial or a footprint conflict ends the handle as a stale basis does, and the writer reopens.
-- **An uncertain handle takes no new change until its outcome is known.** A `write()` or truncation on it returns the error its submission returned. The frozen proposal may or may not have landed, so the mount cannot say which basis a new change would be staged on. The next `fsync()` or `flush()` retries the frozen proposal, and the handle takes changes again once that retry is decided.
-- **A truncation by path stays refused.** `truncate()` on a path arrives with no handle, so there is no basis it was read on. A path alone grants no authority.
-- **An infrastructure failure and an indeterminate settlement return `EIO`.** `fsync()` returning `EIO` already means "this may not have been written" to every program, and that is exactly what is known.
+That amendment and the retry rule leave two things the admission task needs a rule for. This record decides them. Neither is the owner's ruling, and each can be overruled without changing anything the owner ruled.
+
+- **An obstruction that is not a stale basis keeps everything and decides nothing more.** The handle stays open with its staged bytes. The staged state is not submitted again, and a change staged afterwards is a new operation. This is the default that claims least: it does not end the handle, which the owner said not to generalize, and it does not retry by itself, which would be deciding that a kind is retryable. Its cost is a handle that can stay open on bytes that will never save, answering an error every time it is asked.
+- **Any obstruction answered to the retry of an uncertain submission leaves the outcome unknown, and the mount stops retrying.** The owner ruled this for a stale answer. An unknown basis is the same case after a restart: Echo's witness shows a token the site left before a restart is unknown, so a save that landed and was forgotten can be answered that way too. The other kinds get the same treatment because nothing about them shows the first submission was refused. The mount stops retrying because the aperture now remembers the answer it gave, so asking again cannot change it.
 
 ## Not settled
 
+- **Which obstructions are terminal and which may be retried.** A stale basis is terminal, by ruling. For unknown basis, footprint conflict, policy denial, missing evidence and unresolved site, nothing is established. Each kind's rule is fixed by the task that first produces it, with the owner's ruling where the answer is a policy and not a fact. Until then the default under [Choices made here](#choices-made-here) applies.
+- **What reconciles an uncertain outcome once the aperture has forgotten it.** flyingrobots/echo#1756. The owner's proposed distinction has the aperture recover the original decision when it can and answer that the outcome is unknown when it cannot, which needs a way to tell a forgotten operation from a new one. Until that is decided an unresolved handle stays unresolved, and its record carries the operation ID so that the outcome can be looked up when something can answer.
 - **The errno of an obstruction that is not a stale basis.** `ESTALE` is ruled for the stale basis. The in-memory reference can also answer with an unknown basis, and the task that first produces each kind fixes its errno. A footprint conflict is a late writer too and may share `ESTALE`. That is decided when a runtime can produce one.
 - **The errno of a malformed request.** Echo's reference can report one since flyingrobots/echo#1746: an operation ID reused with different input. A mount that keeps its own rule never sends one, so the errno matters only as the answer to a mount bug. The admission task fixes it.
 - **How the mount makes an operation ID.** Echo requires sixteen bytes that the mount never reuses with different input, across remounts too. Random bytes from the operating system, or a per-mount random prefix with a counter, would both do. The admission task decides.
@@ -455,7 +507,9 @@ The ruling of 2026-12-22 leaves four things open that the admission task needs a
 - The witness reads the host's worldline state directly. Reads that return evidence are not shown. One reading of Echo's source found no built-in observation that returns attachment bytes under `trusted_runtime` alone, and that finding is unchecked.
 - The `flush()` and `release()` behavior under [Close](#close) is how the Linux kernel's FUSE client is documented to behave. Since flyingrobots/warp-drive#38 two parts of it are tested on a real mount: a `close()` of a file produces a `flush()`, and the reply to that `flush()` is what `close()` returns. Nothing tests `release()`.
 - Nothing under [Early flushes](#early-flushes) has been run against a staged handle. The two real-mount tests from flyingrobots/warp-drive#38 show a `flush()` arriving for a file its opener still holds open, on a clean handle. The shell trace shows the calls a shell makes, on an ordinary filesystem. What a staged handle does with an early flush, and what a shell's exit status is in each row of that section's table, wait for the admission task and the close task.
-- How `O_TRUNC` reaches the mount is unmeasured. A test from flyingrobots/warp-drive#38 shows the kernel sending a `setattr` for an `open()` with `O_RDONLY|O_TRUNC`. Whether that `setattr` names the handle, and whether the mount should instead ask the kernel to deliver `O_TRUNC` with the `open()` itself, is the admission task's to settle. Until it does, "a handle opened with `O_TRUNC` is staged from the start" is a rule with no mechanism shown.
+- How `O_TRUNC` reaches the mount is unmeasured. A test from flyingrobots/warp-drive#38 shows the kernel sending a `setattr` for an `open()` with `O_RDONLY|O_TRUNC`. Whether that `setattr` names the handle, and whether the mount should instead ask the kernel to deliver `O_TRUNC` with the `open()` itself, is the staging task's to measure before it writes any staging code. Until it does, "a handle opened with `O_TRUNC` is staged from the start" is a rule with no mechanism shown.
+- Whether the kernel's page cache serves one open's staged bytes to another reader is unmeasured. [Staging before admission](#staging-before-admission) says what was read from the kernel's source. Until the staging task measures it, WP-26 is a rule with no mechanism shown.
+- A repeated run of the real-mount tests hung on 2026-12-21 with ten unmounted mounts whose processes never exited. Its cause is a hypothesis and not a measurement. The [integration test harness topic](../topics/fuse-integration-test-harness/README.md#why-the-wait-for-the-process-has-a-limit) records what was observed. The owner closed the investigation on 2026-12-22, to be reopened if it happens again. Every real-mount test this record plans runs on that harness, which now fails in ten seconds where it used to wait without limit.
 - Echo writes a submission to its log before the Tick that decides it, and the submission carries the proposed bytes. So an obstructed proposal's bytes may already be durable in Echo. Whether any Echo API can read them back is unchecked.
 - Each save is one log-acknowledged submission and one Tick. The cost is unmeasured.
 - The Ambyte statements come from reading its repository and tests, not from running it.

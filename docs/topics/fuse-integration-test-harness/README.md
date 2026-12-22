@@ -63,6 +63,8 @@ What was observed in that container:
 
 A mount process exits when the kernel ends its connection, and the kernel had not ended these. What kept them alive is not established. One hypothesis is that OrbStack's view of a container's filesystem from the Mac copies the container's mounts when the view is built, and holds them after the container unmounts. Two things fit it. From the Mac, one of those mount points answered "Permission denied" where the container saw an empty directory. And in a later probe, a view built while a FUSE mount was live still answered "Permission denied" at the mount point after the unmount, where a view built before the mount showed a plain directory. Whether a process exits once such a copy is gone was not measured.
 
+The owner closed the investigation on 2026-12-22 with the hypothesis unmeasured. It is reopened if the hang happens again, and the first thing to record then is where it happened.
+
 It has not been seen on a GitHub runner. The limit is there so that the next time it happens, wherever it happens, a test fails in ten seconds and says which mount, in place of a run that never ends. The CI jobs have a time limit of their own for the same reason.
 
 ## The `Unavailable` / `Failed` distinction
