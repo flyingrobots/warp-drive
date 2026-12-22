@@ -19,6 +19,7 @@ import os
 import shlex
 import signal
 import sys
+import threading
 import time
 
 FLAGS = {
@@ -51,6 +52,13 @@ def lock_wanted(rest):
     return LOCKS[rest[0]] | fcntl.LOCK_NB
 
 
+def let_go_when_asked(descriptor):
+    """Give up a lease as soon as the kernel says that it is being broken."""
+    while fcntl.fcntl(descriptor, fcntl.F_GETLEASE) != fcntl.F_UNLCK:
+        time.sleep(0.01)
+    fcntl.fcntl(descriptor, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+
+
 def run(command, name, *rest):
     """Do one thing and return what to say about it."""
     if command == "open":
@@ -79,6 +87,9 @@ def run(command, name, *rest):
         os.close(descriptors.pop(name))
     elif command == "lease":
         fcntl.fcntl(descriptor, fcntl.F_SETLEASE, LEASES[rest[0]])
+    elif command == "yield":
+        # Another thread answers for the lease from now on.
+        threading.Thread(target=let_go_when_asked, args=(descriptor,), daemon=True).start()
     elif command == "held":
         return LEASE_NAMES[fcntl.fcntl(descriptor, fcntl.F_GETLEASE)]
     elif command == "delegation":

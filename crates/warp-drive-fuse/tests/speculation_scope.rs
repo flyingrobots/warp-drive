@@ -722,11 +722,13 @@ fn a_publisher_thread_of_the_server_can_wait_for_a_lease_while_the_mount_serves(
 }
 
 /// A commit asked for with `fsync()` publishes once the holder of a lease has
-/// let go, while the caller waits. If the caller holds the lease itself it
-/// cannot let go: it is not told until its own call returns. So the server
-/// has to give up, and here it does, with `EBUSY` and nothing published.
+/// let go, while the caller waits. A caller that holds the lease itself, and
+/// whose only thread is in the call, cannot let go: it learns of the break
+/// when the call returns. So the server has to give up, and here it does, with
+/// `EBUSY` and nothing published. If another thread of the caller lets go, the
+/// commit succeeds.
 #[test]
-fn a_commit_waits_for_another_holder_and_can_never_succeed_for_a_caller_that_is_the_holder()
+fn a_commit_waits_for_a_holder_and_fails_for_a_caller_whose_only_thread_is_the_holder()
 -> Result<(), String> {
     let Some(scope) = mounted(ScopeOptions::plain())? else {
         return Ok(());
@@ -755,6 +757,15 @@ fn a_commit_waits_for_another_holder_and_can_never_succeed_for_a_caller_that_is_
     assert_eq!(caller.ask("breaks 5")?, "1");
     let after = fs::read(&canonical).map_err(|error| error.to_string())?;
     assert_eq!(after, published);
+
+    caller.does(&[
+        "lease canonical none",
+        "lease canonical read",
+        "yield canonical",
+    ])?;
+    caller.does(&["sync f"])?;
+    let after = fs::read(&canonical).map_err(|error| error.to_string())?;
+    assert_eq!(after, b"SECONDsaved saved\n");
     Ok(())
 }
 
@@ -940,6 +951,17 @@ fn a_server_that_holds_each_node_open_for_writing_has_the_kernel_refuse_every_le
         LEASES_EXCLUDE_NOBODY
     );
 
+    // Delegations are newer than leases. A kernel without them says `EINVAL`
+    // of an ordinary file, and then there is nothing to refuse.
+    let mut client = Agent::start()?;
+    client.opens(&ordinary_file(SAVED)?, "read")?;
+    let delegation = client.ask("delegation f read")?;
+    if delegation == "EINVAL" {
+        println!("SKIP: the kernel has no delegations for user space");
+    } else {
+        assert_eq!(delegation, "ok");
+    }
+
     for (mount, expected) in [(&scope, "EAGAIN"), (&unguarded, "ok")] {
         let path = mount.path("a/README.md");
         let created = mount.path("a/created");
@@ -952,6 +974,9 @@ fn a_server_that_holds_each_node_open_for_writing_has_the_kernel_refuse_every_le
             (&path, "truncate", "lease f write"),
             (&created, "read", "lease f read"),
         ] {
+            if lease.starts_with("delegation") && delegation == "EINVAL" {
+                continue;
+            }
             let mut client = Agent::start()?;
             client.opens(path, how)?;
             assert_eq!(client.ask(lease)?, expected, "{how}, {lease}");

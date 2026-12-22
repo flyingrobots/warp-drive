@@ -22,7 +22,7 @@ A write on a WARP DRIVE mount is a proposal, private until it is admitted. Priva
 | D: what is lost? | Isolation between two opens in one workspace. All of it. Between workspaces nothing leaks | Measured |
 | E: does new content, or any notification, break a lease? | No | Measured |
 | E: does a publisher that opens the canonical file for writing take part in leases? | Yes. It is held off, the holder is told, and while it keeps the descriptor no new lease is given | Measured |
-| E: can that deadlock? | Not from a thread of its own. A caller that commits while it holds the lease itself can never be let through | Measured |
+| E: can that deadlock? | Not from a thread of its own. A caller with one thread that commits while it holds the lease itself cannot let go, so the server has to give up or wait for the kernel's 45-second limit | Measured |
 | F: can a mount refuse leases with nothing but what it controls? | **Yes.** The server opens each node for writing before it answers the client's open. Every lease then fails with `EAGAIN` | Measured |
 | F: by reporting somebody else as the owner? | It refuses a lease to an ordinary user and not to root, and `git init` fails | Measured |
 | F: by a Linux security module or BPF? | Possible, and privileged and host-wide. It is what the owner ruled out | From source |
@@ -101,8 +101,9 @@ sequenceDiagram
 | Waiting and deadlock | Found | Test |
 | --- | --- | --- |
 | The publisher is a thread of the server, and waits | The mount goes on serving with its one other thread. The kernel sends `open` only after the lease is gone | `a_publisher_thread_of_the_server_can_wait_for_a_lease_while_the_mount_serves` |
-| A client commits with `fsync()` and somebody else holds the lease | The commit succeeds when the holder lets go | `a_commit_waits_for_another_holder_and_can_never_succeed_for_a_caller_that_is_the_holder` |
-| The client that commits holds the lease itself | It is told only after its own call has returned. The server has to give up. The probe answers `EBUSY` after two seconds, with nothing published | The same |
+| A client commits with `fsync()` and somebody else holds the lease | The commit succeeds when the holder lets go | `a_commit_waits_for_a_holder_and_fails_for_a_caller_whose_only_thread_is_the_holder` |
+| The client that commits holds the lease itself, and has one thread | It learns of the break only after its own call has returned. The probe gives up with `EBUSY` after two seconds, with nothing published. The source agrees: after a first signal a FUSE call waits for its answer or for a fatal signal (`request_wait_answer`, `fs/fuse/dev.c`) | The same |
+| The same, and another of its threads gives up the lease | The commit succeeds | The same |
 | The holder ignores the break | The kernel takes the lease away after `/proc/sys/fs/lease-break-time`, 45 seconds by default. Measured: 46.4 seconds | `a_lease_whose_holder_does_not_answer_is_taken_away_after_the_hosts_limit`, run by hand because it takes that long |
 | The published file is a program that is running | It cannot be opened for writing: `ETXTBSY`, as for an ordinary file | `a_publisher_cannot_open_a_canonical_file_that_is_running` |
 
