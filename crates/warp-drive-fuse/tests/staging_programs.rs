@@ -36,6 +36,8 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use nix::fcntl::{FcntlArg, fcntl};
 use rustix::fs::{FlockOperation, fcntl_lock, flock};
@@ -378,6 +380,27 @@ fn vim_does_not_take_another_opens_unsaved_change_for_an_outside_one() -> Result
 
 // ── Locks ───────────────────────────────────────────────────────────────
 
+/// Try `attempt` until it gives `wanted`, for at most five seconds, and
+/// return what it gave last.
+///
+/// For what follows from closing an open. An open lasts until its last
+/// descriptor is closed, and a process another test is starting holds a copy
+/// of every descriptor of this one until it runs its program. So a lock can
+/// outlive the `close()` here by a moment. It does on any Linux filesystem:
+/// measured on 2026-12-22, a lock on tmpfs outlived its close the same way
+/// while other threads started processes. With none starting, no lock on the
+/// mount or on tmpfs outlived any of 2000 closes.
+fn once_closed<T: PartialEq>(wanted: &T, attempt: impl Fn() -> T) -> T {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let got = attempt();
+        if got == *wanted || Instant::now() >= deadline {
+            return got;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Two opens of one file cannot both hold an exclusive `flock()`, although
 /// each has a node of its own. The second gets it when the first is closed.
 #[test]
@@ -399,7 +422,7 @@ fn an_exclusive_flock_excludes_another_open_until_it_is_closed() -> Result<(), S
     assert_eq!(flock(&other_file, exclusive), Ok(()));
     drop(first);
 
-    assert_eq!(flock(&second, exclusive), Ok(()));
+    assert_eq!(once_closed(&Ok(()), || flock(&second, exclusive)), Ok(()));
     Ok(())
 }
 
@@ -445,7 +468,7 @@ fn a_duplicate_shares_its_originals_lock() -> Result<(), String> {
     drop(original);
     assert_eq!(flock(&other, exclusive), Err(rustix::io::Errno::AGAIN));
     drop(duplicate);
-    assert_eq!(flock(&other, exclusive), Ok(()));
+    assert_eq!(once_closed(&Ok(()), || flock(&other, exclusive)), Ok(()));
     Ok(())
 }
 
@@ -526,7 +549,7 @@ fn a_range_lock_of_an_open_excludes_only_its_range_and_ends_with_the_open() -> R
     assert_eq!((asked.l_start, asked.l_len), (10, 10));
     drop(holder);
 
-    assert_eq!(take(&asking, 0, 100), Ok(()));
+    assert_eq!(once_closed(&Ok(()), || take(&asking, 0, 100)), Ok(()));
     Ok(())
 }
 
@@ -610,7 +633,9 @@ fn a_node_opened_twice_reports_the_saved_end_and_refuses_o_trunc() -> Result<(),
         Some(libc::ESTALE)
     );
     drop(reopened);
-    let end = writer.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    let end = once_closed(&Ok(0), || {
+        (&writer).seek(SeekFrom::End(0)).map_err(|e| e.to_string())
+    })?;
     assert_eq!(end, 0, "the writer is told its own end once it is alone");
     Ok(())
 }
