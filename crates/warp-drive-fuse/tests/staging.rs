@@ -31,7 +31,7 @@ mod support;
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
@@ -213,8 +213,11 @@ fn length_of(file: &File) -> Result<u64, String> {
 /// on both kernels the probe ran on, so the mount answers it for that
 /// handle. `fstat` named its handle on Linux 7.2.12 and named none on Linux
 /// 7.0.0-1024-azure, where the mount cannot tell it from a `stat` of the
-/// path. `kernel_probe.rs` asserts both. Every test here reads and writes at
-/// an offset, so moving the position changes nothing it does.
+/// path. `kernel_probe.rs` asserts that the seek names its handle, and that
+/// `fstat` reports the handle's own length exactly when it named the handle.
+/// Which kernel did which it only prints. Every test here reads and writes
+/// at an offset, unless it says otherwise, so moving the position changes
+/// nothing it does.
 fn end_of(mut file: &File) -> Result<u64, String> {
     file.seek(SeekFrom::End(0))
         .map_err(|e| format!("seek to the end failed: {e}"))
@@ -425,7 +428,8 @@ fn two_opens_each_read_back_their_own_bytes_and_neither_reads_the_others() -> Re
 /// handle for `fstat`, and the handle is told its own length. Linux
 /// 7.0.0-1024-azure names none, so the mount cannot tell that `fstat` from a
 /// `stat` of the path, and the handle is told the saved length. The kernel
-/// probe asserts which happens. Here `fstat` of a staged handle is one of
+/// probe asserts that the length follows from whether the handle was named,
+/// and prints which happened. Here `fstat` of a staged handle is one of
 /// those two lengths, and never the length another open staged.
 #[test]
 fn a_staged_handle_finds_its_own_end_and_every_other_open_the_saved_length() -> Result<(), String> {
@@ -488,6 +492,87 @@ fn two_appends_with_a_stat_of_the_path_between_are_both_held_in_order() -> Resul
 
     assert_eq!(between.ok(), Some(as_u64(saved.len())?));
     assert_eq!(read_all(&file)?, [&saved[..], b"one\ntwo\n"].concat());
+    Ok(())
+}
+
+/// The bytes of those two appends are held in order, but the descriptor's
+/// own position is not where they end. The kernel moves a descriptor by the
+/// offset it sent plus the bytes written, and it sent the second append to
+/// the offset of the first. So after both appends the position is four bytes
+/// short of the end of what the handle holds, and a `read()` from there
+/// returns the second append where it should find the end of the file.
+///
+/// The mount cannot set a descriptor's position. Refusing the second append
+/// would fail every appending program whenever anything made a `stat` of the
+/// path, so the append is held and this is what it costs.
+#[test]
+fn after_an_append_that_followed_a_stat_the_descriptors_position_is_short_of_its_end()
+-> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let saved_end = as_u64(saved(README)?.len())?;
+    let path = path_of(&guard, README);
+    let mut file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("open for appending failed: {e}"))?;
+    file.write_all(b"one\n")
+        .map_err(|e| format!("first append failed: {e}"))?;
+    fs::metadata(&path).map_err(|e| format!("stat of the path failed: {e}"))?;
+    file.write_all(b"two\n")
+        .map_err(|e| format!("second append failed: {e}"))?;
+
+    let position = file
+        .stream_position()
+        .map_err(|e| format!("asking for the position failed: {e}"))?;
+    let mut from_there = Vec::new();
+    file.read_to_end(&mut from_there)
+        .map_err(|e| format!("reading from the position failed: {e}"))?;
+
+    println!(
+        "APPEND POSITION after two appends with a stat between: {position}, with the saved end \
+         at {saved_end}; a read from there returned {:?}",
+        from_there.escape_ascii().to_string()
+    );
+    assert_eq!(position, saved_end + 4);
+    assert_eq!(from_there, b"two\n");
+    assert_eq!(end_of(&file)?, saved_end + 8);
+    Ok(())
+}
+
+/// A descriptor opened with `O_SYNC` or `O_DSYNC` asks every `write()` to be
+/// saved before it returns. Nothing is saved on this mount, so such a write
+/// is refused with `EIO` and stages nothing: the handle goes on reading the
+/// saved bytes, and it syncs and closes without error. Success would have
+/// told the writer its bytes were saved.
+#[test]
+fn a_write_on_a_descriptor_opened_for_synchronous_writes_is_refused_and_stages_nothing()
+-> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let saved = saved(README)?;
+
+    for (name, synchronous) in [("O_SYNC", libc::O_SYNC), ("O_DSYNC", libc::O_DSYNC)] {
+        let writer = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(synchronous)
+            .open(path_of(&guard, README))
+            .map_err(|e| format!("open with {name} failed: {e}"))?;
+
+        let written = writer.write_at(b"STAGED", 0);
+
+        println!("SYNCHRONOUS write on a descriptor opened with {name} returned {written:?}");
+        assert_eq!(refused_with(written)?, libc::EIO);
+        assert_eq!(read_all(&writer)?, saved);
+        writer
+            .sync_all()
+            .map_err(|e| format!("fsync of a handle that staged nothing failed: {e}"))?;
+        assert_eq!(close(writer), None);
+    }
     Ok(())
 }
 

@@ -489,7 +489,10 @@ impl FuseAdapter {
     /// # Errors
     ///
     /// Returns `EFBIG` when the write would pass the session's limit, and
-    /// stages nothing. A handle with no session is refused as
+    /// stages nothing. Returns `EIO`, and stages nothing, for a write of any
+    /// bytes on an open made with `O_SYNC` or `O_DSYNC`: such a write asks
+    /// to be saved before it returns, nothing is saved, and success would
+    /// say that it was. A handle with no session is refused as
     /// [`write_call_reply`] says, which is every handle on a mount without
     /// the staging capability.
     fn stage_write(
@@ -507,11 +510,19 @@ impl FuseAdapter {
         } else {
             Placement::End
         };
-        match self.session(ino, handle, |session| session.write(placement, data))? {
-            Some(Ok(())) => Ok(written),
-            Some(Err(StageError::PastLimit)) => Err(Errno::EFBIG),
-            None => Err(refusal(WriteCall::Write)),
-        }
+        let must_be_saved = flags.0 & (libc::O_SYNC | libc::O_DSYNC) != 0 && !data.is_empty();
+        let staged = self.session(ino, handle, |session| {
+            if must_be_saved {
+                return Err(Errno::EIO);
+            }
+            session
+                .write(placement, data)
+                .map_err(|StageError::PastLimit| Errno::EFBIG)
+        })?;
+        staged.map_or_else(
+            || Err(refusal(WriteCall::Write)),
+            |staged| staged.map(|()| written),
+        )
     }
 
     /// Count a `setattr` and, when it is a truncation that names the handle

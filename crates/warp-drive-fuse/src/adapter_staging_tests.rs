@@ -419,6 +419,32 @@ fn a_write_past_the_limit_is_too_big_and_stages_nothing() {
     assert!(counted(&adapter, WriteCall::Write, 2));
 }
 
+/// A write on an open made with `O_SYNC` or `O_DSYNC` asks to be saved
+/// before it returns. Nothing is saved, so it is refused with `EIO` and
+/// stages nothing: success would tell the writer its bytes were saved. A
+/// write of no bytes asks for nothing and succeeds.
+#[test]
+fn a_write_that_asks_to_be_saved_before_it_returns_is_refused_and_stages_nothing() {
+    let adapter = staging_adapter();
+    assert!(adapter.is_some());
+    let Some(adapter) = adapter else { return };
+
+    for synchronous in [libc::O_SYNC, libc::O_DSYNC] {
+        let handle = opened(&adapter, README, synchronous);
+        assert!(handle.is_some());
+        let Some(handle) = handle else { return };
+
+        let refused = write(&adapter, README, handle, 0, b"x", synchronous);
+        let empty = write(&adapter, README, handle, 0, b"", synchronous);
+
+        assert_eq!(refused, Err(libc::EIO));
+        assert_eq!(empty, Ok(0));
+        assert_eq!(held(&adapter, README, handle), Ok(Some(saved(README))));
+        assert_eq!(code(adapter.sync(WriteCall::Fsync, README, handle)), Ok(()));
+    }
+    assert!(counted(&adapter, WriteCall::Write, 4));
+}
+
 /// A `write` on a handle with no session is refused as it was before
 /// staging existed, on a mount with the capability and on one without, and
 /// counted either way.
