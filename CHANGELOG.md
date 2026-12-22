@@ -10,7 +10,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- Proposed write-path design, `docs/design/echo-file-aperture-write-path.md`: the write path consumes Echo's file-aperture contract, Echo decides staleness for each file, and a second writer replaces the test-only basis control. It would supersede three decisions of the unmerged G4a design and rests on twelve tests in flyingrobots/echo#1741.
+- Write-path design, `docs/design/echo-file-aperture-write-path.md`, accepted by the owner with amendments. The write path consumes Echo's file-aperture contract and Echo decides staleness for each file. A clean handle proposes nothing and a staged one is always validated. An obstructed proposal stays recoverable, and `write()` then `close()` without `fsync()` may not lose bytes silently. It supersedes three decisions of the unmerged G4a design and rests on nineteen tests merged in flyingrobots/echo#1741.
 - `rust-toolchain.toml` pins the toolchain for local builds, so a local build uses the same compiler as CI and the acceptance images.
 - `docs/topics/echo-observation-seam/` is the living reference for what WARP DRIVE calls in Echo, the sibling-checkout build arrangement, and the Echo commit the seam is currently validated against.
 
