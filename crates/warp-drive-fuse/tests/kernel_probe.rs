@@ -44,9 +44,12 @@ mod environment;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -101,8 +104,24 @@ const KEPT: Duration = Duration::from_secs(600);
 /// mount point.
 static PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// Which length the probe answers with when the kernel asks on behalf of a
+/// handle that has a length of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lengths {
+    /// The handle's own length, always. This is what the staging mount does.
+    Own,
+    /// The saved length, always.
+    Saved,
+    /// The saved length to the truncation itself, and the handle's own to a
+    /// `getattr` that names it.
+    SavedToTruncation,
+    /// The handle's own length when it is longer than the saved one, and the
+    /// saved length otherwise.
+    NeverShorter,
+}
+
 /// How one probe mount is configured.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 struct ProbeOptions {
     /// Ask the kernel to deliver `O_TRUNC` with the `open` itself.
     atomic_o_trunc: bool,
@@ -115,6 +134,40 @@ struct ProbeOptions {
     /// Answer a read that names no lock owner with the saved bytes, whatever
     /// handle it names.
     saved_bytes_for_ownerless_reads: bool,
+    /// The bytes the file holds.
+    saved: &'static [u8],
+    /// Which length a handle that has its own is answered with.
+    lengths: Lengths,
+    /// Take a truncation that names no handle to be of the thread's newest
+    /// open, if that thread has looked nothing up since it.
+    o_trunc_by_thread: bool,
+    /// Answer every lookup of the file with a node never given out before,
+    /// so that two opens by path share none of the kernel's state for a file.
+    node_for_each_lookup: bool,
+    /// While a node has more than one open, never answer for it with less
+    /// than the saved length, and refuse with `ESTALE` an open with
+    /// `O_TRUNC` of a node that is open already.
+    guard_shared_nodes: bool,
+}
+
+impl std::fmt::Debug for ProbeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProbeOptions")
+            .field("atomic_o_trunc", &self.atomic_o_trunc)
+            .field("writer_direct_io", &self.writer_direct_io)
+            .field("reader_direct_io", &self.reader_direct_io)
+            .field("attr_ttl", &self.attr_ttl)
+            .field(
+                "saved_bytes_for_ownerless_reads",
+                &self.saved_bytes_for_ownerless_reads,
+            )
+            .field("saved_length", &self.saved.len())
+            .field("lengths", &self.lengths)
+            .field("o_trunc_by_thread", &self.o_trunc_by_thread)
+            .field("node_for_each_lookup", &self.node_for_each_lookup)
+            .field("guard_shared_nodes", &self.guard_shared_nodes)
+            .finish()
+    }
 }
 
 impl ProbeOptions {
@@ -127,6 +180,11 @@ impl ProbeOptions {
             reader_direct_io: false,
             attr_ttl: KEPT,
             saved_bytes_for_ownerless_reads: false,
+            saved: SAVED,
+            lengths: Lengths::Own,
+            o_trunc_by_thread: false,
+            node_for_each_lookup: false,
+            guard_shared_nodes: false,
         }
     }
 
@@ -139,6 +197,11 @@ impl ProbeOptions {
             reader_direct_io: true,
             attr_ttl: Duration::ZERO,
             saved_bytes_for_ownerless_reads: false,
+            saved: SAVED,
+            lengths: Lengths::Own,
+            o_trunc_by_thread: false,
+            node_for_each_lookup: false,
+            guard_shared_nodes: false,
         }
     }
 }
@@ -196,6 +259,15 @@ struct ProbeState {
     copies: HashMap<u64, Vec<u8>>,
     /// Every call about the file, in the order it arrived.
     seen: Vec<Seen>,
+    /// How many nodes it has given out beyond the first.
+    nodes: u64,
+    /// The handle each node's first open for writing was given.
+    node_writers: HashMap<u64, u64>,
+    /// How many handles each node has open.
+    node_opens: HashMap<u64, u64>,
+    /// The handle of each thread's newest open, until the thread looks
+    /// something up.
+    just_opened: HashMap<u32, u64>,
 }
 
 /// The probe filesystem: a root directory holding one file.
@@ -236,13 +308,40 @@ impl ProbeFs {
         }
     }
 
-    /// The file's attributes as `handle` is to see them: the length of its
-    /// private copy if it has one, and the saved length otherwise.
-    fn file_attr(&self, state: &ProbeState, handle: Option<u64>) -> FileAttr {
-        let bytes = handle
+    /// The attributes of the file as node `ino`, as `handle` is to see them:
+    /// the length of its private copy if it has one and the options let it be
+    /// told, and the saved length otherwise.
+    ///
+    /// With a node for each lookup, a question that names no handle is about
+    /// the one open that node was given to, so it is answered for that open.
+    fn file_attr(
+        &self,
+        state: &ProbeState,
+        ino: u64,
+        handle: Option<u64>,
+        for_a_truncation: bool,
+    ) -> FileAttr {
+        let saved = self.options.saved.len();
+        let handle = handle.or_else(|| {
+            self.options
+                .node_for_each_lookup
+                .then(|| state.node_writers.get(&ino).copied())
+                .flatten()
+        });
+        let own = handle
             .and_then(|handle| state.copies.get(&handle))
-            .map_or(SAVED, Vec::as_slice);
-        self.attr(FILE_INO, FileType::RegularFile, bytes.len() as u64)
+            .map_or(saved, Vec::len);
+        let shared = self.options.guard_shared_nodes
+            && state.node_opens.get(&ino).is_some_and(|opens| *opens > 1);
+        let told = match self.options.lengths {
+            _ if shared => own.max(saved),
+            Lengths::Own => own,
+            Lengths::Saved => saved,
+            Lengths::SavedToTruncation if for_a_truncation => saved,
+            Lengths::SavedToTruncation => own,
+            Lengths::NeverShorter => own.max(saved),
+        };
+        self.attr(ino, FileType::RegularFile, told as u64)
     }
 }
 
@@ -269,12 +368,19 @@ impl fuser::Filesystem for ProbeFs {
         Ok(())
     }
 
-    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+    fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         if parent.0 == ROOT_INO && name == OsStr::new(FILE_NAME) {
-            let state = self.state();
+            let mut state = self.state();
+            state.just_opened.remove(&req.pid());
+            let ino = if self.options.node_for_each_lookup {
+                state.nodes += 1;
+                FILE_INO + state.nodes
+            } else {
+                FILE_INO
+            };
             reply.entry(
                 &self.options.attr_ttl,
-                &self.file_attr(&state, None),
+                &self.file_attr(&state, ino, None, false),
                 Generation(0),
             );
         } else {
@@ -288,30 +394,44 @@ impl fuser::Filesystem for ProbeFs {
                 &self.options.attr_ttl,
                 &self.attr(ROOT_INO, FileType::Directory, 0),
             ),
-            FILE_INO => {
+            FILE_INO.. => {
                 let handle = fh.map(|fh| fh.0);
                 let mut state = self.state();
                 state.seen.push(Seen::Getattr { handle });
-                reply.attr(&self.options.attr_ttl, &self.file_attr(&state, handle));
+                reply.attr(
+                    &self.options.attr_ttl,
+                    &self.file_attr(&state, ino.0, handle, false),
+                );
             }
             _ => reply.error(Errno::ENOENT),
         }
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        if ino.0 != FILE_INO {
+    fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        if ino.0 < FILE_INO {
             reply.error(Errno::EISDIR);
             return;
         }
         let for_writing = flags.acc_mode() != OpenAccMode::O_RDONLY;
         let o_trunc = flags.0 & libc::O_TRUNC != 0;
         let mut state = self.state();
+        if self.options.guard_shared_nodes && o_trunc && state.node_opens.contains_key(&ino.0) {
+            reply.error(Errno::ESTALE);
+            return;
+        }
+        *state.node_opens.entry(ino.0).or_default() += 1;
         state.opened += 1;
         let handle = state.opened;
         if for_writing {
-            let copy = if o_trunc { Vec::new() } else { SAVED.to_vec() };
+            let copy = if o_trunc {
+                Vec::new()
+            } else {
+                self.options.saved.to_vec()
+            };
             state.copies.insert(handle, copy);
+            state.node_writers.entry(ino.0).or_insert(handle);
         }
+        state.just_opened.insert(req.pid(), handle);
         state.seen.push(Seen::Open {
             handle,
             for_writing,
@@ -352,7 +472,8 @@ impl fuser::Filesystem for ProbeFs {
         } else {
             state.copies.get(&fh.0)
         };
-        reply.data(slice(own.map_or(SAVED, Vec::as_slice), offset, size));
+        let bytes = own.map_or(self.options.saved, Vec::as_slice);
+        reply.data(slice(bytes, offset, size));
     }
 
     fn write(
@@ -391,7 +512,7 @@ impl fuser::Filesystem for ProbeFs {
 
     fn setattr(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         _mode: Option<u32>,
         _uid: Option<u32>,
@@ -407,17 +528,26 @@ impl fuser::Filesystem for ProbeFs {
         _flags: Option<BsdFileFlags>,
         reply: ReplyAttr,
     ) {
-        if ino.0 != FILE_INO {
+        if ino.0 < FILE_INO {
             reply.error(Errno::EPERM);
             return;
         }
-        let handle = fh.map(|fh| fh.0);
+        let named = fh.map(|fh| fh.0);
         let mut state = self.state();
+        let handle = named.or_else(|| {
+            self.options
+                .o_trunc_by_thread
+                .then(|| state.just_opened.get(&req.pid()).copied())
+                .flatten()
+        });
         if let Some(size) = size {
-            state.seen.push(Seen::SetSize { size, handle });
-            // A size with no handle changes nothing: the probe cannot tell
-            // whose copy it was meant for. The call still succeeds, so the
-            // system call that caused it does.
+            state.seen.push(Seen::SetSize {
+                size,
+                handle: named,
+            });
+            // A size with no handle changes nothing, unless the options say
+            // whose it is: the probe cannot tell whose copy it was meant for.
+            // The call still succeeds, so the system call that caused it does.
             if let (Some(copy), Ok(len)) = (
                 handle.and_then(|handle| state.copies.get_mut(&handle)),
                 usize::try_from(size),
@@ -425,7 +555,10 @@ impl fuser::Filesystem for ProbeFs {
                 copy.resize(len, 0);
             }
         }
-        reply.attr(&self.options.attr_ttl, &self.file_attr(&state, handle));
+        reply.attr(
+            &self.options.attr_ttl,
+            &self.file_attr(&state, ino.0, handle, size.is_some()),
+        );
     }
 
     fn flush(
@@ -442,14 +575,21 @@ impl fuser::Filesystem for ProbeFs {
     fn release(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         fh: FileHandle,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        self.state().copies.remove(&fh.0);
+        let mut state = self.state();
+        state.copies.remove(&fh.0);
+        if let Some(opens) = state.node_opens.get_mut(&ino.0) {
+            *opens -= 1;
+            if *opens == 0 {
+                state.node_opens.remove(&ino.0);
+            }
+        }
         reply.ok();
     }
 }
@@ -458,6 +598,8 @@ impl fuser::Filesystem for ProbeFs {
 struct Probe {
     mount_point: PathBuf,
     state: Arc<Mutex<ProbeState>>,
+    /// The bytes its file holds.
+    saved: &'static [u8],
     /// Held for its `Drop`, which unmounts.
     _session: BackgroundSession,
 }
@@ -519,6 +661,7 @@ impl Probe {
         );
         Ok(Some(Self {
             mount_point,
+            saved: options.saved,
             state,
             _session: session,
         }))
@@ -1305,5 +1448,750 @@ fn saved_bytes_for_ownerless_reads_keep_unsaved_bytes_out_of_every_mapping() -> 
     assert_eq!(mapped.reader_mapped_before, SAVED);
     assert_eq!(mapped.reader_mapped_after, SAVED);
     assert_eq!(mapped.writer_read, staged(OVERWRITE));
+    Ok(())
+}
+
+// ── Whether a handle's length can be kept from everyone else ────────────
+
+/// A file longer than a page, on any page size up to 64 KiB: three times
+/// that many bytes.
+static LONG: [u8; 3 * 65_536] = [b'L'; 3 * 65_536];
+
+/// The environment variable that tells the second process which file to map.
+const MAPPED_FILE: &str = "WARP_DRIVE_PROBE_MAPPED_FILE";
+
+/// What the second process prints before each summary of what it read.
+const HELD: &str = "SECOND PROCESS HELD ";
+
+/// The name of the test that is the second process.
+const SECOND_PROCESS: &str = "the_second_process_maps_the_probes_file_and_reads_it_twice";
+
+/// How many bytes the second process reports from the start of its mapping,
+/// and how many from its end.
+const EDGE: usize = 8;
+
+/// Not a test of its own. It is the second process of the tests below, which
+/// start this test binary again to run it with the file to map in
+/// `MAPPED_FILE`. It maps the file privately and reports the mapping's first
+/// bytes and then its last ones, waits for a line on its input, and reports
+/// both again. Started any other way it does nothing.
+///
+/// It is a process of its own because reading a mapping past the end of its
+/// file ends the process that reads it.
+#[test]
+#[ignore = "the second process of the isolation tests, which start it themselves"]
+fn the_second_process_maps_the_probes_file_and_reads_it_twice() -> Result<(), String> {
+    let Some(path) = std::env::var_os(MAPPED_FILE) else {
+        return Ok(());
+    };
+    let file = File::open(path).map_err(|error| format!("open failed: {error}"))?;
+    let mapping = map_privately(&file)?;
+    let report = || {
+        println!("{HELD}{}", mapping[..EDGE].escape_ascii());
+        println!("{HELD}{}", mapping[mapping.len() - EDGE..].escape_ascii());
+    };
+    report();
+    let mut word = String::new();
+    io::stdin()
+        .read_line(&mut word)
+        .map_err(|error| format!("no word from the first process: {error}"))?;
+    report();
+    Ok(())
+}
+
+/// What became of a process that had the file mapped while another open
+/// staged a change nobody saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bystander {
+    /// It read the saved bytes again at both ends of its mapping, and ended
+    /// normally.
+    KeptTheFile,
+    /// It read the start of its mapping again, and reading the end of it
+    /// ended it with `SIGBUS`.
+    LostTheEnd,
+    /// Reading the start of its mapping ended it with `SIGBUS`.
+    LostTheFile,
+}
+
+/// Start a second process that maps the probe's file and reads it, make
+/// `change` in this one, and report what became of the second process when
+/// it read its mapping again. Whatever `change` returns is held open until
+/// then.
+fn bystander_of<T>(
+    options: ProbeOptions,
+    change: impl FnOnce(&Probe) -> Result<T, String>,
+) -> Result<Option<Bystander>, String> {
+    let Some(probe) = Probe::mount(options)? else {
+        return Ok(None);
+    };
+    bystander_that_maps(&probe, &probe.file(), || change(&probe)).map(Some)
+}
+
+/// The same on a mounted probe, with a second process that opens the file
+/// as `mapped`.
+fn bystander_that_maps<T>(
+    probe: &Probe,
+    mapped: &std::path::Path,
+    change: impl FnOnce() -> Result<T, String>,
+) -> Result<Bystander, String> {
+    let saved = probe.saved;
+    let this_binary =
+        std::env::current_exe().map_err(|error| format!("no path to this binary: {error}"))?;
+    let mut child = Command::new(this_binary)
+        .args(["--exact", SECOND_PROCESS, "--ignored", "--nocapture"])
+        .env(MAPPED_FILE, mapped)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("the second process did not start: {error}"))?;
+    let output = child.stdout.take().ok_or("the second process is silent")?;
+    let mut held = BufReader::new(output).lines().filter_map(|line| {
+        let line = line.ok()?;
+        line.split_once(HELD).map(|(_, rest)| rest.to_owned())
+    });
+    let start = saved[..EDGE].escape_ascii().to_string();
+    let end = saved[saved.len() - EDGE..].escape_ascii().to_string();
+    let first = [held.next(), held.next()];
+    if first != [Some(start.clone()), Some(end.clone())] {
+        return Err(format!("the second process first read {first:?}"));
+    }
+
+    let kept_open = change()?;
+    let mut input = child.stdin.take().ok_or("the second process is deaf")?;
+    input
+        .write_all(b"read again\n")
+        .map_err(|error| format!("the second process was not told to go on: {error}"))?;
+    drop(input);
+    let again = [held.next(), held.next()];
+    let status = child
+        .wait()
+        .map_err(|error| format!("the second process could not be waited for: {error}"))?;
+    drop(kept_open);
+    println!("BYSTANDER: read {again:?} again and ended with {status}");
+
+    let bus_error = status.signal() == Some(libc::SIGBUS);
+    match again {
+        [Some(a), Some(b)] if a == start && b == end && status.success() => {
+            Ok(Bystander::KeptTheFile)
+        }
+        [Some(a), None] if a == start && bus_error => Ok(Bystander::LostTheEnd),
+        [None, None] if bus_error => Ok(Bystander::LostTheFile),
+        other => Err(format!(
+            "the second process read {other:?} and ended with {status}"
+        )),
+    }
+}
+
+/// Open the probe's file for reading and writing.
+fn open_to_write(probe: &Probe) -> Result<File, String> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(probe.file())
+        .map_err(|error| format!("open for writing failed: {error}"))
+}
+
+/// Open the probe's file for writing with `O_TRUNC`.
+fn open_truncated(probe: &Probe) -> Result<File, String> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(probe.file())
+        .map_err(|error| format!("open with O_TRUNC failed: {error}"))
+}
+
+/// Open the probe's file and truncate it to `size` through that open.
+fn truncated_to(probe: &Probe, size: u64) -> Result<File, String> {
+    let writer = open_to_write(probe)?;
+    writer
+        .set_len(size)
+        .map_err(|error| format!("ftruncate failed: {error}"))?;
+    Ok(writer)
+}
+
+/// Where a seek to the end of `file` lands.
+fn end_of(mut file: &File) -> Result<u64, String> {
+    file.seek(SeekFrom::End(0))
+        .map_err(|error| format!("lseek failed: {error}"))
+}
+
+/// The length a `stat` of the probe's file by path reports.
+fn stat_the_path(probe: &Probe) -> Result<u64, String> {
+    fs::metadata(probe.file())
+        .map(|metadata| metadata.len())
+        .map_err(|error| format!("stat failed: {error}"))
+}
+
+/// What one way of answering for lengths gives every surface that shows one.
+/// Each field was measured on a probe mount of its own.
+#[derive(Debug, PartialEq, Eq)]
+struct Isolation {
+    /// Whether, after a truncation to nothing, `read()` through the
+    /// truncating open returns nothing and through another the saved bytes.
+    each_reads_its_own: bool,
+    /// Where a seek to the end lands for a handle truncated to nothing.
+    end_when_truncated: u64,
+    /// Where it lands for a handle that wrote nine bytes past the end.
+    end_when_extended: u64,
+    /// Where it lands for the truncated handle once another open has asked
+    /// for the length of the path.
+    end_after_a_stat: u64,
+    /// What a `stat` of the path reports while a handle is truncated.
+    path_when_truncated: u64,
+    /// Where the second of two appends of four bytes arrives, and where the
+    /// descriptor is afterwards.
+    appends: (u64, u64),
+    /// The same with a `stat` of the path between the two.
+    appends_around_a_stat: (u64, u64),
+    /// A process with the file mapped, after an `ftruncate()` to nothing.
+    beside_ftruncate: Bystander,
+    /// The same, when the truncating handle then seeks to its end.
+    beside_ftruncate_and_a_seek: Bystander,
+    /// The same, after an `open()` with `O_TRUNC`.
+    beside_o_trunc: Bystander,
+}
+
+/// Where the second of two four-byte appends arrives, and where the
+/// descriptor is afterwards.
+fn second_append_and_position(probe: &Probe, stat_between: bool) -> Result<(u64, u64), String> {
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(probe.file())
+        .map_err(|error| format!("open for appending failed: {error}"))?;
+    for (index, bytes) in [b"one\n", b"two\n"].into_iter().enumerate() {
+        if index == 1 && stat_between {
+            stat_the_path(probe)?;
+        }
+        file.write_all(bytes)
+            .map_err(|error| format!("append failed: {error}"))?;
+    }
+    let arrived = probe
+        .seen()
+        .iter()
+        .rev()
+        .find_map(|call| match call {
+            Seen::Write { offset, .. } => Some(*offset),
+            _ => None,
+        })
+        .ok_or("no write arrived")?;
+    file.stream_position()
+        .map(|position| (arrived, position))
+        .map_err(|error| format!("lseek failed: {error}"))
+}
+
+/// Measure every surface under `options`. `None` means this environment
+/// skipped.
+fn isolation(options: ProbeOptions) -> Result<Option<Isolation>, String> {
+    let Some(probe) = Probe::mount(options)? else {
+        return Ok(None);
+    };
+    let reader =
+        File::open(probe.file()).map_err(|error| format!("open for reading failed: {error}"))?;
+    let truncated = truncated_to(&probe, 0)?;
+    let path_when_truncated = stat_the_path(&probe)?;
+    let each_reads_its_own =
+        read_all(&truncated)?.is_empty() && read_all(&reader)? == options.saved;
+    let end_when_truncated = end_of(&truncated)?;
+    stat_the_path(&probe)?;
+    let end_after_a_stat = end_of(&truncated)?;
+    let extended = open_to_write(&probe)?;
+    extended
+        .write_all_at(EXTEND.bytes, options.saved.len() as u64)
+        .map_err(|error| format!("write failed: {error}"))?;
+    let end_when_extended = end_of(&extended)?;
+
+    let Some(probe) = Probe::mount(options)? else {
+        return Ok(None);
+    };
+    let appends = second_append_and_position(&probe, false)?;
+    let appends_around_a_stat = second_append_and_position(&probe, true)?;
+
+    let (Some(beside_ftruncate), Some(beside_ftruncate_and_a_seek), Some(beside_o_trunc)) = (
+        bystander_of(options, |probe| truncated_to(probe, 0))?,
+        bystander_of(options, |probe| {
+            let writer = truncated_to(probe, 0)?;
+            end_of(&writer)?;
+            Ok(writer)
+        })?,
+        bystander_of(options, open_truncated)?,
+    ) else {
+        return Ok(None);
+    };
+    let measured = Isolation {
+        each_reads_its_own,
+        end_when_truncated,
+        end_when_extended,
+        end_after_a_stat,
+        path_when_truncated,
+        appends,
+        appends_around_a_stat,
+        beside_ftruncate,
+        beside_ftruncate_and_a_seek,
+        beside_o_trunc,
+    };
+    println!("ISOLATION on kernel {}: {measured:?}", kernel_release());
+    Ok(Some(measured))
+}
+
+/// The staging mount's own rules, with `lengths` in place of its rule for
+/// lengths.
+const fn staging_rules(lengths: Lengths) -> ProbeOptions {
+    ProbeOptions {
+        atomic_o_trunc: true,
+        saved_bytes_for_ownerless_reads: true,
+        lengths,
+        ..ProbeOptions::uncached()
+    }
+}
+
+/// Nothing is wrong for anyone but the handles and processes the fields
+/// name: what the kernel would show if each open had the file to itself.
+const EVERY_GUARANTEE: Isolation = Isolation {
+    each_reads_its_own: true,
+    end_when_truncated: 0,
+    end_when_extended: SAVED_END + 9,
+    end_after_a_stat: 0,
+    path_when_truncated: SAVED_END,
+    appends: (SAVED_END + 4, SAVED_END + 8),
+    appends_around_a_stat: (SAVED_END + 4, SAVED_END + 8),
+    beside_ftruncate: Bystander::KeptTheFile,
+    beside_ftruncate_and_a_seek: Bystander::KeptTheFile,
+    beside_o_trunc: Bystander::KeptTheFile,
+};
+
+/// Answering every question for a handle with the handle's own length, as
+/// the staging mount does, gives the handle the right end and ends a process
+/// that maps the file, however the truncation was made.
+#[test]
+fn a_handles_own_length_ends_a_process_that_maps_the_file() -> Result<(), String> {
+    let Some(measured) = isolation(staging_rules(Lengths::Own))? else {
+        return Ok(());
+    };
+    assert_eq!(
+        measured,
+        Isolation {
+            appends_around_a_stat: (SAVED_END, SAVED_END + 4),
+            beside_ftruncate: Bystander::LostTheFile,
+            beside_ftruncate_and_a_seek: Bystander::LostTheFile,
+            beside_o_trunc: Bystander::LostTheFile,
+            ..EVERY_GUARANTEE
+        }
+    );
+    Ok(())
+}
+
+/// Answering the truncation itself with the saved length only delays the
+/// harm. The process is ended as soon as the truncated handle asks for its
+/// own end and is told it.
+#[test]
+fn hiding_the_truncation_alone_ends_the_process_at_the_handles_next_seek() -> Result<(), String> {
+    let Some(measured) = isolation(staging_rules(Lengths::SavedToTruncation))? else {
+        return Ok(());
+    };
+    assert_eq!(
+        measured,
+        Isolation {
+            appends_around_a_stat: (SAVED_END, SAVED_END + 4),
+            beside_ftruncate_and_a_seek: Bystander::LostTheFile,
+            beside_o_trunc: Bystander::LostTheFile,
+            ..EVERY_GUARANTEE
+        }
+    );
+    Ok(())
+}
+
+/// The same is true of `fstat` where the kernel names the handle for it. The
+/// process is ended exactly when `fstat` told the handle its own length, so
+/// on a kernel that names no handle it lives and `fstat` is wrong.
+#[test]
+fn an_fstat_that_reports_a_truncated_handles_own_length_ends_the_process() -> Result<(), String> {
+    let mut told = None;
+    let Some(bystander) = bystander_of(staging_rules(Lengths::SavedToTruncation), |probe| {
+        let writer = truncated_to(probe, 0)?;
+        told = Some(size_of(&writer)?);
+        Ok(writer)
+    })?
+    else {
+        return Ok(());
+    };
+    println!("FSTAT on kernel {}: told {told:?}", kernel_release());
+    let expected = match told {
+        Some(0) => Bystander::LostTheFile,
+        Some(SAVED_END) => Bystander::KeptTheFile,
+        other => return Err(format!("fstat reported {other:?}")),
+    };
+    assert_eq!(bystander, expected);
+    Ok(())
+}
+
+/// Never answering with less than the saved length keeps the process
+/// through an `ftruncate()` and everything the handle asks afterwards. A
+/// truncated handle's end is then the saved end. No reply reaches an
+/// `open()` that carries `O_TRUNC`: the kernel cuts the file short itself.
+#[test]
+fn never_answering_a_shorter_length_keeps_the_process_except_from_atomic_o_trunc()
+-> Result<(), String> {
+    let Some(measured) = isolation(staging_rules(Lengths::NeverShorter))? else {
+        return Ok(());
+    };
+    assert_eq!(
+        measured,
+        Isolation {
+            end_when_truncated: SAVED_END,
+            end_after_a_stat: SAVED_END,
+            appends_around_a_stat: (SAVED_END, SAVED_END + 4),
+            beside_o_trunc: Bystander::LostTheFile,
+            ..EVERY_GUARANTEE
+        }
+    );
+    Ok(())
+}
+
+/// Answering with the saved length always protects nobody that never
+/// answering with a shorter one does not, and loses an extended handle its
+/// end as well.
+#[test]
+fn always_answering_the_saved_length_costs_an_extended_handle_its_end_too() -> Result<(), String> {
+    let Some(measured) = isolation(staging_rules(Lengths::Saved))? else {
+        return Ok(());
+    };
+    assert_eq!(
+        measured,
+        Isolation {
+            end_when_truncated: SAVED_END,
+            end_when_extended: SAVED_END,
+            end_after_a_stat: SAVED_END,
+            appends_around_a_stat: (SAVED_END, SAVED_END + 4),
+            beside_o_trunc: Bystander::LostTheFile,
+            ..EVERY_GUARANTEE
+        }
+    );
+    Ok(())
+}
+
+/// Never shorter, with atomic `O_TRUNC` declined and the truncation that
+/// then follows the open matched to it by thread.
+const fn never_shorter_and_o_trunc_by_thread() -> ProbeOptions {
+    ProbeOptions {
+        atomic_o_trunc: false,
+        o_trunc_by_thread: true,
+        ..staging_rules(Lengths::NeverShorter)
+    }
+}
+
+/// Without atomic `O_TRUNC` the kernel sends the truncation of such an open
+/// as a call of its own, and the reply to that one is heeded. So the process
+/// survives every truncation. What is left wrong is the truncated handle's
+/// end and the position of a descriptor that appends.
+#[test]
+fn with_atomic_o_trunc_declined_the_process_survives_every_truncation() -> Result<(), String> {
+    let Some(measured) = isolation(never_shorter_and_o_trunc_by_thread())? else {
+        return Ok(());
+    };
+    assert_eq!(
+        measured,
+        Isolation {
+            end_when_truncated: SAVED_END,
+            end_after_a_stat: SAVED_END,
+            appends_around_a_stat: (SAVED_END, SAVED_END + 4),
+            ..EVERY_GUARANTEE
+        }
+    );
+    Ok(())
+}
+
+/// The truncation of an open with `O_TRUNC` names no handle, and neither
+/// does a truncation by path. They can be told apart when names are not
+/// kept: the thread that truncates by path looks the name up first, and the
+/// thread that opens does not look anything up between its open and its
+/// truncation.
+#[test]
+fn a_truncation_with_no_handle_can_be_matched_to_its_open_by_thread() -> Result<(), String> {
+    let Some(probe) = Probe::mount(never_shorter_and_o_trunc_by_thread())? else {
+        return Ok(());
+    };
+    let truncated = open_truncated(&probe)?;
+    let plain = open_to_write(&probe)?;
+    nix::unistd::truncate(&probe.file(), 0)
+        .map_err(|error| format!("truncate by path failed: {error}"))?;
+
+    let seen = probe.seen();
+    assert_eq!(
+        set_sizes(&seen),
+        [&Seen::SetSize {
+            size: 0,
+            handle: None
+        }; 2]
+    );
+    assert_eq!(read_all(&truncated)?, b"");
+    assert_eq!(read_all(&plain)?, SAVED);
+    Ok(())
+}
+
+/// A node for each lookup, with every length a handle's own.
+const fn a_node_for_each_open() -> ProbeOptions {
+    ProbeOptions {
+        node_for_each_lookup: true,
+        ..staging_rules(Lengths::Own)
+    }
+}
+
+/// When every lookup of the name is answered with a new node, each open by
+/// path has the kernel's state for a file to itself, and every guarantee
+/// holds at once.
+#[test]
+fn a_node_for_each_open_keeps_every_guarantee_at_once() -> Result<(), String> {
+    for options in [a_node_for_each_open(), a_node_for_each_open_guarded()] {
+        let Some(measured) = isolation(options)? else {
+            return Ok(());
+        };
+        assert_eq!(measured, EVERY_GUARANTEE);
+    }
+    Ok(())
+}
+
+/// `fstat` is right there too, whether or not the kernel names the handle:
+/// the node it asks about was given to one open.
+#[test]
+fn with_a_node_for_each_open_fstat_reports_the_handles_own_length() -> Result<(), String> {
+    let Some(probe) = Probe::mount(a_node_for_each_open())? else {
+        return Ok(());
+    };
+    let truncated = truncated_to(&probe, 0)?;
+    let extended = open_to_write(&probe)?;
+    extended
+        .write_all_at(EXTEND.bytes, EXTEND.offset)
+        .map_err(|error| format!("write failed: {error}"))?;
+    let reader =
+        File::open(probe.file()).map_err(|error| format!("open for reading failed: {error}"))?;
+
+    assert_eq!(size_of(&truncated)?, 0);
+    assert_eq!(size_of(&extended)?, SAVED_END + 9);
+    assert_eq!(size_of(&reader)?, SAVED_END);
+    Ok(())
+}
+
+/// The inode number `metadata` of an open file reports.
+fn inode_of(file: &File) -> Result<u64, String> {
+    file.metadata()
+        .map(|metadata| metadata.ino())
+        .map_err(|error| format!("fstat failed: {error}"))
+}
+
+/// Whether two opens of the probe's file by path can both hold an exclusive
+/// `flock` on it. The kernel keeps those locks for this filesystem.
+fn two_opens_both_lock(probe: &Probe) -> Result<bool, String> {
+    let (first, second) = (open_to_write(probe)?, open_to_write(probe)?);
+    first
+        .try_lock()
+        .map_err(|error| format!("the first lock failed: {error}"))?;
+    match second.try_lock() {
+        Ok(()) => Ok(true),
+        Err(fs::TryLockError::WouldBlock) => Ok(false),
+        Err(error) => Err(format!("the second lock failed: {error}")),
+    }
+}
+
+/// What a node for each open costs. Two opens of one path report two inode
+/// numbers, so a program that asks whether they are one file is told no.
+/// And an advisory lock one takes is not seen by the other. With one node
+/// both are as on any filesystem.
+#[test]
+fn a_node_for_each_open_splits_the_files_identity_and_its_locks() -> Result<(), String> {
+    let (Some(split), Some(whole)) = (
+        Probe::mount(a_node_for_each_open())?,
+        Probe::mount(staging_rules(Lengths::Own))?,
+    ) else {
+        return Ok(());
+    };
+    for (probe, is_split) in [(&split, true), (&whole, false)] {
+        let (first, second) = (open_to_write(probe)?, open_to_write(probe)?);
+        assert_eq!(inode_of(&first)? != inode_of(&second)?, is_split);
+        assert_eq!(two_opens_both_lock(probe)?, is_split);
+    }
+    Ok(())
+}
+
+/// An open that looks no name up gets no node of its own. Opening
+/// `/proc/self/fd/N` opens the node that descriptor has, so the two share
+/// the kernel's state again.
+#[test]
+fn reopening_a_descriptor_through_proc_shares_its_node() -> Result<(), String> {
+    let Some(probe) = Probe::mount(a_node_for_each_open())? else {
+        return Ok(());
+    };
+    let writer = open_to_write(&probe)?;
+    let reopened = File::open(format!("/proc/self/fd/{}", writer.as_raw_fd()))
+        .map_err(|error| format!("reopening the descriptor failed: {error}"))?;
+
+    assert_eq!(inode_of(&reopened)?, inode_of(&writer)?);
+    Ok(())
+}
+
+/// In a file longer than a page, a truncation to a length inside the first
+/// page leaves a mapping that page and takes the later ones. Never answering
+/// with a shorter length keeps them all.
+#[test]
+fn a_truncation_inside_the_first_page_takes_the_later_pages_from_a_mapping() -> Result<(), String> {
+    let long = |lengths| ProbeOptions {
+        saved: &LONG,
+        ..staging_rules(lengths)
+    };
+    let to_ten_bytes = |probe: &Probe| truncated_to(probe, 10);
+    let (Some(own), Some(never_shorter)) = (
+        bystander_of(long(Lengths::Own), to_ten_bytes)?,
+        bystander_of(long(Lengths::NeverShorter), to_ten_bytes)?,
+    ) else {
+        return Ok(());
+    };
+
+    assert_eq!(own, Bystander::LostTheEnd);
+    assert_eq!(never_shorter, Bystander::KeptTheFile);
+    Ok(())
+}
+
+/// What `fstat` tells a truncated handle under each way of answering. It is
+/// what the filesystem replies, so where the handle's own length may be told
+/// it is told exactly when the kernel named the handle.
+#[test]
+fn fstat_tells_a_truncated_handle_what_the_reply_allows() -> Result<(), String> {
+    for lengths in [
+        Lengths::Own,
+        Lengths::SavedToTruncation,
+        Lengths::NeverShorter,
+        Lengths::Saved,
+    ] {
+        let Some(probe) = Probe::mount(staging_rules(lengths))? else {
+            return Ok(());
+        };
+        let writer = truncated_to(&probe, 0)?;
+        let before = probe.seen().len();
+        let told = size_of(&writer)?;
+        let seen = probe.seen();
+        let named = handles_asked_about(&seen, before, seen.len()) == [Some(probe.newest_handle())];
+        println!("FSTAT under {lengths:?}: named {named}, told {told}");
+
+        let may_be_told = matches!(lengths, Lengths::Own | Lengths::SavedToTruncation);
+        let expected = if may_be_told && named { 0 } else { SAVED_END };
+        assert_eq!(told, expected, "under {lengths:?}");
+    }
+    Ok(())
+}
+
+/// A node for each lookup, with a node that two opens share guarded.
+const fn a_node_for_each_open_guarded() -> ProbeOptions {
+    ProbeOptions {
+        guard_shared_nodes: true,
+        ..a_node_for_each_open()
+    }
+}
+
+/// The path that opens the node `file` has, for this process and for others
+/// of the same user, without looking the file's name up.
+fn node_path_of(file: &File) -> PathBuf {
+    PathBuf::from(format!(
+        "/proc/{}/fd/{}",
+        std::process::id(),
+        file.as_raw_fd()
+    ))
+}
+
+/// What becomes of a process that maps a file through a node another open
+/// has too, when that open truncates to nothing, and when a third open of
+/// the node asks for `O_TRUNC`. The third open's error comes with it.
+fn beside_a_shared_node(
+    options: ProbeOptions,
+) -> Result<Option<(Bystander, Bystander, Option<i32>)>, String> {
+    let (Some(first), Some(second)) = (Probe::mount(options)?, Probe::mount(options)?) else {
+        return Ok(None);
+    };
+    let writer = open_to_write(&first)?;
+    let beside_ftruncate = bystander_that_maps(&first, &node_path_of(&writer), || {
+        writer
+            .set_len(0)
+            .map_err(|error| format!("ftruncate failed: {error}"))
+    })?;
+
+    let holder = open_to_write(&second)?;
+    let mut refused_with = None;
+    let beside_o_trunc = bystander_that_maps(&second, &node_path_of(&holder), || {
+        let opened = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(node_path_of(&holder));
+        refused_with = opened.as_ref().err().and_then(io::Error::raw_os_error);
+        Ok(opened)
+    })?;
+    Ok(Some((beside_ftruncate, beside_o_trunc, refused_with)))
+}
+
+/// A process that maps the file through a node another open shares is ended
+/// by that open's truncation, as with one node. A mount can keep it by
+/// watching for a shared node: it then never answers for that node with a
+/// shorter length, and refuses an open of it with `O_TRUNC`.
+#[test]
+fn a_shared_node_ends_the_process_unless_the_mount_guards_it() -> Result<(), String> {
+    let (Some(bare), Some(guarded)) = (
+        beside_a_shared_node(a_node_for_each_open())?,
+        beside_a_shared_node(a_node_for_each_open_guarded())?,
+    ) else {
+        return Ok(());
+    };
+    assert_eq!(bare, (Bystander::LostTheFile, Bystander::LostTheFile, None));
+    assert_eq!(
+        guarded,
+        (
+            Bystander::KeptTheFile,
+            Bystander::KeptTheFile,
+            Some(libc::ESTALE)
+        )
+    );
+    Ok(())
+}
+
+/// Opens by path that race with truncating ones, on the guarded mount. All
+/// of them are granted, and each reads its own bytes. Whether any two shared
+/// a node is printed and not asserted.
+#[test]
+fn racing_opens_by_path_are_all_granted_and_each_reads_its_own_bytes() -> Result<(), String> {
+    let Some(probe) = Probe::mount(a_node_for_each_open_guarded())? else {
+        return Ok(());
+    };
+    let racers = 8;
+    let start = std::sync::Barrier::new(racers);
+    let mut shared = 0;
+    for _ in 0..100 {
+        let opened = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..racers)
+                .map(|racer| {
+                    let (start, probe) = (&start, &probe);
+                    scope.spawn(move || {
+                        start.wait();
+                        if racer % 2 == 0 {
+                            open_truncated(probe)
+                        } else {
+                            open_to_write(probe)
+                        }
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().map_err(|_| "a racer panicked".to_owned())?)
+                .collect::<Result<Vec<File>, String>>()
+        })?;
+        let mut inodes = Vec::new();
+        for (racer, file) in opened.iter().enumerate() {
+            let expected: &[u8] = if racer % 2 == 0 { b"" } else { SAVED };
+            assert_eq!(read_all(file)?, expected);
+            inodes.push(inode_of(file)?);
+        }
+        inodes.sort_unstable();
+        inodes.dedup();
+        shared += racers - inodes.len();
+    }
+    println!("RACING: {shared} of 800 opens shared a node with another");
     Ok(())
 }
