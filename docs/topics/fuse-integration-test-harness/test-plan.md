@@ -14,6 +14,7 @@ this file; do not renumber on edit, append instead.
 | HARNESS-04 | `Failed` (mkdir/spawn/timeout) is always a hard failure, regardless of `WARP_DRIVE_REQUIRE_FUSE` | — | — | Gap: no test exercises this path at all today — doing so would mean deliberately breaking mount setup (e.g. pointing at a bad binary path) inside a test, which nothing here does yet |
 | HARNESS-05 | `Drop` kills the child (not just attempts unmount) when both `fusermount3` and `fusermount` fail, so `wait()` cannot hang | — | — | Gap: no test simulates both unmount commands failing; this is a code-review-verified fix (see PR #27), not a regression-tested one |
 | HARNESS-06 | CI (`ubuntu-latest`, `Unit tests` job) genuinely has working FUSE support, not just a passing skip | CI log inspection | Directly inspected twice: once for the initial `mount_smoke` merge (PR #26), again after adding `WARP_DRIVE_REQUIRE_FUSE=1` (PR #27) — both show the positive success line, not a skip | Implemented |
+| HARNESS-07 | Two tests in one binary can mount the same gate at once, each at its own mount point | `WARP_DRIVE_REQUIRE_FUSE=1 cargo test -p warp-drive-fuse --test mount_smoke -- --show-output`, whose two tests both mount `g1` on parallel threads | Run in the acceptance image on 2026-12-21: `test result: ok. 2 passed`, with both success lines printed. The `Unit tests` job runs the same two tests | Implemented (CI) |
 
 ## Coverage note
 

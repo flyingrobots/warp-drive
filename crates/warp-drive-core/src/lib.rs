@@ -167,6 +167,22 @@ impl VirtualNode {
     }
 }
 
+/// Names of the root directories whose files the mount synthesizes.
+const SYNTHESIZED_ROOT_DIRECTORIES: [&[u8]; 2] = [b".warp", b"echo"];
+
+/// A regular file whose bytes are the mount's content, as opposed to a
+/// diagnostic or a runtime projection the mount synthesizes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentFile<'a> {
+    /// Inode of the file.
+    pub ino: Ino,
+    /// Path from the mount root, starting with `/`. Raw bytes, not assumed
+    /// to be UTF-8.
+    pub path: Vec<u8>,
+    /// The file's bytes.
+    pub bytes: &'a [u8],
+}
+
 /// The complete virtual filesystem tree for the G1 gate.
 ///
 /// Inode assignment:
@@ -545,6 +561,38 @@ impl FixtureTree {
         }
     }
 
+    /// Return the tree's content files in inode order, each with its path
+    /// from the mount root.
+    ///
+    /// A content file is a regular file outside the root directories the
+    /// mount synthesizes, `/.warp/` and `/echo/`. Those hold diagnostics and
+    /// a runtime projection. A symbolic link is not a content file.
+    #[must_use]
+    pub fn content_files(&self) -> Vec<ContentFile<'_>> {
+        let mut files = Vec::new();
+        let mut pending = vec![(ROOT_INO, Vec::new())];
+        while let Some((directory, prefix)) = pending.pop() {
+            let Some(entries) = self.readdir_entries(directory) else {
+                continue;
+            };
+            for (ino, name) in entries {
+                if directory == ROOT_INO && SYNTHESIZED_ROOT_DIRECTORIES.contains(&name) {
+                    continue;
+                }
+                let mut path = prefix.clone();
+                path.push(b'/');
+                path.extend_from_slice(name);
+                match self.get(ino).map(|node| &node.content) {
+                    Some(NodeContent::Bytes(bytes)) => files.push(ContentFile { ino, path, bytes }),
+                    Some(NodeContent::Children(_)) => pending.push((ino, path)),
+                    Some(NodeContent::Link(_)) | None => {}
+                }
+            }
+        }
+        files.sort_by_key(|file| file.ino.0);
+        files
+    }
+
     fn replace_file_bytes(&mut self, ino: Ino, bytes: Vec<u8>) -> Result<(), FixtureTreeError> {
         let Some(node) = self.nodes.get_mut(&ino) else {
             return Err(FixtureTreeError::MissingMetadataInode(ino));
@@ -668,6 +716,57 @@ mod tests {
     fn node_count_reflects_the_real_g1_fixture_size() {
         let tree = FixtureTree::new();
         assert_eq!(tree.node_count(), 13);
+    }
+
+    /// `(ino, path)` of each content file, in the order the tree reports.
+    fn content_paths(tree: &FixtureTree) -> Vec<(u64, String)> {
+        tree.content_files()
+            .iter()
+            .map(|file| (file.ino.0, String::from_utf8_lossy(&file.path).into_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn content_files_are_the_regular_files_outside_the_synthesized_directories() {
+        let tree = FixtureTree::new();
+
+        assert_eq!(
+            content_paths(&tree),
+            [
+                (2, "/README.md".to_owned()),
+                (3, "/package.json".to_owned()),
+                (5, "/src/main.ts".to_owned()),
+                (6, "/src/lib.ts".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_content_file_carries_the_bytes_the_tree_serves() {
+        let tree = FixtureTree::new();
+
+        let files = tree.content_files();
+
+        assert_eq!(files.len(), 4);
+        for file in files {
+            assert_eq!(file.bytes, regular_file_bytes(&tree, file.ino));
+        }
+    }
+
+    /// `/echo/head.json` is projected by the Echo runtime and `/.warp/` holds
+    /// diagnostics. Neither is content, with or without the G2b extension.
+    #[test]
+    fn the_echo_head_file_and_the_warp_diagnostics_are_not_content_files() {
+        let plain = FixtureTree::new();
+        let extended = FixtureTree::with_warp_metadata_and_echo_head_file(
+            b"coord".to_vec(),
+            b"runtime".to_vec(),
+            b"{}".to_vec(),
+        )
+        .unwrap_or_else(|_| FixtureTree::new());
+
+        assert_eq!(extended.node_count(), 15);
+        assert_eq!(content_paths(&extended), content_paths(&plain));
     }
 
     #[test]

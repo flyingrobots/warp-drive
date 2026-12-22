@@ -56,7 +56,9 @@ jobs:
     name: Echo pinned
     uses: ./.github/workflows/echo-seam.yml
     with:
-      # The Echo commit the observation seam is validated against. This line
-      # is the one place it is named. Moving it is a deliberate change: see
+      # The Echo commit the observation seam is validated against. It is the
+      # same commit as the `echo-file-aperture` revision in the root
+      # Cargo.toml, and `cargo test -p xtask` fails when the two differ.
+      # Moving it is a deliberate change: see
       # docs/topics/echo-observation-seam/README.md.
-      echo_ref: 845b53191fa487233b6e99f51af0c02551cdb06b
+      echo_ref: b2c1cecc6c5fe27fbe86d6cc1e59278ec303217b

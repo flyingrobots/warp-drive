@@ -26,6 +26,7 @@ workspace = true
 
 [dependencies]
 warp-drive-core    = { workspace = true }
+echo-file-aperture = { workspace = true }
 clap               = { workspace = true }
 fuser              = { workspace = true }
 libc               = { workspace = true }

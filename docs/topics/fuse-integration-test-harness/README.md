@@ -30,14 +30,13 @@ mount lifecycle helper:
   `cargo run`) against a fresh temp directory with the given `--gate` value,
   polls `/proc/mounts` for a `fuse`-family entry at that exact path, and
   returns once it appears (or times out at 5s).
+- Each mount gets its own directory, named from the process ID and a per-process sequence number. Tests in one binary run on parallel threads of one process, so two of them can mount the same gate at once.
 - `Drop` unmounts (`fusermount3 -u`, falling back to `fusermount -u`), kills
   the child if both unmount attempts failed (so a stuck child can't make
   `wait()` hang forever), reaps it, and removes the temp directory.
 - `guard.path()` gives the live mount point for opening files under it.
 
-`crates/warp-drive-fuse/tests/mount_smoke.rs` is the one test using it today
-— a smoke test proving the harness itself against the existing G1 read-only
-surface.
+`crates/warp-drive-fuse/tests/mount_smoke.rs` holds the two tests using it today. One is a smoke test proving the harness itself against the existing G1 read-only surface. The other is a golden test: every content file reads the fixture's bytes through a real mount, and `stat` reports that length.
 
 ## The `Unavailable` / `Failed` distinction
 

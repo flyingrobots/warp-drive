@@ -27,6 +27,12 @@ edition     = "2024"
 [workspace.dependencies]
 warp-drive-core = { path = "crates/warp-drive-core" }
 
+# Echo's file-aperture contract, pinned to one Echo commit. `echo_ref` in
+# `.github/workflows/ci.yml` names the same commit for the read seam, and
+# `cargo test -p xtask` fails when the two differ. Move both in one pull
+# request: docs/topics/echo-observation-seam/README.md says how.
+echo-file-aperture = { git = "https://github.com/flyingrobots/echo", rev = "b2c1cecc6c5fe27fbe86d6cc1e59278ec303217b" }
+
 clap               = { version = "4",    features = ["derive"] }
 fuser              = { version = "0.17" }
 libc               = "0.2"

@@ -15,12 +15,19 @@
 //! of interior-mutable state in this crate — the fixture tree itself stays
 //! immutable.
 //!
-//! **Layer:** platform (FUSE glue; depends on `warp-drive-core` only).
+//! The tree gives the mount its shape. The bytes and size of a content file
+//! come from its projection in Echo's file aperture (see [`ContentSites`]),
+//! which the adapter fills from the tree when it is built.
+//!
+//! **Layer:** platform (FUSE glue; depends on `warp-drive-core` and, through
+//! [`ContentSites`], on Echo's `echo-file-aperture` contract).
 
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::time::{Duration, SystemTime};
 
+use echo_file_aperture::{FileApertureError, FileContentProjection};
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, FopenFlags, Generation, INodeNo, LockOwner, OpenAccMode,
     OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen,
@@ -28,6 +35,7 @@ use fuser::{
 };
 use warp_drive_core::{FixtureTree, Ino, NodeContent, NodeKind, VirtualNode, WARP_STATS_INO};
 
+use crate::sites::ContentSites;
 use crate::stats::MountStats;
 
 /// Kernel attribute cache TTL for ordinary (non-diagnostic) inodes.
@@ -48,15 +56,75 @@ const STATS_TTL: Duration = Duration::ZERO;
 
 /// FUSE filesystem adapter over a domain [`FixtureTree`], with live mount
 /// diagnostics.
+///
+/// The tree gives the mount its shape: names, kinds and inodes. A content
+/// file's bytes come from its projection in Echo's file aperture, held in
+/// [`ContentSites`].
 pub(crate) struct FuseAdapter {
     tree: FixtureTree,
     stats: MountStats,
+    sites: ContentSites,
 }
 
 impl FuseAdapter {
-    /// Wrap a [`FixtureTree`] and its [`MountStats`] in the FUSE adapter.
-    pub(crate) const fn new(tree: FixtureTree, stats: MountStats) -> Self {
-        Self { tree, stats }
+    /// Wrap a [`FixtureTree`] and its [`MountStats`] in the FUSE adapter,
+    /// observing the tree's content files into Echo's in-memory aperture.
+    ///
+    /// # Errors
+    ///
+    /// Returns the aperture's error if a content file cannot be observed.
+    pub(crate) fn new(tree: FixtureTree, stats: MountStats) -> Result<Self, FileApertureError> {
+        let sites = ContentSites::observe(&tree)?;
+        Ok(Self::with_sites(tree, stats, sites))
+    }
+
+    /// Wrap a tree, its stats and content sites that were observed already.
+    const fn with_sites(tree: FixtureTree, stats: MountStats, sites: ContentSites) -> Self {
+        Self { tree, stats, sites }
+    }
+
+    /// The bytes `read()` serves for `ino`, or the errno it replies.
+    ///
+    /// A content file is served from its projection, so the aperture is the
+    /// one source of its bytes. A regular file with no site is a diagnostic
+    /// and is served from the tree.
+    fn file_bytes(&self, ino: Ino) -> Result<Cow<'_, [u8]>, Errno> {
+        if let Some(projection) = self.content(ino)? {
+            return Ok(Cow::Owned(projection.bytes));
+        }
+        match self.tree.get(ino).map(|node| &node.content) {
+            Some(NodeContent::Bytes(bytes)) => Ok(Cow::Borrowed(bytes)),
+            Some(NodeContent::Children(_) | NodeContent::Link(_)) => Err(Errno::EISDIR),
+            None => Err(Errno::ENOENT),
+        }
+    }
+
+    /// The attributes `lookup()` and `getattr()` reply for an ordinary node,
+    /// or the errno they reply.
+    ///
+    /// A content file's size is its projection's length, so `stat` and
+    /// `read` cannot disagree. Every other node reports the tree's size.
+    fn attr(&self, node: &VirtualNode) -> Result<FileAttr, Errno> {
+        let size = self
+            .content(node.ino)?
+            .map_or_else(|| node.size(), |projection| projection.byte_len);
+        Ok(node_attr_with_size(node, size))
+    }
+
+    /// The projection of `ino` if it is a content file, and `None` if it is
+    /// not one.
+    ///
+    /// A content file whose projection the aperture cannot give is `EIO`.
+    /// The tree is never a second source of a content file's bytes or size.
+    fn content(&self, ino: Ino) -> Result<Option<FileContentProjection>, Errno> {
+        match self.sites.projection(ino) {
+            None => Ok(None),
+            Some(Ok(projection)) => Ok(Some(projection)),
+            Some(Err(error)) => {
+                tracing::error!(ino = ino.0, %error, "content file has no projection");
+                Err(Errno::EIO)
+            }
+        }
     }
 
     /// Return the stats-inode's backing node iff `ino` is `WARP_STATS_INO`
@@ -94,12 +162,12 @@ const fn fuse_kind(kind: NodeKind) -> FileType {
     }
 }
 
-/// Build a fuser [`FileAttr`] from a domain [`VirtualNode`], overriding its
-/// reported size.
+/// Build a fuser [`FileAttr`] from a domain [`VirtualNode`] and the size to
+/// report for it.
 ///
-/// Used both for ordinary nodes (`size == node.size()`) and for the live
-/// stats inode, whose real content length varies from its stored sentinel
-/// bytes.
+/// The size is passed in because the tree does not always hold it: a content
+/// file's is its projection's length (see `FuseAdapter::attr`), and the live
+/// stats inode's is the length of a fresh snapshot.
 fn node_attr_with_size(node: &VirtualNode, size: u64) -> FileAttr {
     let kind = fuse_kind(node.kind);
     let perm: u16 = match node.kind {
@@ -128,12 +196,6 @@ fn node_attr_with_size(node: &VirtualNode, size: u64) -> FileAttr {
         blksize: 4096,
         flags: 0,
     }
-}
-
-/// Build a fuser [`FileAttr`] from a domain [`VirtualNode`] using its own
-/// reported size.
-fn node_attr(node: &VirtualNode) -> FileAttr {
-    node_attr_with_size(node, node.size())
 }
 
 /// Open-reply flags for a successfully opened inode.
@@ -186,7 +248,10 @@ impl fuser::Filesystem for FuseAdapter {
                     Generation(0),
                 );
             } else {
-                reply.entry(&ATTR_TTL, &node_attr(node), Generation(0));
+                match self.attr(node) {
+                    Ok(attr) => reply.entry(&ATTR_TTL, &attr, Generation(0)),
+                    Err(errno) => reply.error(errno),
+                }
             }
         } else {
             tracing::debug!(parent = parent.0, name = ?name, "lookup miss");
@@ -202,8 +267,9 @@ impl fuser::Filesystem for FuseAdapter {
             reply.attr(&STATS_TTL, &node_attr_with_size(stats_node, size));
             return;
         }
-        match self.tree.get(ino) {
-            Some(node) => reply.attr(&ATTR_TTL, &node_attr(node)),
+        match self.tree.get(ino).map(|node| self.attr(node)) {
+            Some(Ok(attr)) => reply.attr(&ATTR_TTL, &attr),
+            Some(Err(errno)) => reply.error(errno),
             None => reply.error(Errno::ENOENT),
         }
     }
@@ -252,15 +318,10 @@ impl fuser::Filesystem for FuseAdapter {
             return;
         }
         self.stats.record_read();
-        let Some(node) = self.tree.get(ino) else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-        let NodeContent::Bytes(bytes) = &node.content else {
-            reply.error(Errno::EISDIR);
-            return;
-        };
-        reply.data(slice_bytes(bytes, offset, size));
+        match self.file_bytes(ino) {
+            Ok(bytes) => reply.data(slice_bytes(&bytes, offset, size)),
+            Err(errno) => reply.error(errno),
+        }
     }
 
     fn readdir(
@@ -407,9 +468,10 @@ impl fuser::Filesystem for FuseAdapter {
 #[cfg(test)]
 mod tests {
     use super::{FuseAdapter, is_live_stats, open_reply_flags, slice_bytes};
+    use crate::sites::ContentSites;
     use crate::stats::{GateLabel, MountStats, RuntimeLabel};
-    use fuser::FopenFlags;
-    use warp_drive_core::{FixtureTree, Ino, NodeKind, WARP_STATS_INO};
+    use fuser::{Errno, FopenFlags};
+    use warp_drive_core::{ContentFile, FixtureTree, Ino, NodeContent, NodeKind, WARP_STATS_INO};
 
     #[test]
     fn open_reply_flags_grants_direct_io_only_for_live_stats() {
@@ -436,16 +498,38 @@ mod tests {
         assert!(!is_live_stats(Ino(2), Some(NodeKind::RegularFile)));
     }
 
-    fn test_adapter() -> FuseAdapter {
-        FuseAdapter::new(
-            FixtureTree::new(),
-            MountStats::new(GateLabel::G1, RuntimeLabel::InMemory, 0, 0),
-        )
+    fn test_stats() -> MountStats {
+        MountStats::new(GateLabel::G1, RuntimeLabel::InMemory, 0, 0)
+    }
+
+    /// The adapter over the real fixture, or `None` if its content files
+    /// could not be observed. Each test asserts it is `Some` first, so a
+    /// failure reads as an assertion and not as a banned `unwrap`.
+    fn test_adapter() -> Option<FuseAdapter> {
+        FuseAdapter::new(FixtureTree::new(), test_stats()).ok()
+    }
+
+    /// The size `stat` would report for `node`, or the errno it would reply.
+    fn size_of(adapter: &FuseAdapter, node: &warp_drive_core::VirtualNode) -> Result<u64, i32> {
+        adapter
+            .attr(node)
+            .map(|attr| attr.size)
+            .map_err(|errno| errno.code())
+    }
+
+    /// The bytes `read()` would serve for `ino`, or the errno it would reply.
+    fn served(adapter: &FuseAdapter, ino: Ino) -> Result<Vec<u8>, i32> {
+        adapter
+            .file_bytes(ino)
+            .map(std::borrow::Cow::into_owned)
+            .map_err(|errno| errno.code())
     }
 
     #[test]
     fn live_stats_node_is_none_for_any_ino_other_than_warp_stats_ino() {
         let adapter = test_adapter();
+        assert!(adapter.is_some());
+        let Some(adapter) = adapter else { return };
         assert!(adapter.live_stats_node(Ino(2)).is_none());
         assert!(adapter.live_stats_node(Ino(999)).is_none());
     }
@@ -453,8 +537,166 @@ mod tests {
     #[test]
     fn live_stats_node_is_some_for_warp_stats_ino_in_the_real_fixture() {
         let adapter = test_adapter();
+        assert!(adapter.is_some());
+        let Some(adapter) = adapter else { return };
         let node = adapter.live_stats_node(WARP_STATS_INO);
         assert!(node.is_some());
         assert_eq!(node.map(|n| n.kind), Some(NodeKind::RegularFile));
+    }
+
+    /// Golden: every content file reads the bytes the fixture defines.
+    #[test]
+    fn every_content_file_reads_the_bytes_the_fixture_defines() {
+        let fixture = FixtureTree::new();
+        let adapter = test_adapter();
+        assert!(adapter.is_some());
+        let Some(adapter) = adapter else { return };
+
+        let files = fixture.content_files();
+
+        assert_eq!(files.len(), 4);
+        for file in files {
+            assert_eq!(served(&adapter, file.ino), Ok(file.bytes.to_vec()));
+        }
+    }
+
+    /// A content file's bytes come from its projection. Here the aperture
+    /// holds different bytes from the tree for `/README.md`, and the read
+    /// serves the aperture's.
+    #[test]
+    fn a_content_file_is_read_from_its_projection_not_from_the_tree() {
+        let sites = ContentSites::observe_files(&[ContentFile {
+            ino: Ino(2),
+            path: b"/README.md".to_vec(),
+            bytes: b"held by the aperture",
+        }])
+        .ok();
+        assert!(sites.is_some());
+        let Some(sites) = sites else { return };
+        let adapter = FuseAdapter::with_sites(FixtureTree::new(), test_stats(), sites);
+
+        assert_eq!(
+            served(&adapter, Ino(2)),
+            Ok(b"held by the aperture".to_vec())
+        );
+    }
+
+    /// `stat` and `read` must agree. A content file's size is its
+    /// projection's length, here different from the tree's for `/README.md`.
+    #[test]
+    fn a_content_files_size_is_its_projections_length_not_the_trees() {
+        let sites = ContentSites::observe_files(&[ContentFile {
+            ino: Ino(2),
+            path: b"/README.md".to_vec(),
+            bytes: b"held by the aperture",
+        }])
+        .ok();
+        assert!(sites.is_some());
+        let Some(sites) = sites else { return };
+        let adapter = FuseAdapter::with_sites(FixtureTree::new(), test_stats(), sites);
+
+        let in_tree = adapter
+            .tree
+            .get(Ino(2))
+            .map(warp_drive_core::VirtualNode::size);
+        let reported = adapter.tree.get(Ino(2)).map(|node| size_of(&adapter, node));
+
+        assert_ne!(in_tree, Some(20));
+        assert_eq!(reported, Some(Ok(20)));
+    }
+
+    /// A content file is never served from the tree. When the aperture
+    /// cannot give the projection of a site the mount holds, `read` and
+    /// `stat` fail with `EIO`, and files without that fault are unaffected.
+    #[test]
+    fn a_content_file_the_aperture_cannot_project_is_an_io_error_not_the_trees_bytes() {
+        let adapter = FuseAdapter::with_sites(
+            FixtureTree::new(),
+            test_stats(),
+            ContentSites::with_unobserved_site(Ino(2)),
+        );
+
+        let size = adapter.tree.get(Ino(2)).map(|node| size_of(&adapter, node));
+
+        assert_eq!(served(&adapter, Ino(2)), Err(Errno::EIO.code()));
+        assert_eq!(size, Some(Err(Errno::EIO.code())));
+        assert!(served(&adapter, Ino(11)).is_ok());
+    }
+
+    /// Every node of the real fixture reports the size it reported before
+    /// content files had projections.
+    #[test]
+    fn every_node_of_the_fixture_reports_the_size_the_tree_defines() {
+        let adapter = test_adapter();
+        assert!(adapter.is_some());
+        let Some(adapter) = adapter else { return };
+
+        for ino in (1..=13).map(Ino) {
+            let node = adapter.tree.get(ino);
+            assert!(node.is_some(), "inode {}", ino.0);
+            let Some(node) = node else { return };
+            assert_eq!(size_of(&adapter, node), Ok(node.size()), "inode {}", ino.0);
+        }
+    }
+
+    /// Edge: the largest content file is served whole when it is read in
+    /// pieces, as the kernel reads it.
+    #[test]
+    fn the_largest_content_file_reads_whole_in_pieces() {
+        let fixture = FixtureTree::new();
+        let adapter = test_adapter();
+        assert!(adapter.is_some());
+        let Some(adapter) = adapter else { return };
+        let largest = fixture
+            .content_files()
+            .into_iter()
+            .max_by_key(|file| file.bytes.len());
+        assert!(largest.is_some());
+        let Some(largest) = largest else { return };
+
+        let whole = adapter.file_bytes(largest.ino).ok();
+        assert!(whole.is_some());
+        let Some(whole) = whole else { return };
+        let mut pieces = Vec::new();
+        let mut offset = 0_u64;
+        loop {
+            let piece = slice_bytes(&whole, offset, 7);
+            if piece.is_empty() {
+                break;
+            }
+            pieces.extend_from_slice(piece);
+            offset += 7;
+        }
+
+        assert!(largest.bytes.len() > 7);
+        assert_eq!(pieces, largest.bytes);
+    }
+
+    /// A regular file with no site is a diagnostic. It is read from the tree.
+    #[test]
+    fn a_diagnostic_file_is_read_from_the_tree() {
+        let fixture = FixtureTree::new();
+        let adapter = test_adapter();
+        assert!(adapter.is_some());
+        let Some(adapter) = adapter else { return };
+
+        let expected = match fixture.get(Ino(11)).map(|node| &node.content) {
+            Some(NodeContent::Bytes(bytes)) => bytes.clone(),
+            _ => Vec::new(),
+        };
+
+        assert!(!expected.is_empty());
+        assert_eq!(served(&adapter, Ino(11)), Ok(expected));
+    }
+
+    #[test]
+    fn a_directory_and_a_symlink_refuse_a_read_and_a_missing_inode_is_absent() {
+        let adapter = test_adapter();
+        assert!(adapter.is_some());
+        let Some(adapter) = adapter else { return };
+
+        assert_eq!(served(&adapter, Ino(4)), Err(Errno::EISDIR.code()));
+        assert_eq!(served(&adapter, Ino(9)), Err(Errno::EISDIR.code()));
+        assert_eq!(served(&adapter, Ino(999)), Err(Errno::ENOENT.code()));
     }
 }

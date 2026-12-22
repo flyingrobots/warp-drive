@@ -22,19 +22,65 @@ mod support;
 
 use std::fs;
 
-use support::MountOutcome;
+use support::{MountGuard, MountOutcome};
+use warp_drive_core::FixtureTree;
 
-#[test]
-fn mounts_g1_and_reads_the_real_readme_bytes() -> Result<(), String> {
-    let guard = match support::mount_or_decide("g1") {
-        Ok(guard) => guard,
+/// A live G1 mount, or `None` after printing why this environment skips it.
+///
+/// # Errors
+///
+/// Returns the reason when the mount is broken, or absent while
+/// `WARP_DRIVE_REQUIRE_FUSE` is set.
+fn mounted_g1() -> Result<Option<MountGuard>, String> {
+    match support::mount_or_decide("g1") {
+        Ok(guard) => Ok(Some(guard)),
         Err(MountOutcome::Skip(reason)) => {
             println!(
                 "skipping: {reason} (set WARP_DRIVE_REQUIRE_FUSE=1 to make this a hard failure)"
             );
-            return Ok(());
+            Ok(None)
         }
-        Err(MountOutcome::Fail(reason)) => return Err(reason),
+        Err(MountOutcome::Fail(reason)) => Err(reason),
+    }
+}
+
+/// Golden for the content projection: through a real mount, every content
+/// file reads exactly the bytes the fixture defines, and `stat` reports that
+/// length. The bytes reach the kernel from Echo's file aperture.
+#[test]
+fn every_content_file_reads_the_fixtures_bytes_through_the_mount() -> Result<(), String> {
+    let Some(guard) = mounted_g1()? else {
+        return Ok(());
+    };
+    let fixture = FixtureTree::new();
+    let files = fixture.content_files();
+    assert_eq!(files.len(), 4);
+
+    for file in &files {
+        let relative = String::from_utf8_lossy(&file.path)
+            .trim_start_matches('/')
+            .to_owned();
+        let path = guard.path().join(&relative);
+        let bytes =
+            fs::read(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let size = fs::metadata(&path)
+            .map_err(|e| format!("failed to stat {}: {e}", path.display()))?
+            .len();
+        assert_eq!(bytes, file.bytes, "bytes of {relative}");
+        assert_eq!(size, file.bytes.len() as u64, "size of {relative}");
+    }
+
+    println!(
+        "mounted G1 through FUSE and read {} content files byte for byte",
+        files.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn mounts_g1_and_reads_the_real_readme_bytes() -> Result<(), String> {
+    let Some(guard) = mounted_g1()? else {
+        return Ok(());
     };
 
     let path = guard.path().join("README.md");

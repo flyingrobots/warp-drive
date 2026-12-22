@@ -30,7 +30,12 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// Counts the mounts this test process has started, so each gets its own
+/// mount point.
+static MOUNT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Why a mount attempt did not produce a live mount.
 #[derive(Debug)]
@@ -107,8 +112,14 @@ impl MountGuard {
             ));
         }
 
-        let mount_point =
-            std::env::temp_dir().join(format!("warp-drive-harness-{}-{gate}", std::process::id()));
+        // Tests in one binary run on parallel threads of one process, so the
+        // process ID alone would give two mounts of the same gate the same
+        // directory. The sequence number keeps each mount's directory its own.
+        let sequence = MOUNT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let mount_point = std::env::temp_dir().join(format!(
+            "warp-drive-harness-{}-{sequence}-{gate}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&mount_point).map_err(|e| {
             MountAttemptError::Failed(format!(
                 "failed to create mount point {}: {e}",
