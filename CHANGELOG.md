@@ -41,6 +41,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The process is Taskalisk. GitHub issues with `issue-dag/2` frontmatter are the plan, and `docs/PROCESS.md` is rewritten to say how work moves from an issue to `main`. METHOD is retired: `docs/method/` stays as an archive behind a notice in `docs/method/README.md`, and nothing in it is a rule. `CONTRIBUTING.md` and `docs/DOCUMENTATION_STANDARDS.md` no longer present METHOD or its legends as current.
+- Markdown lints clean across the repository. Sixteen errors in thirteen archived cards are fixed without changing their wording, and `.markdownlint-cli2.yaml` keeps the lint out of directories Git ignores. `.gitignore` now ignores `.parley/`, where Taskalisk writes its run receipts.
+- `docs/TESTING.md` linked a backlog card at a path that never existed. It now links issue #6 and the archived card.
 - The Rust toolchain is raised from 1.90.0 to 1.100.1: `rust-version` in every manifest, the CI toolchain, and both Docker acceptance images. Echo's crates now require Rust 1.96.0, so the `echo-rlib` gates could no longer build on the old pin.
 - The Echo seam is re-validated against Echo `845b53191fa4` with no change to its source: G2a 38 / 38, G2b 60 / 60, and G3 74 / 74 assertions on `echo-rlib`, plus G1 29 / 29 and G3 44 / 44 in memory.
 - `docs/BEARING.md` now names G4a as the gate in progress and drops the concerns that PRs #25 through #27 resolved.
