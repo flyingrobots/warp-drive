@@ -391,7 +391,7 @@ Runs on every pull request to `main` and every push to `main`.
 | --- | --- |
 | `G1 + G3 gate acceptance (Linux / Docker)` | `cargo xtask acceptance`, then `cargo xtask acceptance --gate g3 --runtime in-memory` |
 | `Unit tests` | `cargo test --workspace -- --show-output` with `WARP_DRIVE_REQUIRE_FUSE=1`, so a runner that cannot mount FUSE fails instead of skipping |
-| `Clippy + fmt` | `cargo fmt --all -- --check` and `cargo clippy --workspace -- -D warnings` |
+| `Clippy + fmt` | `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`, so test code is linted as well as library code |
 | `Echo pinned / …` (four checks) | The Echo seam jobs below, against the pinned Echo commit |
 
 ### Workflows: `.github/workflows/echo-seam.yml` and `echo-drift.yml`
