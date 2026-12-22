@@ -88,6 +88,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - The `MountGuard` test harness gave two mounts of the same gate in one test binary the same mount point, because the directory was named from the process ID and the gate alone. Each mount now gets its own directory.
 - `docs/BEARING.md` and the Echo seam topic said Echo moved 2,788 commits between the commit G3 validated and `845b53191fa4`. The count is 3,052. The earlier figure was measured from a later commit than the one G3 validated.
+- Cargo can read the manifest of `crates/warp-drive-g0-spike` again (#36). The crate still said `workspace = true` for its package fields and its two Echo dependencies after the workspace excluded it, and an excluded crate has no workspace to inherit from. Those values are now written out in its manifest. The crate still needs the sibling Echo checkout to build. `cargo test -p xtask` fails when Cargo cannot read the manifest of any crate the workspace excludes.
 
 ---
 

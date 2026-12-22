@@ -681,6 +681,25 @@ fn workflow_echo_ref(workflow: &str) -> Option<&str> {
     is_full_sha(rev).then_some(rev)
 }
 
+/// The crate directories a workspace manifest lists under `exclude = [`.
+///
+/// Returns nothing if the manifest has no such list.
+#[cfg(test)]
+fn workspace_excludes(manifest: &str) -> Vec<&str> {
+    manifest
+        .lines()
+        .skip_while(|line| line.trim() != "exclude = [")
+        .skip(1)
+        .take_while(|line| line.trim() != "]")
+        .filter_map(|line| {
+            line.trim()
+                .trim_end_matches(',')
+                .strip_prefix('"')?
+                .strip_suffix('"')
+        })
+        .collect()
+}
+
 /// Whether `rev` is 40 lowercase hexadecimal digits.
 #[cfg(test)]
 fn is_full_sha(rev: &str) -> bool {
@@ -692,10 +711,69 @@ fn is_full_sha(rev: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Gate, Runtime, manifest_git_rev, resolve_gate, workflow_echo_ref};
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::{
+        Gate, Runtime, manifest_git_rev, resolve_gate, workflow_echo_ref, workspace_excludes,
+    };
 
     const ROOT_MANIFEST: &str = include_str!("../../Cargo.toml");
     const CI_WORKFLOW: &str = include_str!("../../.github/workflows/ci.yml");
+
+    /// The workspace excludes three crates because they depend on a sibling
+    /// Echo checkout that CI and a fresh clone do not have. Excluded is not
+    /// abandoned: Cargo can still read each one's manifest, so its source
+    /// can be inspected and, with that checkout present, built.
+    ///
+    /// An excluded crate has no workspace to inherit from, so a manifest that
+    /// says `workspace = true` for any key does not parse. `--no-deps` reads
+    /// the manifest without resolving its dependencies, so the check needs
+    /// no sibling checkout and writes no lockfile.
+    #[test]
+    fn cargo_can_read_the_manifest_of_every_crate_the_workspace_excludes() -> Result<(), String> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .ok_or("xtask does not sit one directory below the workspace root")?;
+        let excluded = workspace_excludes(ROOT_MANIFEST);
+        assert_eq!(
+            excluded,
+            [
+                "crates/warp-drive-g0-spike",
+                "crates/warp-drive-echo-backend",
+                "crates/warp-drive-fuse-echo",
+            ],
+            "the exclude list changed: this test reads it from Cargo.toml"
+        );
+
+        for directory in excluded {
+            let manifest = root.join(directory).join("Cargo.toml");
+            let output = Command::new(env!("CARGO"))
+                .args(["metadata", "--no-deps", "--format-version", "1"])
+                .arg("--manifest-path")
+                .arg(&manifest)
+                .output()
+                .map_err(|error| format!("cargo did not run: {error}"))?;
+
+            assert!(
+                output.status.success(),
+                "cargo cannot read {directory}/Cargo.toml:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_exclude_list_is_read_from_a_manifest_and_nothing_else_is() {
+        assert_eq!(
+            workspace_excludes(
+                "[workspace]\nexclude = [\n    \"a/b\",\n    \"c\"\n]\nmembers = [\n    \"d\",\n]\n"
+            ),
+            ["a/b", "c"]
+        );
+        assert!(workspace_excludes("[workspace]\nmembers = [\n    \"d\",\n]\n").is_empty());
+    }
 
     /// WARP DRIVE names its Echo commit in two places: the Git revision of
     /// the file-aperture contract the main workspace compiles, and the
