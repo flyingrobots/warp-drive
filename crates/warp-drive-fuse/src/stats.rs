@@ -13,10 +13,10 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use echo_file_aperture::{
-    FileContentDecision, FileContentIntentReceipt, FileObstructionReason, FileProposalError,
-};
+use echo_file_aperture::{FileContentDecision, FileContentIntentReceipt, FileObstructionReason};
 use warp_drive_core::WARP_DIAGNOSTICS_SCHEMA_VERSION;
+
+use crate::receipt::Unanswered;
 
 /// Gate identity reported by live mount diagnostics.
 ///
@@ -191,7 +191,7 @@ impl Outcome {
     }
 
     /// The outcome `answered` reports.
-    const fn of(answered: &Result<FileContentIntentReceipt, FileProposalError>) -> Self {
+    const fn of(answered: &Result<FileContentIntentReceipt, Unanswered>) -> Self {
         match answered {
             Ok(receipt) => match &receipt.decision {
                 FileContentDecision::Committed { .. } => Self::Committed,
@@ -260,10 +260,7 @@ impl MountStats {
 
     /// Count one proposal by how it was `answered`. A retry is a proposal
     /// too, so an operation that was sent twice counts twice.
-    pub(crate) fn record_proposal(
-        &self,
-        answered: &Result<FileContentIntentReceipt, FileProposalError>,
-    ) {
+    pub(crate) fn record_proposal(&self, answered: &Result<FileContentIntentReceipt, Unanswered>) {
         let outcome = Outcome::of(answered);
         for (counted, counter) in Outcome::ALL.iter().zip(&self.outcomes) {
             if *counted == outcome {

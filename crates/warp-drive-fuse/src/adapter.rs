@@ -58,7 +58,7 @@ use std::time::{Duration, SystemTime};
 
 use echo_file_aperture::{
     FileApertureError, FileContentIntentReceipt, FileContentProjection, FileContentProposal,
-    FileObstructionReason, FileProposalError,
+    FileObstructionReason,
 };
 use fuser::{
     BsdFileFlags, CopyFileRangeFlags, Errno, FileAttr, FileHandle, FileType, FopenFlags,
@@ -66,11 +66,14 @@ use fuser::{
     ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyLock,
     ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
-use warp_drive_core::{FixtureTree, Ino, NodeContent, NodeKind, VirtualNode, WARP_STATS_INO};
+use warp_drive_core::{
+    FixtureTree, Ino, NodeContent, NodeKind, VirtualNode, WARP_LAST_INTENT_INO, WARP_STATS_INO,
+};
 
 use crate::locks::{HeldLock, LockKind, Locks};
 use crate::nodes::{Nodes, OpenRefusal};
 use crate::operations::OperationIds;
+use crate::receipt::{Asked, Attempt, LastReceipt, Unanswered, host_clock};
 use crate::sites::ContentSites;
 use crate::staging::{
     Placement, Propose, SaveError, Sessions, StageError, Unavailable, WriteSession,
@@ -91,7 +94,7 @@ const ATTR_TTL: Duration = Duration::from_secs(1);
 /// trusting a size that may be stale (paired with constant-width JSON
 /// formatting in [`MountStats`], and with `FOPEN_DIRECT_IO` on `open()` for
 /// the corresponding content-cache guarantee).
-const STATS_TTL: Duration = Duration::ZERO;
+const LIVE_TTL: Duration = Duration::ZERO;
 
 /// Attribute-cache TTL for every regular file on a mount with the staging
 /// capability.
@@ -205,6 +208,9 @@ pub(crate) struct FuseAdapter {
     /// What a mount started with the staging capability keeps, and `None` on
     /// every other mount.
     staging: Option<Staging>,
+    /// The receipt of the most recent proposal. A mount that saves nothing
+    /// never has one.
+    last: LastReceipt,
 }
 
 /// What a mount with the staging capability keeps.
@@ -221,19 +227,23 @@ struct Staging {
 }
 
 /// The mount's file aperture, with each proposal and what came of it counted
-/// in `/.warp/stats`.
+/// in `/.warp/stats` and the latest reported in `/.warp/intents/last`.
 struct CountedAperture<'a> {
     sites: &'a ContentSites,
     stats: &'a MountStats,
+    last: &'a LastReceipt,
 }
 
 impl Propose for CountedAperture<'_> {
     fn propose(
         &self,
+        attempt: Attempt,
         proposal: FileContentProposal,
-    ) -> Result<FileContentIntentReceipt, FileProposalError> {
-        let answered = self.sites.propose(proposal);
+    ) -> Result<FileContentIntentReceipt, Unanswered> {
+        let asked = Asked::by(&proposal, attempt);
+        let answered = self.sites.propose(attempt, proposal);
         self.stats.record_proposal(&answered);
+        self.last.record(&asked, &answered);
         answered
     }
 }
@@ -260,6 +270,7 @@ impl FuseAdapter {
             sites,
             presentation: Presentation::ReadOnly,
             staging: None,
+            last: LastReceipt::new(host_clock),
         }
     }
 
@@ -392,20 +403,34 @@ impl FuseAdapter {
         }
     }
 
-    /// Return the stats-inode's backing node iff `ino` is `WARP_STATS_INO`
-    /// *and* the fixture tree actually backs it with a regular-file sentinel.
+    /// The live file `ino` is, with its node, iff `ino` is one's number *and*
+    /// the fixture tree actually backs it with a regular-file sentinel.
     ///
     /// Centralizing this check means `lookup()`, `getattr()`, `read()`, and
     /// `open()`'s direct-I/O policy all agree on when live diagnostics apply
     /// — a guessed magic inode number must not succeed if the tree shape
     /// doesn't actually back it.
-    fn live_stats_node(&self, ino: Ino) -> Option<&VirtualNode> {
-        if ino != WARP_STATS_INO {
-            return None;
-        }
+    fn live_node(&self, ino: Ino) -> Option<(LiveFile, &VirtualNode)> {
         let node = self.tree.get(ino)?;
-        is_live_stats(ino, Some(node.kind)).then_some(node)
+        Some((LiveFile::of(ino, Some(node.kind))?, node))
     }
+
+    /// The bytes of `live` now.
+    fn live_bytes(&self, live: LiveFile) -> Vec<u8> {
+        match live {
+            LiveFile::Stats => self.snapshot(),
+            LiveFile::LastReceipt => self.last.bytes(),
+        }
+    }
+}
+
+/// A file whose bytes the mount makes for each `read()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveFile {
+    /// `/.warp/stats`.
+    Stats,
+    /// `/.warp/intents/last`.
+    LastReceipt,
 }
 
 /// What a mount with the staging capability does with a handle's write
@@ -491,8 +516,8 @@ impl FuseAdapter {
             if for_writing {
                 return Err(Errno::EROFS);
             }
-            let is_live_stats = self.live_stats_node(ino).is_some();
-            return Ok((NO_SESSION, open_reply_flags(is_live_stats)));
+            let is_live = self.live_node(ino).is_some();
+            return Ok((NO_SESSION, open_reply_flags(is_live)));
         };
         let truncating = truncates(flags);
         if !for_writing {
@@ -688,6 +713,7 @@ impl FuseAdapter {
         CountedAperture {
             sites: &self.sites,
             stats: &self.stats,
+            last: &self.last,
         }
     }
 
@@ -1240,12 +1266,18 @@ fn sessions_unavailable(_: Unavailable) -> Errno {
 
 /// Pure decision: does `(ino, kind)` identify the live stats inode?
 ///
-/// Split out from `live_stats_node` so the inode/kind decision itself is
+/// Split out from `live_node` so the inode/kind decision itself is
 /// directly unit-testable, including the "right inode number, wrong node
 /// kind" branch, without needing a `FixtureTree`/`FuseAdapter` to exercise
 /// it — the same narrowing already applied to `open_reply_flags`.
-const fn is_live_stats(ino: Ino, kind: Option<NodeKind>) -> bool {
-    ino.0 == WARP_STATS_INO.0 && matches!(kind, Some(NodeKind::RegularFile))
+impl LiveFile {
+    fn of(ino: Ino, kind: Option<NodeKind>) -> Option<Self> {
+        match (ino, kind) {
+            (WARP_STATS_INO, Some(NodeKind::RegularFile)) => Some(Self::Stats),
+            (WARP_LAST_INTENT_INO, Some(NodeKind::RegularFile)) => Some(Self::LastReceipt),
+            _ => None,
+        }
+    }
 }
 
 /// Map a domain [`NodeKind`] to a fuser [`FileType`].
@@ -1263,8 +1295,8 @@ const fn fuse_kind(kind: NodeKind) -> FileType {
 /// serve a stale `read()` on a repeat read within one open — the mechanism
 /// that makes live counters actually live, not merely correctly-sized.
 /// Every other inode keeps normal cached I/O.
-const fn open_reply_flags(is_live_stats: bool) -> FopenFlags {
-    if is_live_stats {
+const fn open_reply_flags(is_live: bool) -> FopenFlags {
+    if is_live {
         FopenFlags::FOPEN_DIRECT_IO
     } else {
         FopenFlags::empty()
@@ -1333,9 +1365,9 @@ impl fuser::Filesystem for FuseAdapter {
             reply.error(Errno::ENOENT);
             return;
         };
-        let (ttl, attr) = if let Some(stats_node) = self.live_stats_node(node.ino) {
-            let size = self.snapshot().len() as u64;
-            (STATS_TTL, Ok(self.node_attr(stats_node, size)))
+        let (ttl, attr) = if let Some((live, live_node)) = self.live_node(node.ino) {
+            let size = self.live_bytes(live).len() as u64;
+            (LIVE_TTL, Ok(self.node_attr(live_node, size)))
         } else {
             (self.ttl(node.kind), self.attr(node))
         };
@@ -1369,9 +1401,9 @@ impl fuser::Filesystem for FuseAdapter {
                 return;
             }
         };
-        if let Some(stats_node) = self.live_stats_node(ino) {
-            let attr = self.node_attr(stats_node, self.snapshot().len() as u64);
-            reply.attr(&STATS_TTL, &attr);
+        if let Some((live, live_node)) = self.live_node(ino) {
+            let attr = self.node_attr(live_node, self.live_bytes(live).len() as u64);
+            reply.attr(&LIVE_TTL, &attr);
             return;
         }
         let Some(node) = self.tree.get(ino) else {
@@ -1442,12 +1474,11 @@ impl fuser::Filesystem for FuseAdapter {
                 return;
             }
         };
-        if self.live_stats_node(ino).is_some() {
+        if let Some((live, _)) = self.live_node(ino) {
             // Diagnostic self-read: intentionally does not bump read_count —
             // otherwise acceptance could pass by observing the counter
             // instead of proving that ordinary file reads are counted.
-            let snapshot = self.snapshot();
-            reply.data(slice_bytes(&snapshot, offset, size));
+            reply.data(slice_bytes(&self.live_bytes(live), offset, size));
             return;
         }
         self.stats.record_read();
@@ -1990,12 +2021,14 @@ mod staging_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        FuseAdapter, Presentation, is_live_stats, open_reply_flags, slice_bytes, write_call_reply,
+        FuseAdapter, LiveFile, Presentation, open_reply_flags, slice_bytes, write_call_reply,
     };
     use crate::sites::ContentSites;
     use crate::stats::{GateLabel, MountStats, RuntimeLabel, WriteCall};
     use fuser::{Errno, FopenFlags};
-    use warp_drive_core::{ContentFile, FixtureTree, Ino, NodeContent, NodeKind, WARP_STATS_INO};
+    use warp_drive_core::{
+        ContentFile, FixtureTree, Ino, NodeContent, NodeKind, WARP_LAST_INTENT_INO, WARP_STATS_INO,
+    };
 
     #[test]
     fn open_reply_flags_grants_direct_io_only_for_live_stats() {
@@ -2014,12 +2047,17 @@ mod tests {
     }
 
     #[test]
-    fn is_live_stats_requires_both_stats_ino_and_regular_file_kind() {
-        assert!(is_live_stats(WARP_STATS_INO, Some(NodeKind::RegularFile)));
-        assert!(!is_live_stats(WARP_STATS_INO, Some(NodeKind::Directory)));
-        assert!(!is_live_stats(WARP_STATS_INO, Some(NodeKind::Symlink)));
-        assert!(!is_live_stats(WARP_STATS_INO, None));
-        assert!(!is_live_stats(Ino(2), Some(NodeKind::RegularFile)));
+    fn a_live_file_needs_both_its_inode_and_the_regular_file_kind() {
+        for (ino, live) in [
+            (WARP_STATS_INO, LiveFile::Stats),
+            (WARP_LAST_INTENT_INO, LiveFile::LastReceipt),
+        ] {
+            assert_eq!(LiveFile::of(ino, Some(NodeKind::RegularFile)), Some(live));
+            assert_eq!(LiveFile::of(ino, Some(NodeKind::Directory)), None);
+            assert_eq!(LiveFile::of(ino, Some(NodeKind::Symlink)), None);
+            assert_eq!(LiveFile::of(ino, None), None);
+        }
+        assert_eq!(LiveFile::of(Ino(2), Some(NodeKind::RegularFile)), None);
     }
 
     fn test_stats() -> MountStats {
@@ -2050,22 +2088,26 @@ mod tests {
     }
 
     #[test]
-    fn live_stats_node_is_none_for_any_ino_other_than_warp_stats_ino() {
+    fn live_node_is_none_for_any_other_ino() {
         let adapter = test_adapter();
         assert!(adapter.is_some());
         let Some(adapter) = adapter else { return };
-        assert!(adapter.live_stats_node(Ino(2)).is_none());
-        assert!(adapter.live_stats_node(Ino(999)).is_none());
+        assert!(adapter.live_node(Ino(2)).is_none());
+        assert!(adapter.live_node(Ino(999)).is_none());
     }
 
     #[test]
-    fn live_stats_node_is_some_for_warp_stats_ino_in_the_real_fixture() {
+    fn live_node_is_some_for_both_live_files_in_the_real_fixture() {
         let adapter = test_adapter();
         assert!(adapter.is_some());
         let Some(adapter) = adapter else { return };
-        let node = adapter.live_stats_node(WARP_STATS_INO);
-        assert!(node.is_some());
-        assert_eq!(node.map(|n| n.kind), Some(NodeKind::RegularFile));
+        for (ino, live) in [
+            (WARP_STATS_INO, LiveFile::Stats),
+            (WARP_LAST_INTENT_INO, LiveFile::LastReceipt),
+        ] {
+            let found = adapter.live_node(ino).map(|(live, node)| (live, node.kind));
+            assert_eq!(found, Some((live, NodeKind::RegularFile)));
+        }
     }
 
     /// Golden: every content file reads the bytes the fixture defines.
@@ -2423,7 +2465,7 @@ mod tests {
         assert!(adapter.is_some());
         let Some(adapter) = adapter else { return };
 
-        for ino in [Ino(11), Ino(12), WARP_STATS_INO] {
+        for ino in [Ino(11), Ino(12), WARP_STATS_INO, WARP_LAST_INTENT_INO] {
             let perm = adapter
                 .tree
                 .get(ino)

@@ -15,13 +15,15 @@ use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 use echo_file_aperture::{
-    FileContentDecision, FileContentIntentReceipt, FileContentProjection, FileContentProposal,
-    FileObstructionReason, FileProposalError,
+    FileContentDecision, FileContentDigest, FileContentIntentReceipt, FileContentProjection,
+    FileContentProposal, FileEvidence, FileEvidenceGap, FileObstructionReason, FileProposalError,
+    FileRuntimeEvidence,
 };
 use warp_drive_core::{ContentFile, Ino};
 
 use super::{Placement, Propose, SaveError, Sessions, StageError, WriteSession};
 use crate::operations::OperationIds;
+use crate::receipt::{Asked, Attempt, LastReceipt, Unanswered};
 use crate::sites::ContentSites;
 
 /// The one file of these tests.
@@ -49,6 +51,7 @@ struct Scripted {
     sites: ContentSites,
     script: RefCell<VecDeque<Answer>>,
     sent: RefCell<Vec<FileContentProposal>>,
+    last: LastReceipt,
 }
 
 impl Scripted {
@@ -65,6 +68,7 @@ impl Scripted {
             sites,
             script: RefCell::new(script.iter().copied().collect()),
             sent: RefCell::new(Vec::new()),
+            last: LastReceipt::new(|| None),
         })
     }
 
@@ -85,6 +89,11 @@ impl Scripted {
         WriteSession::clean(self.projection()?).ok()
     }
 
+    /// What `/.warp/intents/last` would hold now.
+    fn receipt(&self) -> String {
+        String::from_utf8_lossy(&self.last.bytes()).into_owned()
+    }
+
     /// How many proposals have arrived.
     fn count(&self) -> usize {
         self.sent.borrow().len()
@@ -94,27 +103,39 @@ impl Scripted {
 impl Propose for Scripted {
     fn propose(
         &self,
+        attempt: Attempt,
         proposal: FileContentProposal,
-    ) -> Result<FileContentIntentReceipt, FileProposalError> {
+    ) -> Result<FileContentIntentReceipt, Unanswered> {
         self.sent.borrow_mut().push(proposal.clone());
+        let asked = Asked::by(&proposal, attempt);
         let answer = self.script.borrow_mut().pop_front();
-        match answer.unwrap_or(Answer::Decide) {
-            Answer::Decide => self.sites.propose(proposal),
-            Answer::LoseTheReply => {
-                self.sites.propose(proposal)?;
-                Err(FileProposalError::IndeterminateSettlement {
+        let answered = match answer.unwrap_or(Answer::Decide) {
+            Answer::Decide => self.sites.propose(attempt, proposal),
+            Answer::LoseTheReply => self.sites.propose(attempt, proposal).and(Err(Unanswered {
+                error: FileProposalError::IndeterminateSettlement {
                     detail: "the test lost the answer".to_owned(),
-                })
-            }
-            Answer::LoseTheProposal => Err(FileProposalError::InfrastructureFailure {
-                detail: "the test lost the proposal".to_owned(),
+                },
+                sent: true,
+            })),
+            Answer::LoseTheProposal => Err(Unanswered {
+                error: FileProposalError::InfrastructureFailure {
+                    detail: "the test lost the proposal".to_owned(),
+                },
+                sent: true,
             }),
             Answer::Obstruct(reason) => Ok(FileContentIntentReceipt {
+                operation_id: proposal.operation_id,
                 site_id: proposal.site_id,
                 previous_basis: proposal.basis,
+                input_digest: FileContentDigest::for_bytes(&proposal.bytes),
                 decision: FileContentDecision::Obstructed { reason },
+                prior_revision: FileEvidence::Unavailable(FileEvidenceGap::NotReported),
+                settled_revision: FileEvidence::Unavailable(FileEvidenceGap::Refused),
+                runtime: FileRuntimeEvidence::unavailable(FileEvidenceGap::NoRuntime),
             }),
-        }
+        };
+        self.last.record(&asked, &answered);
+        answered
     }
 }
 
@@ -365,12 +386,13 @@ struct Collecting {
 impl Propose for Collecting {
     fn propose(
         &self,
+        attempt: Attempt,
         proposal: FileContentProposal,
-    ) -> Result<FileContentIntentReceipt, FileProposalError> {
+    ) -> Result<FileContentIntentReceipt, Unanswered> {
         if let Ok(mut sent) = self.sent.lock() {
             sent.push(proposal.bytes.clone());
         }
-        self.sites.propose(proposal)
+        self.sites.propose(attempt, proposal)
     }
 }
 
@@ -469,4 +491,92 @@ fn a_save_racing_a_write_proposes_whole_writes_only() {
             "a proposal held part of a write"
         );
     }
+}
+
+/// Whether the JSON `receipt` has the member `key` with exactly `value`.
+fn says(receipt: &str, key: &str, value: &str) -> bool {
+    let member = format!("\"{key}\":{value}");
+    receipt
+        .split_once(&member)
+        .is_some_and(|(_, rest)| rest.starts_with([',', '}']))
+}
+
+/// The first operation ID of [`ids`], as a receipt prints it.
+const FIRST_ID: &str = "\"07070707070707070707000000000000\"";
+
+/// A submission whose answer was lost has a receipt that says the save may
+/// have landed. The retry that is answered `Committed` replaces it, under
+/// the same operation ID.
+#[test]
+fn a_lost_answer_is_receipted_as_unknown_until_its_retry_is_decided() {
+    let aperture = Scripted::answering(&[Answer::LoseTheReply]);
+    assert!(aperture.is_some());
+    let Some(aperture) = aperture else { return };
+    let session = aperture.open();
+    assert!(session.is_some());
+    let Some(mut session) = session else { return };
+    let ids = ids();
+    assert_eq!(session.write(Placement::At(0), b"CHANGED!"), Ok(()));
+
+    assert_eq!(session.save(&ids, &aperture), Err(SaveError::Undecided));
+
+    let unknown = aperture.receipt();
+    for (key, value) in [
+        ("disposition", "\"Unknown\""),
+        ("obstruction", "null"),
+        ("answers", "\"first submission\""),
+        ("operation_id", FIRST_ID),
+        ("kind", "\"IndeterminateSettlement\""),
+        ("sent", "true"),
+        ("save_may_have_landed", "true"),
+    ] {
+        assert!(says(&unknown, key, value), "{key} in {unknown}");
+    }
+
+    assert_eq!(session.save(&ids, &aperture), Ok(()));
+
+    let decided = aperture.receipt();
+    for (key, value) in [
+        ("disposition", "\"Committed\""),
+        ("answers", "\"retry\""),
+        ("operation_id", FIRST_ID),
+        ("failure", "null"),
+        ("retry_answer", "null"),
+    ] {
+        assert!(says(&decided, key, value), "{key} in {decided}");
+    }
+}
+
+/// An obstruction that answers a retry is reported as the retry's. The first
+/// submission's outcome stays unknown, here because it did land.
+#[test]
+fn an_obstructed_retry_is_not_receipted_as_a_refusal() {
+    let stale = Answer::Obstruct(FileObstructionReason::StaleBasis);
+    let aperture = Scripted::answering(&[Answer::LoseTheReply, stale]);
+    assert!(aperture.is_some());
+    let Some(aperture) = aperture else { return };
+    let session = aperture.open();
+    assert!(session.is_some());
+    let Some(mut session) = session else { return };
+    let ids = ids();
+    assert_eq!(session.write(Placement::At(0), b"CHANGED!"), Ok(()));
+    assert_eq!(session.save(&ids, &aperture), Err(SaveError::Undecided));
+    assert_eq!(aperture.saved(), b"CHANGED!");
+
+    assert_eq!(session.save(&ids, &aperture), Err(SaveError::Undecided));
+
+    let receipt = aperture.receipt();
+    let (outcome, retry) = receipt.split_once("\"retry_answer\":").unwrap_or_default();
+    for (key, value) in [
+        ("disposition", "\"Unknown\""),
+        ("obstruction", "null"),
+        ("answers", "\"retry\""),
+        ("operation_id", FIRST_ID),
+    ] {
+        assert!(says(outcome, key, value), "{key} in {receipt}");
+    }
+    assert!(!outcome.contains("Obstructed"), "{receipt}");
+    assert!(!outcome.contains("Refused"), "{receipt}");
+    assert!(says(retry, "disposition", "\"Obstructed\""), "{receipt}");
+    assert!(says(retry, "obstruction", "\"StaleBasis\""), "{receipt}");
 }

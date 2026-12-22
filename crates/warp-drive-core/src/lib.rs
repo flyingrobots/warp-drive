@@ -34,10 +34,14 @@ pub const ROOT_INO: Ino = Ino(1);
 /// sentinel, never what a `read()` of this path actually returns.
 pub const WARP_STATS_INO: Ino = Ino(13);
 
-/// Schema version shared by the G3 `/.warp/runtime` and `/.warp/stats`
-/// diagnostic surfaces. A single source of truth — every JSON builder that
-/// emits a `"schema_version"` field for those two files must use this
-/// constant instead of an independently hardcoded literal.
+/// Inode of `/.warp/intents/last`, which the FUSE adapter serves live as it
+/// does [`WARP_STATS_INO`].
+pub const WARP_LAST_INTENT_INO: Ino = Ino(17);
+
+/// Schema version shared by the `/.warp/runtime`, `/.warp/stats` and
+/// `/.warp/intents/last` diagnostic surfaces. A single source of truth —
+/// every JSON builder that emits a `"schema_version"` field for those files
+/// must use this constant instead of an independently hardcoded literal.
 pub const WARP_DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
 
 /// The build profile this binary was compiled with.
@@ -201,6 +205,8 @@ pub struct ContentFile<'a> {
 /// 11 = /.warp/coordinate
 /// 12 = /.warp/runtime
 /// 13 = /.warp/stats
+/// 16 = /.warp/intents/
+/// 17 = /.warp/intents/last
 /// ```
 ///
 /// G2b projected-file extension:
@@ -271,7 +277,7 @@ impl FixtureTree {
     ///
     /// # Why the `too_many_lines` allow
     ///
-    /// The 13-node fixture requires 13 explicit `nodes.insert(…)` blocks. Splitting
+    /// The 15-node fixture requires 15 explicit `nodes.insert(…)` blocks. Splitting
     /// them into sub-functions would add abstraction with no modularity benefit —
     /// the verbosity is inherent to the static definition, not a design smell.
     #[must_use]
@@ -433,6 +439,29 @@ impl FixtureTree {
             },
         );
 
+        // ── /.warp/intents/last (ino 17) ─────────────────────────────────────
+        // A sentinel, for the reason `/.warp/stats` is one.
+        nodes.insert(
+            WARP_LAST_INTENT_INO,
+            VirtualNode {
+                ino: WARP_LAST_INTENT_INO,
+                parent_ino: Ino(16),
+                kind: NodeKind::RegularFile,
+                content: NodeContent::Bytes(b"{}".to_vec()),
+            },
+        );
+
+        // ── /.warp/intents/ (ino 16) ─────────────────────────────────────────
+        nodes.insert(
+            Ino(16),
+            VirtualNode {
+                ino: Ino(16),
+                parent_ino: Ino(10),
+                kind: NodeKind::Directory,
+                content: NodeContent::Children(vec![(WARP_LAST_INTENT_INO, b"last".to_vec())]),
+            },
+        );
+
         // ── /.warp/ (ino 10) ─────────────────────────────────────────────────
         nodes.insert(
             Ino(10),
@@ -444,6 +473,7 @@ impl FixtureTree {
                     (Ino(11), b"coordinate".to_vec()),
                     (Ino(12), b"runtime".to_vec()),
                     (WARP_STATS_INO, b"stats".to_vec()),
+                    (Ino(16), b"intents".to_vec()),
                 ]),
             },
         );
@@ -715,7 +745,7 @@ mod tests {
     #[test]
     fn node_count_reflects_the_real_g1_fixture_size() {
         let tree = FixtureTree::new();
-        assert_eq!(tree.node_count(), 13);
+        assert_eq!(tree.node_count(), 15);
     }
 
     /// `(ino, path)` of each content file, in the order the tree reports.
@@ -765,7 +795,7 @@ mod tests {
         )
         .unwrap_or_else(|_| FixtureTree::new());
 
-        assert_eq!(extended.node_count(), 15);
+        assert_eq!(extended.node_count(), 17);
         assert_eq!(content_paths(&extended), content_paths(&plain));
     }
 
@@ -777,7 +807,7 @@ mod tests {
             b"{}".to_vec(),
         )
         .unwrap_or_else(|_| FixtureTree::new());
-        assert_eq!(tree.node_count(), 15);
+        assert_eq!(tree.node_count(), 17);
     }
 
     #[test]
