@@ -50,6 +50,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- CI lints test code. The `Clippy + fmt` check runs `cargo clippy --workspace --all-targets -- -D warnings`, where it had linted only library and binary code. The tests were already clean under it on Linux and macOS.
+- `pin-project-lite` is updated from 0.2.17, which was yanked from crates.io, to 0.2.19. It reaches `warp-drive-fuse` through `tracing`. `cargo audit` then reports no vulnerability and no warning.
 - `flush`, `fsync` and `fsyncdir` reach the adapter on every mount, read-only ones included, and are counted. They succeeded before as well, but through `fuser`'s `ENOSYS` default, after which the kernel stopped sending them.
 - `/.warp/stats` is longer: 17 more keys. A reader that finds the G3 keys by name is unaffected. One that compared the whole document would not be.
 - `warp-drive-fuse` depends on `nix` directly, for the effective user and group that own a writable mount. `fuser` already linked it with the same feature. `rustix` is a new development dependency: the refusal tests use it for `mknod` and extended attributes, which `std` has no wrapper for. Both are MIT or Apache-2.0. The lockfile's `libc` moves from 0.2.186 to 0.2.192.
