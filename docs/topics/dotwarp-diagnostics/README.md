@@ -51,13 +51,24 @@ The seventeen counters after `runtime_observe_error_count` came with [#38](https
 | Field | Bumped by |
 | --- | --- |
 | `create_count`, `mknod_count`, `mkdir_count`, `unlink_count`, `rmdir_count`, `rename_count`, `symlink_count`, `link_count`, `setattr_count`, `fallocate_count`, `setxattr_count`, `removexattr_count`, `copy_file_range_count` | Every call of that kind, each of which the adapter refuses. Always `0` on a read-only mount, where the kernel refuses the call before the adapter sees it. |
-| `write_count` | Every `WRITE`. Always `0` today: no open for writing succeeds, so no descriptor can carry one. |
-| `fsync_count`, `fsyncdir_count` | Every `FSYNC` of a file and of a directory. Both succeed. |
+| `write_count` | Every `WRITE`. Always `0` on a mount without an experimental write capability: no open for writing succeeds there, so no descriptor can carry one. |
+| `fsync_count`, `fsyncdir_count` | Every `FSYNC` of a file and of a directory, whatever it returned. |
 | `flush_count` | Every `FLUSH`. The kernel sends one for each `close()` of each copy of a file's descriptor, including a `close()` of `/.warp/stats` itself and the copy a spawned process closes when it reaches `exec`. So it can exceed the number of files opened. A directory's `close()` sends none. |
 
 What each call is answered with is in the [method surface topic](../fuse-method-surface/README.md#write-adjacent-calls). A refused open for writing is counted in `open_count`, as it was before.
 
 Adding these counters did not change `schema_version`. The eight G3 counters keep their names, their order and their width, and the new ones follow them, so a reader that knows the G3 keys still finds them. A reader that compared the whole document byte for byte would break: the document is longer.
+
+A mount started with `--experimental-in-memory-writes` adds six more ([#41](https://github.com/flyingrobots/warp-drive/issues/41)). They are absent on every other mount, which cannot propose anything.
+
+| Field | Bumped by |
+| --- | --- |
+| `proposal_count` | Every proposal sent to the file aperture. It is the sum of the five below in the same snapshot. A retry of a proposal that got no decision counts again. |
+| `proposal_committed_count` | A proposal that changed the file. |
+| `proposal_unchanged_count` | A proposal of the bytes the file already held, on a valid basis. |
+| `proposal_obstructed_stale_count` | A proposal refused because its basis was stale. The writer was told `ESTALE`, or `EIO` when this answered a retry. |
+| `proposal_obstructed_other_count` | A proposal refused for another reason. |
+| `proposal_undecided_count` | A proposal that ended with no decision. |
 
 The `read_count` exemption is deliberate, not an oversight: if reading
 `/.warp/stats` counted as an ordinary read, the acceptance proof could pass

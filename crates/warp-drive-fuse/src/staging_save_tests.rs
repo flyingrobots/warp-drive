@@ -1,0 +1,472 @@
+// SPDX-License-Identifier: Apache-2.0
+// © James Ross Ω FLYING•ROBOTS <https://github.com/flyingrobots>
+
+//! What a write session does with the answer to a save, asserted over an
+//! aperture the test controls.
+//!
+//! A mounted process cannot be made to lose an answer, to forget an
+//! operation, or to refuse a save for a reason its aperture never gives, so
+//! those are asserted here. What the kernel and a system call make of a save
+//! is asserted through a real mount in `tests/saving.rs`.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
+
+use echo_file_aperture::{
+    FileContentDecision, FileContentIntentReceipt, FileContentProjection, FileContentProposal,
+    FileObstructionReason, FileProposalError,
+};
+use warp_drive_core::{ContentFile, Ino};
+
+use super::{Placement, Propose, SaveError, Sessions, StageError, WriteSession};
+use crate::operations::OperationIds;
+use crate::sites::ContentSites;
+
+/// The one file of these tests.
+const FILE: Ino = Ino(2);
+
+/// What the file holds before anything is saved.
+const ORIGINAL: &[u8] = b"original";
+
+/// How a [`Scripted`] aperture answers one proposal.
+#[derive(Debug, Clone, Copy)]
+enum Answer {
+    /// Decide it, and give the decision.
+    Decide,
+    /// Decide it, and lose the decision on the way back.
+    LoseTheReply,
+    /// Lose it before anything decides it.
+    LoseTheProposal,
+    /// Refuse it for this reason without looking at it.
+    Obstruct(FileObstructionReason),
+}
+
+/// An aperture over a real one, which answers as a script says and remembers
+/// what it was sent. With the script used up it decides.
+struct Scripted {
+    sites: ContentSites,
+    script: RefCell<VecDeque<Answer>>,
+    sent: RefCell<Vec<FileContentProposal>>,
+}
+
+impl Scripted {
+    /// An aperture that holds [`FILE`] and answers as `script` says, or
+    /// `None` if the file could not be observed.
+    fn answering(script: &[Answer]) -> Option<Self> {
+        let sites = ContentSites::observe_files(&[ContentFile {
+            ino: FILE,
+            path: b"/README.md".to_vec(),
+            bytes: ORIGINAL,
+        }])
+        .ok()?;
+        Some(Self {
+            sites,
+            script: RefCell::new(script.iter().copied().collect()),
+            sent: RefCell::new(Vec::new()),
+        })
+    }
+
+    /// What the file holds now.
+    fn projection(&self) -> Option<FileContentProjection> {
+        self.sites.projection(FILE)?.ok()
+    }
+
+    /// The bytes the file holds now.
+    fn saved(&self) -> Vec<u8> {
+        self.projection()
+            .map(|projection| projection.bytes)
+            .unwrap_or_default()
+    }
+
+    /// A session of an `open()` made now.
+    fn open(&self) -> Option<WriteSession> {
+        WriteSession::clean(self.projection()?).ok()
+    }
+
+    /// How many proposals have arrived.
+    fn count(&self) -> usize {
+        self.sent.borrow().len()
+    }
+}
+
+impl Propose for Scripted {
+    fn propose(
+        &self,
+        proposal: FileContentProposal,
+    ) -> Result<FileContentIntentReceipt, FileProposalError> {
+        self.sent.borrow_mut().push(proposal.clone());
+        let answer = self.script.borrow_mut().pop_front();
+        match answer.unwrap_or(Answer::Decide) {
+            Answer::Decide => self.sites.propose(proposal),
+            Answer::LoseTheReply => {
+                self.sites.propose(proposal)?;
+                Err(FileProposalError::IndeterminateSettlement {
+                    detail: "the test lost the answer".to_owned(),
+                })
+            }
+            Answer::LoseTheProposal => Err(FileProposalError::InfrastructureFailure {
+                detail: "the test lost the proposal".to_owned(),
+            }),
+            Answer::Obstruct(reason) => Ok(FileContentIntentReceipt {
+                site_id: proposal.site_id,
+                previous_basis: proposal.basis,
+                decision: FileContentDecision::Obstructed { reason },
+            }),
+        }
+    }
+}
+
+/// The IDs of a mount whose issuer is all sevens.
+fn ids() -> OperationIds {
+    OperationIds::issued_by([7; 10])
+}
+
+/// A save commits, the session is clean on what it saved, and its next save
+/// is a new operation that the first does not obstruct.
+#[test]
+fn a_session_saves_again_after_it_saved() {
+    let aperture = Scripted::answering(&[]);
+    assert!(aperture.is_some());
+    let Some(aperture) = aperture else { return };
+    let session = aperture.open();
+    assert!(session.is_some());
+    let Some(mut session) = session else { return };
+    let ids = ids();
+
+    assert_eq!(session.write(Placement::At(0), b"first"), Ok(()));
+    assert_eq!(session.save(&ids, &aperture), Ok(()));
+    assert!(!session.is_staged());
+    assert_eq!(aperture.saved(), b"firstnal");
+    assert_eq!(
+        Some(session.basis()),
+        aperture.projection().map(|now| now.basis)
+    );
+
+    assert_eq!(session.write(Placement::End, b" and more"), Ok(()));
+    assert_eq!(session.save(&ids, &aperture), Ok(()));
+    assert_eq!(aperture.saved(), b"firstnal and more");
+
+    let sent = aperture.sent.borrow();
+    assert_eq!(sent.len(), 2);
+    assert_ne!(sent[0].operation_id, sent[1].operation_id);
+}
+
+/// A clean session has nothing to save, however often it is asked.
+#[test]
+fn saving_a_clean_session_proposes_nothing() {
+    let aperture = Scripted::answering(&[]);
+    assert!(aperture.is_some());
+    let Some(aperture) = aperture else { return };
+    let session = aperture.open();
+    assert!(session.is_some());
+    let Some(mut session) = session else { return };
+
+    assert_eq!(session.save(&ids(), &aperture), Ok(()));
+    assert_eq!(session.save(&ids(), &aperture), Ok(()));
+    assert_eq!(aperture.count(), 0);
+}
+
+/// A session obstructed for a stale basis is finished, whatever it is asked
+/// next, and the aperture hears nothing more from it.
+#[test]
+fn a_stale_session_takes_nothing_and_proposes_nothing() {
+    let aperture = Scripted::answering(&[]);
+    assert!(aperture.is_some());
+    let Some(aperture) = aperture else { return };
+    let (winner, loser) = (aperture.open(), aperture.open());
+    assert!(winner.is_some() && loser.is_some());
+    let (Some(mut winner), Some(mut loser)) = (winner, loser) else {
+        return;
+    };
+    let ids = ids();
+    assert_eq!(winner.write(Placement::At(0), b"winner"), Ok(()));
+    assert_eq!(loser.write(Placement::At(0), b"loser"), Ok(()));
+    assert_eq!(winner.save(&ids, &aperture), Ok(()));
+
+    assert_eq!(loser.save(&ids, &aperture), Err(SaveError::Stale));
+
+    assert_eq!(
+        loser.write(Placement::At(0), b"again"),
+        Err(StageError::Stale)
+    );
+    assert_eq!(loser.truncate(0), Err(StageError::Stale));
+    assert_eq!(loser.save(&ids, &aperture), Err(SaveError::Stale));
+    assert_eq!(loser.saved(), Err(SaveError::Stale));
+    assert_eq!(aperture.count(), 2);
+    assert_eq!(aperture.saved(), b"winneral");
+}
+
+/// An answer that never arrives leaves the save uncertain. The session then
+/// takes no change, and the retry is the same operation with the same bytes.
+/// Once it is decided, the next change is a new operation.
+#[test]
+fn a_lost_answer_is_retried_as_the_same_operation_and_then_settles() {
+    for lost in [Answer::LoseTheReply, Answer::LoseTheProposal] {
+        let aperture = Scripted::answering(&[lost]);
+        assert!(aperture.is_some());
+        let Some(aperture) = aperture else { return };
+        let session = aperture.open();
+        assert!(session.is_some());
+        let Some(mut session) = session else { return };
+        let ids = ids();
+        assert_eq!(session.write(Placement::At(0), b"STAGED"), Ok(()));
+
+        assert_eq!(session.save(&ids, &aperture), Err(SaveError::Undecided));
+        assert_eq!(session.saved(), Err(SaveError::Undecided));
+        assert_eq!(
+            session.write(Placement::At(0), b"x"),
+            Err(StageError::Undecided)
+        );
+        assert_eq!(session.truncate(0), Err(StageError::Undecided));
+        assert_eq!(session.bytes(), b"STAGEDal", "{lost:?}");
+
+        assert_eq!(session.save(&ids, &aperture), Ok(()), "{lost:?}");
+        assert_eq!(aperture.saved(), b"STAGEDal");
+        assert_eq!(session.write(Placement::End, b"!"), Ok(()));
+        assert_eq!(session.save(&ids, &aperture), Ok(()));
+
+        let sent = aperture.sent.borrow();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0], sent[1], "a retry is the same proposal, whole");
+        assert_ne!(sent[1].operation_id, sent[2].operation_id);
+    }
+}
+
+/// A save lands, its answer is lost, and the aperture has forgotten it by
+/// the time it is retried. The retry then meets the session's own commit and
+/// is called stale. The session must not call that a refusal, because the
+/// file holds its bytes.
+#[test]
+fn a_stale_answer_to_a_retry_leaves_the_outcome_unknown() {
+    let aperture = Scripted::answering(&[
+        Answer::LoseTheReply,
+        Answer::Obstruct(FileObstructionReason::StaleBasis),
+    ]);
+    assert!(aperture.is_some());
+    let Some(aperture) = aperture else { return };
+    let session = aperture.open();
+    assert!(session.is_some());
+    let Some(mut session) = session else { return };
+    let ids = ids();
+    assert_eq!(session.write(Placement::At(0), b"STAGED"), Ok(()));
+    assert_eq!(session.save(&ids, &aperture), Err(SaveError::Undecided));
+    let operation = aperture.sent.borrow().first().map(|sent| sent.operation_id);
+    assert_eq!(
+        session.unknown_outcome(),
+        operation.map(|operation| (operation, None))
+    );
+
+    assert_eq!(session.save(&ids, &aperture), Err(SaveError::Undecided));
+
+    assert_eq!(aperture.saved(), b"STAGEDal", "the first submission landed");
+    assert_eq!(
+        session.unknown_outcome(),
+        operation.map(|operation| (operation, Some(FileObstructionReason::StaleBasis)))
+    );
+    assert_eq!(
+        session.write(Placement::At(0), b"x"),
+        Err(StageError::Undecided)
+    );
+    assert_eq!(session.save(&ids, &aperture), Err(SaveError::Undecided));
+    assert_eq!(aperture.count(), 2, "nothing more is sent for it");
+}
+
+/// No kind of obstruction answered to a retry says what became of the first
+/// submission.
+#[test]
+fn any_obstruction_of_a_retry_leaves_the_outcome_unknown() {
+    for kind in OTHER_KINDS {
+        let aperture = Scripted::answering(&[Answer::LoseTheReply, Answer::Obstruct(kind)]);
+        assert!(aperture.is_some());
+        let Some(aperture) = aperture else { return };
+        let session = aperture.open();
+        assert!(session.is_some());
+        let Some(mut session) = session else { return };
+        assert_eq!(session.write(Placement::At(0), b"STAGED"), Ok(()));
+        let ids = ids();
+
+        assert_eq!(session.save(&ids, &aperture), Err(SaveError::Undecided));
+        assert_eq!(session.save(&ids, &aperture), Err(SaveError::Undecided));
+        assert_eq!(
+            session.unknown_outcome().and_then(|(_, answer)| answer),
+            Some(kind)
+        );
+    }
+}
+
+/// Every reason for an obstruction but a stale basis.
+const OTHER_KINDS: [FileObstructionReason; 5] = [
+    FileObstructionReason::UnknownBasis,
+    FileObstructionReason::FootprintConflict,
+    FileObstructionReason::PolicyDenied,
+    FileObstructionReason::MissingEvidence,
+    FileObstructionReason::UnresolvedSite,
+];
+
+/// Only a stale basis ends a session. After any other obstruction it still
+/// holds what it staged, asking again sends nothing and gets the same
+/// answer, and a new change goes out as a new operation.
+#[test]
+fn another_obstruction_keeps_the_session_and_what_it_staged() {
+    for kind in OTHER_KINDS {
+        let aperture = Scripted::answering(&[Answer::Obstruct(kind)]);
+        assert!(aperture.is_some());
+        let Some(aperture) = aperture else { return };
+        let session = aperture.open();
+        assert!(session.is_some());
+        let Some(mut session) = session else { return };
+        let ids = ids();
+        assert_eq!(session.write(Placement::At(0), b"STAGED"), Ok(()));
+
+        assert_eq!(session.save(&ids, &aperture), Err(SaveError::Refused(kind)));
+        assert_eq!(session.save(&ids, &aperture), Err(SaveError::Refused(kind)));
+        assert_eq!(session.saved(), Err(SaveError::Refused(kind)));
+        assert_eq!(aperture.count(), 1);
+        assert_eq!(session.bytes(), b"STAGEDal");
+        assert_eq!(aperture.saved(), ORIGINAL);
+
+        assert_eq!(session.write(Placement::End, b"!"), Ok(()));
+        assert_eq!(session.save(&ids, &aperture), Ok(()));
+        assert_eq!(aperture.saved(), b"STAGEDal!");
+        let sent = aperture.sent.borrow();
+        assert_ne!(sent[0].operation_id, sent[1].operation_id);
+        assert_eq!(sent[0].basis, sent[1].basis);
+    }
+}
+
+/// A mount that has no ID left saves nothing and says so, and keeps what was
+/// staged.
+#[test]
+fn a_save_with_no_id_left_proposes_nothing() {
+    let aperture = Scripted::answering(&[]);
+    assert!(aperture.is_some());
+    let Some(aperture) = aperture else { return };
+    let session = aperture.open();
+    assert!(session.is_some());
+    let Some(mut session) = session else { return };
+    assert_eq!(session.write(Placement::At(0), b"STAGED"), Ok(()));
+
+    assert_eq!(
+        session.save(&OperationIds::used_up(), &aperture),
+        Err(SaveError::Undecided)
+    );
+    assert_eq!(aperture.count(), 0);
+    assert_eq!(session.save(&ids(), &aperture), Ok(()));
+}
+
+/// The bytes of every proposal it was sent. It decides nothing itself.
+struct Collecting {
+    sites: ContentSites,
+    sent: Mutex<Vec<Vec<u8>>>,
+}
+
+impl Propose for Collecting {
+    fn propose(
+        &self,
+        proposal: FileContentProposal,
+    ) -> Result<FileContentIntentReceipt, FileProposalError> {
+        if let Ok(mut sent) = self.sent.lock() {
+            sent.push(proposal.bytes.clone());
+        }
+        self.sites.propose(proposal)
+    }
+}
+
+/// A save takes as long as the aperture does. While one waits for its
+/// decision, a call on another handle is answered.
+#[test]
+fn a_save_that_waits_for_its_decision_holds_up_no_other_handle() {
+    let patience = Duration::from_secs(5);
+    let aperture = Scripted::answering(&[]);
+    assert!(aperture.is_some());
+    let Some(aperture) = aperture else { return };
+    let sessions = Sessions::new();
+    let opened = || sessions.open(aperture.open()?).ok();
+    let handles = (opened(), opened());
+    assert!(matches!(handles, (Some(_), Some(_))));
+    let (Some(saving), Some(other)) = handles else {
+        return;
+    };
+    let (entered, has_entered) = mpsc::channel();
+    let (answered, was_answered) = mpsc::channel();
+    let (decide, may_decide) = mpsc::channel::<()>();
+
+    let answer = std::thread::scope(|scope| {
+        let sessions = &sessions;
+        scope.spawn(move || {
+            sessions.with(saving, |_| {
+                let told = entered.send(());
+                (told, may_decide.recv())
+            })
+        });
+        has_entered.recv_timeout(patience).ok()?;
+        scope.spawn(move || answered.send(sessions.with(other, |session| session.byte_len())));
+        let answer = was_answered.recv_timeout(patience).ok();
+        decide.send(()).ok()?;
+        answer
+    });
+
+    assert_eq!(answer, Some(Ok(Some(ORIGINAL.len() as u64))));
+}
+
+/// One thread writes blocks of one repeated byte while another saves the
+/// same session. No proposal holds a block that is part one byte and part
+/// another.
+#[test]
+fn a_save_racing_a_write_proposes_whole_writes_only() {
+    const BLOCK: usize = 64 * 1024;
+    const ROUNDS: u8 = 60;
+    let sites = ContentSites::observe_files(&[ContentFile {
+        ino: FILE,
+        path: b"/README.md".to_vec(),
+        bytes: &[0; BLOCK],
+    }]);
+    assert!(sites.is_ok());
+    let Ok(sites) = sites else { return };
+    let session = sites
+        .projection(FILE)
+        .and_then(Result::ok)
+        .and_then(|projection| WriteSession::clean(projection).ok());
+    assert!(session.is_some());
+    let Some(session) = session else { return };
+    let aperture = Collecting {
+        sites,
+        sent: Mutex::new(Vec::new()),
+    };
+    let sessions = Sessions::new();
+    let handle = sessions.open(session);
+    assert!(handle.is_ok());
+    let Ok(handle) = handle else { return };
+    let ids = ids();
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for round in 1..=ROUNDS {
+                let written = sessions.with(handle, |session| {
+                    session.write(Placement::At(0), &[round; BLOCK])
+                });
+                assert_eq!(written, Ok(Some(Ok(()))));
+            }
+        });
+        for _ in 0..ROUNDS {
+            let saved = sessions.with(handle, |session| session.save(&ids, &aperture));
+            assert_eq!(saved, Ok(Some(Ok(()))));
+        }
+    });
+
+    let last = sessions.with(handle, |session| session.save(&ids, &aperture));
+    assert_eq!(last, Ok(Some(Ok(()))));
+    let sent = aperture.sent.lock();
+    assert!(sent.is_ok());
+    let Ok(sent) = sent else { return };
+    assert!(!sent.is_empty());
+    for bytes in sent.iter() {
+        assert_eq!(bytes.len(), BLOCK);
+        assert!(
+            bytes.iter().all(|byte| Some(byte) == bytes.first()),
+            "a proposal held part of a write"
+        );
+    }
+}

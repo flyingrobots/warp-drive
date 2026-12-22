@@ -17,12 +17,12 @@ Most of an `echo-rlib` mount does not come through the seam. The backend keeps t
 
 | | |
 | --- | --- |
-| Echo commit | `c653ba6ca84d` (`origin/main`, 2026-12-22) |
+| Echo commit | `94e49c8c5b4c` (`origin/main`, 2026-12-22) |
 | Echo `ABI_VERSION` | 12 (`echo-wasm-abi/src/kernel_port.rs`) |
 | Echo `rust-version` | 1.96.0 |
 | WARP DRIVE toolchain | 1.100.1 (`rust-toolchain.toml`) |
 | Acceptance image | `rust:1.100.1-bookworm` |
-| Date | 2026-12-21 |
+| Date | 2026-12-22 |
 | Where the commit is pinned | Two places that name the same commit: `echo_ref` under the `echo-seam` job in `.github/workflows/ci.yml`, and the `rev` of `echo-file-aperture` in the root `Cargo.toml` |
 
 All three `echo-rlib` gates passed in the copy-in Docker runner at that commit, first by hand and then in CI:
@@ -33,9 +33,11 @@ G2b GATE PASSED  (60 / 60 assertions)
 G3 GATE PASSED (echo-rlib)  (74 / 74 assertions)
 ```
 
-The seam source needed no change at either move of the pin. Echo moved 3,052 commits between the G3-validated commit (`fd028a961f57`) and `845b53191fa4`, the first commit this page tracked, and `ABI_VERSION` stayed at 12 throughout, which is why. Only the toolchain pin had to move. From there to `b2c1cecc6c5f` is seven commits that change documentation and add a test package. No crate's source changes in them. The pin moved across them so that the seam and the contract name one commit.
+The seam source has needed no change at any move of the pin. Echo moved 3,052 commits between the G3-validated commit (`fd028a961f57`) and `845b53191fa4`, the first commit this page tracked, and `ABI_VERSION` stayed at 12 throughout, which is why. Only the toolchain pin had to move. From there to `b2c1cecc6c5f` is seven commits that change documentation and add a test package. No crate's source changes in them. The pin moved across them so that the seam and the contract name one commit.
 
-From `b2c1cecc6c5f` to `c653ba6ca84d` is one change, [flyingrobots/echo#1754](https://github.com/flyingrobots/echo/pull/1754), and it is the first move that changes a crate WARP DRIVE links. `echo-file-aperture` now answers a content proposal with a typed decision, `Committed`, `Unchanged` or `Obstructed`, where it returned a `Result` whose error doubled as a refusal. WARP DRIVE proposes nothing yet, and what it does call (`observe`, `projection`, and the types they take) is unchanged, so no source here changed either. `ABI_VERSION` is still 12. The admission task, [#41](https://github.com/flyingrobots/warp-drive/issues/41), is the first to use the new decision.
+From `b2c1cecc6c5f` to `c653ba6ca84d` is one change, [flyingrobots/echo#1754](https://github.com/flyingrobots/echo/pull/1754), and it is the first move that changes a crate WARP DRIVE links. `echo-file-aperture` now answers a content proposal with a typed decision, `Committed`, `Unchanged` or `Obstructed`, where it returned a `Result` whose error doubled as a refusal. WARP DRIVE proposes nothing yet, and what it does call (`observe`, `projection`, and the types they take) is unchanged, so no source here changed either. `ABI_VERSION` is still 12.
+
+From `c653ba6ca84d` to `94e49c8c5b4c` only `echo-file-aperture`, its tests and Echo's documents change. A proposal now carries an operation ID, a causal site bound to the host file site, a capability and a footprint, and a file has to be bound before it can be observed. This is the first move that changed source here: `crates/warp-drive-fuse/src/sites.rs` declares a binding for each content file at mount. The admission task, [#41](https://github.com/flyingrobots/warp-drive/issues/41), is the first to propose, and moved the pin.
 
 ## The build arrangement
 
@@ -94,7 +96,7 @@ They name one commit. The test `the_contract_pin_and_the_seam_pin_name_one_echo_
 To move the pin, do all of this in one pull request:
 
 1. Change `echo_ref` in `ci.yml` and the `rev` in the root `Cargo.toml` to the new Echo commit's full SHA.
-2. Refresh the two lockfiles that record the contract. `cargo check --workspace` rewrites the root `Cargo.lock`. With the sibling checkout at the new commit, `cargo check --manifest-path crates/warp-drive-fuse-echo/Cargo.toml` rewrites that crate's.
+2. Refresh the two lockfiles that record the contract. `cargo check --workspace` rewrites the root `Cargo.lock`. With the sibling checkout at the new commit, `cargo check --manifest-path crates/warp-drive-fuse-echo/Cargo.toml` rewrites that crate's. Run the same command for `crates/warp-drive-echo-backend/Cargo.toml`, whose lockfile follows the dependencies of Echo's crates: the `Dependency checks` job uses `--locked` and fails when either is out of date.
 3. Update the table under [Currently validated against](#currently-validated-against).
 
 The `Echo pinned` jobs on that pull request validate the seam at the new commit, and the workspace jobs validate the contract's callers.

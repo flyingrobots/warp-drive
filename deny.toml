@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: Apache-2.0
+# © James Ross Ω FLYING•ROBOTS <https://github.com/flyingrobots>
+#
+# What this repository accepts from its dependencies. The `Dependency checks`
+# job in `.github/workflows/ci.yml` applies it to three lockfiles, through
+# `scripts/check-dependencies.sh`. CONTRIBUTING.md says what to do when the
+# job fails.
+#
+# An exception needs a reason in this file. An advisory goes in
+# `advisories.ignore` as `{ id = "...", reason = "..." }`, a license for one
+# crate goes in `licenses.exceptions`, and either says why it is acceptable
+# and what would end it.
+
+[graph]
+# Every target and every feature, so that nothing is skipped because CI's
+# runner does not build it.
+all-features = true
+
+[advisories]
+# A vulnerability always fails and has no setting. These three widen the
+# check: a yanked version, and an unmaintained or unsound crate at any depth.
+yanked       = "deny"
+unmaintained = "all"
+unsound      = "all"
+ignore       = []
+
+[licenses]
+# A license that is not here fails, which is how GPL, AGPL, LGPL and every
+# other copyleft license is refused. An expression with `OR` passes when one
+# side is here.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "MIT",
+    "Unicode-3.0",
+]
+# Tests are built from their dependencies too.
+include-dev = true
+# The three lockfiles share this list, and none uses all of it.
+unused-allowed-license = "allow"
+
+[bans]
+# Two versions of one crate are reported and do not fail.
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git      = "deny"
+# A Git dependency names a commit, never a branch or a tag.
+required-git-spec = "rev"
+allow-registry   = ["https://github.com/rust-lang/crates.io-index"]
+allow-git        = ["https://github.com/flyingrobots/echo"]
+# warp-drive-echo-backend reaches Echo by path alone and never uses it.
+unused-allowed-source = "allow"

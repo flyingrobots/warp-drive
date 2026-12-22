@@ -17,10 +17,14 @@
 //!
 //! [`MountAccess::ExperimentalStagingSavesNothing`] is an experiment on the
 //! way to admitting writes. It stages writes in memory and saves none.
+//! [`MountAccess::ExperimentalInMemoryWrites`] is the next one. It saves what
+//! a program synchronizes, in memory, and the saves are gone when the mount
+//! is.
 
 mod adapter;
 mod locks;
 mod nodes;
+mod operations;
 mod sites;
 mod staging;
 mod stats;
@@ -32,6 +36,7 @@ use nix::unistd::{Gid, Uid};
 use warp_drive_core::FixtureTree;
 
 use crate::adapter::{FuseAdapter, Presentation};
+use crate::operations::OperationIds;
 pub use crate::stats::{GateLabel, MountStats, RuntimeLabel};
 
 /// Whether a mount hands mutating calls to WARP DRIVE.
@@ -66,8 +71,26 @@ pub enum MountAccess {
     /// (`F_SETLEASE`) without asking the mount, and it excludes nobody.
     /// `docs/topics/fuse-method-surface/README.md` records what was measured.
     ///
-    /// This setting goes away when [`Self::Writable`] saves what it stages.
+    /// It stays beside [`Self::ExperimentalInMemoryWrites`], because it is
+    /// what the measurements of isolation and locking were made on.
     ExperimentalStagingSavesNothing,
+    /// Experimental, and what it saves is lost at unmount. The mount is
+    /// [`Self::ExperimentalStagingSavesNothing`] with one difference:
+    /// `fsync()` of a handle that staged a change proposes it to Echo's
+    /// in-memory file aperture, on the basis the handle read at `open()`. A
+    /// save that is admitted is what every later `open()` reads. A save on a
+    /// basis another writer has replaced fails with `ESTALE` and changes
+    /// nothing.
+    ///
+    /// An open made before a save goes on reading what it read. A `close()`
+    /// of a handle with an unsaved change fails and saves nothing.
+    ///
+    /// Everything the staging setting costs is true here too, and a lease
+    /// still excludes nobody, on a mount whose files now change. The owner
+    /// allowed that for this setting because it is experimental and keeps
+    /// nothing (flyingrobots/warp-drive#68). It is not allowed for
+    /// [`Self::Writable`].
+    ExperimentalInMemoryWrites,
 }
 
 impl MountAccess {
@@ -75,7 +98,9 @@ impl MountAccess {
     const fn is_writable(self) -> bool {
         match self {
             Self::ReadOnly => false,
-            Self::Writable | Self::ExperimentalStagingSavesNothing => true,
+            Self::Writable
+            | Self::ExperimentalStagingSavesNothing
+            | Self::ExperimentalInMemoryWrites => true,
         }
     }
 
@@ -83,7 +108,15 @@ impl MountAccess {
     const fn stages(self) -> bool {
         match self {
             Self::ReadOnly | Self::Writable => false,
-            Self::ExperimentalStagingSavesNothing => true,
+            Self::ExperimentalStagingSavesNothing | Self::ExperimentalInMemoryWrites => true,
+        }
+    }
+
+    /// Whether the mount proposes what a write session staged.
+    const fn saves(self) -> bool {
+        match self {
+            Self::ReadOnly | Self::Writable | Self::ExperimentalStagingSavesNothing => false,
+            Self::ExperimentalInMemoryWrites => true,
         }
     }
 }
@@ -109,6 +142,7 @@ pub fn mount_tree(tree: FixtureTree, stats: MountStats, mount: &Path) -> std::io
 /// # Errors
 ///
 /// Returns an error if a content file cannot be observed into the aperture,
+/// if a mount that saves cannot draw the random bytes that name its saves,
 /// and any error produced by `fuser::mount2`, including missing FUSE support
 /// or mount permission failures.
 pub fn mount_tree_with(
@@ -120,7 +154,9 @@ pub fn mount_tree_with(
     let adapter = FuseAdapter::new(tree, stats)
         .map_err(std::io::Error::other)?
         .presenting(presentation(access));
-    let adapter = if access.stages() {
+    let adapter = if access.saves() {
+        adapter.saving(OperationIds::for_new_mount()?)
+    } else if access.stages() {
         adapter.staging()
     } else {
         adapter
@@ -236,10 +272,15 @@ mod tests {
         assert_eq!(presentation(staging), presentation(MountAccess::Writable));
     }
 
-    /// Only the experimental setting keeps write sessions. `Writable` alone
-    /// goes on refusing every open for writing.
+    /// Only the experimental settings keep write sessions, and only one of
+    /// them saves. `Writable` alone goes on refusing every open for writing.
     #[test]
-    fn only_the_experimental_setting_stages() {
+    fn only_the_experimental_settings_stage_and_only_one_saves() {
+        assert!(MountAccess::ExperimentalInMemoryWrites.saves());
+        assert!(!MountAccess::ExperimentalStagingSavesNothing.saves());
+        assert!(!MountAccess::Writable.saves());
+        assert!(!MountAccess::ReadOnly.saves());
+        assert!(MountAccess::ExperimentalInMemoryWrites.stages());
         assert!(MountAccess::ExperimentalStagingSavesNothing.stages());
         assert!(!MountAccess::Writable.stages());
         assert!(!MountAccess::ReadOnly.stages());

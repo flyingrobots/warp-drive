@@ -18,20 +18,89 @@
 //! `echo-file-aperture` contract; no Echo runtime).
 
 use std::collections::HashMap;
+use std::fmt;
+use std::sync::Mutex;
 
 use echo_file_aperture::{
-    FileApertureError, FileContentProjection, FileSiteId, HostFileIdentity, HostFileSnapshot,
-    InMemoryFileAperture,
+    CausalSiteId, FileApertureError, FileBindingScope, FileContentIntentReceipt,
+    FileContentProjection, FileContentProposal, FileProposalError, FileSiteBinding, FileSiteId,
+    HostFileIdentity, HostFileSnapshot, InMemoryFileAperture,
 };
 use warp_drive_core::{ContentFile, FixtureTree, Ino};
+
+use crate::staging::Propose;
 
 /// Prefix of the platform identity the mount assigns a content file.
 const SITE_IDENTITY_PREFIX: &str = "warp-drive.mount.ino:";
 
 /// The mount's content files, each observed into Echo's in-memory aperture.
 pub(crate) struct ContentSites {
-    aperture: InMemoryFileAperture,
+    /// Behind a lock, because a proposal changes it.
+    aperture: Mutex<InMemoryFileAperture>,
     sites: HashMap<Ino, FileSiteId>,
+}
+
+/// Why a content file has no projection to give.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ProjectionError {
+    /// The aperture answered with an error.
+    Aperture(FileApertureError),
+    /// A thread panicked while it held the aperture.
+    Poisoned,
+}
+
+impl fmt::Display for ProjectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Aperture(error) => error.fmt(f),
+            Self::Poisoned => f.write_str("a thread panicked while it held the file aperture"),
+        }
+    }
+}
+
+/// `label` as thirty-two bytes, the rest of them zero. A label that is too
+/// long does not compile where this is used in a constant.
+const fn labelled(label: &[u8]) -> [u8; 32] {
+    let mut bytes = [0; 32];
+    let mut index = 0;
+    while index < label.len() {
+        bytes[index] = label[index];
+        index += 1;
+    }
+    bytes
+}
+
+/// The scope every binding of a mount is declared in.
+///
+/// Each mount has an aperture of its own, and nothing carries a reading or a
+/// token from one to another, so one name serves them all.
+const MOUNT_SCOPE: FileBindingScope =
+    FileBindingScope::from_bytes(labelled(b"warp-drive.in-memory-mount"));
+
+/// The causal site of the `index`th content file of a tree.
+///
+/// Whoever owns a causal history issues its site IDs. The history of an
+/// in-memory aperture is the mount's own, so the mount issues them, in the
+/// order of the tree. The number is not derived from the file's inode, its
+/// path or its bytes.
+fn causal_site(index: u64) -> CausalSiteId {
+    let mut bytes = labelled(b"warp-drive.causal-site");
+    bytes[24..].copy_from_slice(&index.to_be_bytes());
+    CausalSiteId::from_bytes(bytes)
+}
+
+impl Propose for ContentSites {
+    fn propose(
+        &self,
+        proposal: FileContentProposal,
+    ) -> Result<FileContentIntentReceipt, FileProposalError> {
+        self.aperture
+            .lock()
+            .map_err(|_| FileProposalError::InfrastructureFailure {
+                detail: ProjectionError::Poisoned.to_string(),
+            })?
+            .propose_content(proposal)
+    }
 }
 
 impl ContentSites {
@@ -52,16 +121,24 @@ impl ContentSites {
     /// Returns the aperture's error if a file's identity or bytes cannot be
     /// encoded.
     pub(crate) fn observe_files(files: &[ContentFile<'_>]) -> Result<Self, FileApertureError> {
-        let mut aperture = InMemoryFileAperture::default();
+        let mut aperture = InMemoryFileAperture::new(MOUNT_SCOPE);
         let mut sites = HashMap::with_capacity(files.len());
-        for file in files {
+        for (index, file) in (0_u64..).zip(files) {
             let platform_identity = format!("{SITE_IDENTITY_PREFIX}{}", file.ino.0).into_bytes();
             let identity = HostFileIdentity::new(file.path.clone(), Some(platform_identity))?;
+            aperture.declare_binding(FileSiteBinding {
+                scope: MOUNT_SCOPE,
+                host_site: identity.site_id()?,
+                causal_site: causal_site(index),
+            })?;
             let observed =
                 aperture.observe(HostFileSnapshot::new(identity, file.bytes.to_vec())?)?;
             sites.insert(file.ino, observed.site_id);
         }
-        Ok(Self { aperture, sites })
+        Ok(Self {
+            aperture: Mutex::new(aperture),
+            sites,
+        })
     }
 
     /// The site of `ino`, if it is a content file.
@@ -80,9 +157,12 @@ impl ContentSites {
     pub(crate) fn projection(
         &self,
         ino: Ino,
-    ) -> Option<Result<FileContentProjection, FileApertureError>> {
+    ) -> Option<Result<FileContentProjection, ProjectionError>> {
         let site = self.site(ino)?;
-        Some(self.aperture.projection(site))
+        Some(match self.aperture.lock() {
+            Ok(aperture) => aperture.projection(site).map_err(ProjectionError::Aperture),
+            Err(_) => Err(ProjectionError::Poisoned),
+        })
     }
 
     /// Sites that hold `ino` as a content file the aperture never observed,
@@ -90,7 +170,7 @@ impl ContentSites {
     #[cfg(test)]
     pub(crate) fn with_unobserved_site(ino: Ino) -> Self {
         Self {
-            aperture: InMemoryFileAperture::default(),
+            aperture: Mutex::new(InMemoryFileAperture::new(MOUNT_SCOPE)),
             sites: HashMap::from([(ino, FileSiteId::from_bytes([0x5a; 32]))]),
         }
     }

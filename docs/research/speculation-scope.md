@@ -3,11 +3,11 @@
 
 # What a proposal should be private to
 
-**Status:** findings of a bounded investigation for [#68](https://github.com/flyingrobots/warp-drive/issues/68), 2026-12-22. It recommends and decides nothing. No behavior of any mount changed.
+**Status:** findings of a bounded investigation, [#71](https://github.com/flyingrobots/warp-drive/issues/71), 2026-12-22. It recommends and decides nothing. The decision is [#72](https://github.com/flyingrobots/warp-drive/issues/72). No behavior of any mount changed.
 **Tests:** `crates/warp-drive-fuse/tests/speculation_scope.rs`, on a filesystem made for them, `tests/support/scope_fs.rs`. It is not WARP DRIVE. Every test named on this page is in that file unless another is given.
 **Measured on:** kernel 7.2.12 (OrbStack, arm64), as root and as an ordinary user, and kernel 7.0.0-1021-aws (CI), as an ordinary user. Every result was the same on both. The 45-second test ran on the first only. Kernel source is cited at tag `v7.0` unless another is given.
 
-A write on a WARP DRIVE mount is a proposal, private until it is admitted. Private to what? The experimental staging mount answers: to one `open()`. Each open has a kernel node of its own, and the kernel then keeps no lease, lock or mapping for the file as a whole. The owner accepted ineffective leases for that experiment and refused them for a mount that saves. He asked for three alternatives to be measured:
+A write on a WARP DRIVE mount is a proposal, private until it is admitted. Private to what? The two experimental mounts answer: to one `open()`. Each open has a kernel node of its own, and the kernel then keeps no lease, lock or mapping for the file as a whole. The owner accepted ineffective leases for those experiments and refused them for a production mount. He asked for three alternatives to be measured:
 
 - **D.** A proposal is private to a named workspace. Inside it a file has one kernel node.
 - **E.** Committed content has one canonical node. Edits go to a separate transaction file, and publishing takes part in the canonical file's leases.
