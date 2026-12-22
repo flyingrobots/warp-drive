@@ -197,9 +197,6 @@ fn write_at(file: &File, bytes: &[u8], offset: u64) -> Result<(), String> {
 }
 
 /// The length `fstat` reports for `file`.
-///
-/// For a handle that staged a change this is the kernel's doing and not a
-/// way to learn what the handle holds: see [`end_of`].
 fn length_of(file: &File) -> Result<u64, String> {
     file.metadata()
         .map(|metadata| metadata.len())
@@ -209,15 +206,11 @@ fn length_of(file: &File) -> Result<u64, String> {
 /// Where a seek to the end of `file` lands: the length the mount holds for
 /// its handle.
 ///
-/// A seek to the end reaches the mount as a `getattr` that names the handle,
-/// on both kernels the probe ran on, so the mount answers it for that
-/// handle. `fstat` named its handle on Linux 7.2.12 and named none on Linux
-/// 7.0.0-1024-azure, where the mount cannot tell it from a `stat` of the
-/// path. `kernel_probe.rs` asserts that the seek names its handle, and that
-/// `fstat` reports the handle's own length exactly when it named the handle.
-/// Which kernel did which it only prints. Every test here reads and writes
-/// at an offset, unless it says otherwise, so moving the position changes
-/// nothing it does.
+///
+/// A seek to the end reaches the mount as a `getattr` that names the handle
+/// on both kernels the probe ran on, which `kernel_probe.rs` asserts. Every
+/// test here reads and writes at an offset, unless it says otherwise, so
+/// moving the position changes nothing it does.
 fn end_of(mut file: &File) -> Result<u64, String> {
     file.seek(SeekFrom::End(0))
         .map_err(|e| format!("seek to the end failed: {e}"))
@@ -421,16 +414,11 @@ fn two_opens_each_read_back_their_own_bytes_and_neither_reads_the_others() -> Re
 /// A handle that wrote past the saved end finds its own end with a seek to
 /// the end, after a `stat` of the path was told the saved length. A second
 /// handle that staged a different length finds its own. An open that staged
-/// nothing is told the saved length, by `fstat` and by a seek to the end.
+/// nothing is told the saved length.
 ///
-/// What `fstat` tells a staged handle is the kernel's doing. The mount
-/// answers a `getattr` for the handle it names. Linux 7.2.12 names the
-/// handle for `fstat`, and the handle is told its own length. Linux
-/// 7.0.0-1024-azure names none, so the mount cannot tell that `fstat` from a
-/// `stat` of the path, and the handle is told the saved length. The kernel
-/// probe asserts that the length follows from whether the handle was named,
-/// and prints which happened. Here `fstat` of a staged handle is one of
-/// those two lengths, and never the length another open staged.
+/// `fstat` tells each the same. Linux 7.2.12 names the handle for `fstat`
+/// and Linux 7.0.0-1024-azure names none. On the second the mount knows
+/// which open is asking by its node, which no other open has.
 #[test]
 fn a_staged_handle_finds_its_own_end_and_every_other_open_the_saved_length() -> Result<(), String> {
     let Some(guard) = staging()? else {
@@ -454,16 +442,8 @@ fn a_staged_handle_finds_its_own_end_and_every_other_open_the_saved_length() -> 
     assert_eq!(length_of(&reader)?, saved_length);
     assert_eq!(end_of(&writer)?, own_length);
 
-    let told_by_fstat = length_of(&writer)?;
-    println!(
-        "FSTAT of a staged handle that holds {own_length} bytes of a file saved with \
-         {saved_length}: {told_by_fstat}"
-    );
-    assert!(
-        told_by_fstat == own_length || told_by_fstat == saved_length,
-        "fstat told a staged handle {told_by_fstat}: not the {own_length} it holds, not the \
-         {saved_length} saved, and another open holds {other_length}"
-    );
+    assert_eq!(length_of(&writer)?, own_length);
+    assert_eq!(length_of(&other_writer)?, other_length);
     Ok(())
 }
 

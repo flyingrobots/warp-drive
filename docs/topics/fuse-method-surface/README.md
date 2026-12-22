@@ -44,7 +44,7 @@ unexamined inheritance, and so each has a place to say what changes it:
 
 | Method | Current behavior | What would make this stop being a no-op |
 | --- | --- | --- |
-| `release` | `reply.ok()`. On a read-only or a writable mount there is nothing to release, because `open()` allocates no per-handle state. With the staging capability it discards the handle's write session and whatever the session staged. | [#46](https://github.com/flyingrobots/warp-drive/issues/46): staged bytes are kept past `release` for recovery, where today they are discarded. |
+| `release` | `reply.ok()`. On a read-only or a writable mount there is nothing to release, because `open()` allocates no per-handle state. With the staging capability it discards the write session of the handle and whatever that staged, the locks of the open, and the node if nothing else has it. | [#46](https://github.com/flyingrobots/warp-drive/issues/46): staged bytes are kept past `release` for recovery, where today they are discarded. |
 | `opendir` | `reply.opened(FileHandle(0), …)` unconditionally — mirrors `open()`'s pattern; existence/kind validation is `readdir()`'s job, not this method's. | A future gate that gives directory handles their own state (e.g. a cursor). |
 | `releasedir` | `reply.ok()` — same rationale as `release`. | Same trigger as `opendir`. |
 | `statfs` | Reports the real fixture node count (`FixtureTree::node_count()`) for `files`; `blocks`/`bfree`/`bavail` are genuinely `0` — there is no write path, so there truthfully is no free space. | G4a: once writes exist, `blocks`/`bfree`/`bavail` need real values instead of an honest zero. |
@@ -140,22 +140,81 @@ A session holds at most 16 MiB, `SESSION_BYTE_LIMIT` in `crates/warp-drive-fuse/
 | `open` for reading with `O_TRUNC` | `EOPNOTSUPP`. A read-only open has no session to stage the truncation on |
 | `read` that names a lock owner, through a handle with a session | What the session holds |
 | Every other `read` | The file's saved bytes |
-| `getattr` that names a handle with a session | The length the session holds. A seek to the end sends one. Whether `fstat` does depends on the kernel: see [What `fstat` tells a staged handle](#what-fstat-tells-a-staged-handle) |
+| `getattr` about an open with a session | The length the session holds. The mount knows the open by the handle the call names or, when it names none, by the node: see [One node for each open](#one-node-for-each-open) |
 | Every other `getattr`, and `lookup` | The saved length. A regular file is given no attribute lifetime, so the kernel asks every time |
 | `write` | Staged on the handle's session. On an `O_APPEND` open it goes to the end of what the session holds, whatever offset the kernel sent. A gap past the end is zero bytes. `EFBIG` when it would end past the limit. `EIO`, staging nothing, for a write of any bytes on an open made with `O_SYNC` or `O_DSYNC`: it asks to be saved before it returns, and nothing is saved |
 | `setattr` with a size and the handle of a session, which is what `ftruncate()` sends | Staged on that session: cut, or filled with zero bytes. `EFBIG` for a length past the limit. A time sent with it is ignored, because the mount keeps no times |
 | Every other `setattr`, `truncate()` on a path included | `EOPNOTSUPP`, as on a writable mount |
 | `flush` or `fsync`, on a staged handle | `EIO`. Nothing is saved, and the session keeps what it holds |
 | `flush` or `fsync`, on a clean handle or one with no session | Success |
-| `release` | The handle's session is discarded with whatever it staged |
+| `release` | The handle's session is discarded with whatever it staged, and so is the `flock()` lock of the open |
+| `flock()` and `fcntl()` locks | Kept by the mount, for the file. `EAGAIN` when another owner's lock excludes the one asked for, and `ENOLCK` when the caller asked to wait for it. See [Locks](#locks) |
+| `forget` | The mount drops the node once no open of it is left |
+| `open` with `O_TRUNC` of a node that is open already | `ESTALE`. A path is then looked up again and gets a node of its own, so only an open through `/proc/PID/fd` or `/dev/stdout` sees the error |
 | `fallocate` | `EOPNOTSUPP`, as on a writable mount |
 | `copy_file_range` | `EOPNOTSUPP` from the mount. The kernel then makes the copy with reads and writes, and the system call succeeds. See [below](#what-a-staged-handle-reads-that-it-did-not-stage) |
 | `mmap`, shared | `ENODEV`, from the kernel, for every open of every file |
-| `mmap`, private | The kernel grants it. The mapping holds the file's saved bytes, on any open, and no staged write shows in it. A staged truncation to nothing does reach it: see [What a staged truncation does to another process](#what-a-staged-truncation-does-to-another-process) |
+| `mmap`, private | The kernel grants it. The mapping holds the file's saved bytes, on any open, and no staged write shows in it. No staged truncation of another open reaches it: see [What a staged truncation does to another process](#what-a-staged-truncation-does-to-another-process) |
 
 Every other call is answered as [the table for a writable mount](#what-each-call-is-answered-with) says. The counters in `/.warp/stats` go on counting each call the adapter is sent, staged or refused.
 
-Each row has a test through a real mount in `crates/warp-drive-fuse/tests/staging.rs`. The mount's own rules are also asserted without a mount, in `crates/warp-drive-fuse/src/staging.rs` for the session and `crates/warp-drive-fuse/src/adapter_staging_tests.rs` for the adapter. The [test plan](test-plan.md) lists them from FUSEM-26.
+Each row has a test through a real mount in `crates/warp-drive-fuse/tests/staging.rs` or `staging_programs.rs`. The mount's own rules are also asserted without a mount, in `crates/warp-drive-fuse/src/staging.rs` for the session, `nodes.rs` for the nodes, `locks.rs` for the locks and `adapter_staging_tests.rs` for the adapter. The [test plan](test-plan.md) lists them from FUSEM-26.
+
+### One node for each open
+
+The kernel keeps one length and one append position for each **node**, which is what FUSE calls the object behind a name. A file with one node has one length for everyone who has it open, and that is how one open's unsaved truncation reached another process. The owner approved the way out on 2026-12-22, for this capability only. Whether a mount that saves uses it is [#68](https://github.com/flyingrobots/warp-drive/issues/68).
+
+On a mount with the capability every `lookup` of a regular file is answered with a node number never given before. An open by path therefore has the kernel's length and append position to itself. The mount keeps a table from node number to file, in `crates/warp-drive-fuse/src/nodes.rs`, and every other part of it works on the file.
+
+**A program still sees one inode number.** `fuser` takes the kernel's node number from the inode number in the reply to `lookup`, and from no other reply. The reply to `getattr` carries the file's own inode number. The attributes of a `lookup` have no lifetime here, so a `stat` or an `fstat` always asks again and is told that one. When the mount did not do this, `cp` refused to copy any file out of it: `cp` compares the file it looked up with the file it opened, and reported each one as "replaced while being copied".
+
+**A node can be shared.** An open of `/proc/PID/fd/N` looks no name up and gets the node that descriptor has. While a node has more than one open, the kernel is never told a length shorter than the saved one, and an open of it with `O_TRUNC` is refused with `ESTALE`. A process that maps the file through such a node keeps its mapping. The price is paid by the open that truncated: until it is alone on the node again it reads nothing, which is right, and a seek to its end lands at the saved end, which is not.
+
+**A node goes away.** The mount drops it when the kernel has forgotten every lookup of it and released every open. After 8,003 lookups and 2,000 opens of one file the mount held two nodes. With a hundred files open it held 101, and two again after they closed. `/.warp/stats` reports the number as `kernel_node_count`, on this kind of mount only. Nothing limits how many a process can hold by keeping files open.
+
+### Locks
+
+The kernel would keep `flock()` and `fcntl()` locks on the node, and two programs would each be told they hold an exclusive lock. So the mount asks to be sent both kinds, and keeps them for the file, in `crates/warp-drive-fuse/src/locks.rs`. An exclusive lock taken through one open excludes every other open of the file, in the same process or another. Nobody is told they hold a lock that excludes nobody.
+
+Two things differ from an ordinary Linux filesystem.
+
+- **A caller that would have to wait is refused**, with `ENOLCK`. That includes `flock FILE COMMAND` without `-n`, and `flock -w`. The mount could hold the reply until the lock comes free. A process waiting for that reply could not then be interrupted, because `fuser` answers the kernel's `FUSE_INTERRUPT` with `ENOSYS`. A lock that is free is given at once, whether or not the caller would have waited.
+- **`flock()` and `fcntl()` locks exclude each other.** On Linux they are independent. `fuser` reads the flag that tells them apart and does not pass it on. The mount errs toward refusing.
+
+A lock of an open file description (`F_OFD_SETLK`) ends when its node has no open left, because the kernel names no owner for it when the open goes away. If the node is shared, that is when the last of its opens is closed.
+
+### What real programs do
+
+Run on 2026-12-22 against a mount with the capability. The saved bytes were unchanged after each. The first table is about identity, which is what a node for each open puts at risk.
+
+| Program | What it did |
+| --- | --- |
+| `cp FILE FILE` | Said the two are the same file, and wrote nothing |
+| `cp` out of the mount | Copied the file whole |
+| `cp` onto a file of the mount | Wrote, then reported "failed to close" and failed |
+| `git diff-files`, `git diff`, `git status`, with the repository outside the mount | Reported no change, also while another open held an unsaved one |
+| `vim`, saving | Found that the file was still the one it opened. Then said "Close failed" and exited with an error |
+| `vim`, watching for outside changes | Reported none while another open held an unsaved truncation |
+| `flock -n` in a second process | Kept out while the lock was held, and let in after |
+| `sh`, writing to an inherited descriptor | Staged on the session of the open it inherited |
+
+These refusals come from operations the mount does not support, and say nothing about identity.
+
+| Program | What it met |
+| --- | --- |
+| `sed -i` | Cannot create its temporary file. No mount here creates files |
+| `flock` without `-n` on a held lock, and `flock -w` | "No locks available", as above |
+| `echo > /dev/stdout`, with standard output a file of the mount | "Stale file handle": the `O_TRUNC` of a shared node, as above. `echo >> /dev/stdout` is granted |
+
+`sed -i` and `/dev/stdout` were run by hand. A test makes the same open as `> /dev/stdout`. The rest are in `staging_programs.rs`. A shell's `echo > FILE` exits with success although nothing is saved, because the shell does not check what `close()` returns.
+
+### What is still asked of `fuser`
+
+No fork or change of the dependency has been made. These would remove what is left.
+
+1. **Say whether a lock request is `flock()` or `fcntl()`.** The kernel sends `FUSE_LK_FLOCK`. `setlk` and `getlk` do not receive it.
+2. **Deliver `FUSE_INTERRUPT`,** so that a mount can let a caller wait for a lock and still be killed.
+3. **Let a reply to `lookup` carry a node number apart from the inode number.** The mount does without it, by giving entry attributes no lifetime. A program that asks `statx` not to synchronize could be told a node number. That was not tried.
 
 ### The five rules, as built
 
@@ -163,23 +222,19 @@ The [write-path design](../../design/echo-file-aperture-write-path.md#staging-be
 
 1. `init` asks the kernel for atomic `O_TRUNC`. A kernel that does not offer it fails the mount.
 2. `open_file` answers every open with direct I/O.
-3. `ttl` gives a regular file no attribute lifetime, and `attr_for` answers a `getattr` for the handle it names.
+3. `ttl` gives a regular file no attribute lifetime. `attr_of_node` answers a `getattr` for the handle it names, or for the one open of its node.
 4. `stage_write` places a write on an `O_APPEND` open at the end of the session.
 5. `staged_read` serves a session only to a read that names a lock owner.
 
 ### What `fstat` tells a staged handle
 
-It depends on the kernel, and a mount that gives a file one node cannot change that. The owner accepted the narrower promise on 2026-12-22, for experimental staging only.
+Its own length, on both kernels measured. A seek to the end tells it the same.
 
-The mount answers a `getattr` for the handle it names, which is the third rule. A seek to the end names its handle on both kernels measured, so `lseek(SEEK_END)` on a staged handle lands at the end of what the handle holds. That is the way to ask a staged handle its length.
+Linux 7.2.12 names the handle in the `getattr` an `fstat` sends. Linux 7.0.0-1024-azure, the kernel of CI's hosted runner, names none. The node says which open is asking, because it has only one, so the mount does not need the handle.
 
-`fstat` named its handle on Linux 7.2.12, and there a staged handle is told its own length. On Linux 7.0.0-1024-azure, the kernel of CI's hosted runner, `fstat` named no handle. The mount cannot tell that call from a `stat` of the path, and answering a `stat` of the path with one handle's unsaved length would show it to every other open. So there a staged handle is told the saved length. A handle opened with `O_TRUNC` that holds no bytes is told the file's saved length by `fstat`, and a handle that wrote past the end is told a length shorter than what it holds.
+One case is left. While a node is shared, a truncated handle is told the saved end by both, and on a kernel that names no handle an extended one is told the saved length by `fstat`.
 
-A program that sizes a buffer from `fstat` and reads that many bytes will misread its own staged file on such a kernel. A program that reads until `read()` returns nothing is unaffected, because a `read()` call is answered from the session whatever length the kernel was told.
-
-Which of the two another kernel does is not known. The two measured differ in version and in who built them, one being OrbStack's and the other Ubuntu's for Azure, and nothing here shows which difference matters.
-
-On both kernels `fstat` of a staged handle is never told the length another open staged. The mount's tests assert that, and assert each handle's own length through a seek to the end. `kernel_probe.rs` asserts that `fstat` reports the handle's own length exactly when its request named the handle, and the saved length when it named none. It prints which of the two the kernel it ran on did, and does not assert that: a kernel that changed from one to the other would still pass. Whether a mount that saves can live with this is under "Not settled" in the [write-path design](../../design/echo-file-aperture-write-path.md#not-settled).
+Before each open had a node of its own, `fstat` on the second kernel told a staged handle the saved length. The owner had accepted that for experimental staging on 2026-12-22. It is no longer needed. `kernel_probe.rs` still asserts that with one node `fstat` reports the handle's own length exactly when its request named the handle.
 
 ### What a staged handle reads that it did not stage
 
@@ -192,19 +247,15 @@ Neither shows one open the unsaved bytes of another, which is what the rule is f
 
 ### What a staged truncation does to another process
 
-**A staged truncation to nothing ends another process that reads its private mapping of the file.** Measured on 2026-12-22 through a real mount, with a second process that mapped a file privately and read it. The first process then staged a truncation to nothing on its own open, by `ftruncate()` in one run and by opening with `O_TRUNC` in another. When the second process read its mapping again it was ended by `SIGBUS`. Nothing had been saved and the file it mapped was unchanged.
+Nothing. One open stages a truncation to nothing, by `ftruncate()` or by opening with `O_TRUNC`, and a second process that has the file mapped privately still reads every saved byte. That holds when the second process opened the path, and when it opened the writer's own descriptor through `/proc/PID/fd`.
 
-This is the one place found where a staged change reaches another open. A `>` redirection in a shell opens with `O_TRUNC`, so it takes nothing unusual to do it.
+It was not always so. When a file had one node for every open, each of those truncations ended the second process with `SIGBUS` the next time it read its mapping, although nothing had been saved. A shell's `>` was enough. The owner ruled that out on 2026-12-22: "A staged change must not invalidate an unrelated reader's existing mapping of committed content." The probe keeps the failing behavior as a measurement, and the mount's tests for it are now regression tests.
 
-It lasts until something asks the mount for the length of the path. In a third run the first process made a `stat` of the path after the truncation, the mount answered with the saved length, and the second process then read the saved bytes through its mapping and ended normally.
-
-Two things did not harm the second process. A staged write left it the saved bytes. So did a staged truncation to ten bytes: the file is shorter than a page, the mapped page was still inside the file, and the mapping held every saved byte. That last result was not what was expected, which was a page zeroed past the tenth byte.
-
-Every fixture file fits in one page. A longer file was measured on the probe, where a truncation to ten bytes took a mapping's later pages. The probe also showed what causes the harm. For `ftruncate()` it is the mount's reply. For an open with `O_TRUNC` it is the kernel itself, because the mount asks for atomic `O_TRUNC`. See [Can a handle's staged state stay out of the kernel's state for the file](#can-a-handles-staged-state-stay-out-of-the-kernels-state-for-the-file).
+Every fixture file fits in one page. A longer file was measured only on the probe. The probe also showed what caused the harm, and that a node for each open removes it: see [Can a handle's staged state stay out of the kernel's state for the file](#can-a-handles-staged-state-stay-out-of-the-kernels-state-for-the-file).
 
 ### What the capability costs
 
-It falls on every file of the mount, read or written. No `read()` is served from the page cache. No open can be mapped shared, a reader's included, so a tool that maps a file to read it gets `ENODEV`. A tool that maps it privately can be ended by another process's unsaved truncation, as above. And every use of a regular file's name is a lookup, because `fuser` gives a name and its attributes one lifetime. A mount without the capability pays none of it.
+It falls on every file of the mount, read or written. No `read()` is served from the page cache. No open can be mapped shared, a reader's included, so a tool that maps a file to read it gets `ENODEV`. And every use of a regular file's name is a lookup, because `fuser` gives a name and its attributes one lifetime. A mount without the capability pays none of it.
 
 ### Every close of a staged handle fails
 
@@ -256,7 +307,7 @@ It ran on Linux 7.2.12 under OrbStack, as root and as an ordinary user, and then
 
 ### Can a handle's staged state stay out of the kernel's state for the file
 
-Measured on 2026-12-22 for [#66](https://github.com/flyingrobots/warp-drive/issues/66), on the probe. The staging mount lets one process's unsaved truncation end another process that maps the file. The question was whether any way of answering the kernel prevents that, and what it costs the handle that truncated.
+Measured on 2026-12-22 for [#66](https://github.com/flyingrobots/warp-drive/issues/66), on the probe. The staging mount then let one process's unsaved truncation end another process that maps the file. The question was whether any way of answering the kernel prevents that, and what it costs the handle that truncated.
 
 **The answer.** With one node for a file, no: the kernel keeps one length for the node, a truncated handle is told its own end only by changing that length, and changing it takes the pages away from everyone who maps the file. With a node for each open, yes: every guarantee measured holds at once, and the file no longer looks like one file to a program that compares inode numbers or takes a lock.
 
@@ -308,7 +359,7 @@ The `fstat` row comes from `fstat_tells_a_truncated_handle_what_the_reply_allows
 
 **One observer changes another.** With one node, a `stat` of the path moves where another process's next append leaves its descriptor, and gives a process back the mapping a truncation took. Both come from the same thing: the answer to one question replaces the length for everyone. With a node for each open neither happens, and another thing does: a `stat` by another process makes the kernel report an open descriptor's path as deleted.
 
-**What a node for each open costs.** A file stops looking like one file. Two opens of a path report two inode numbers, and `stat` of the path reports a third, so a program that compares them to ask whether two names or descriptors are one file is told no. `fuser` forces that part: it takes the kernel's node number from the inode number in the reply, in 0.17.0 and on its main branch on 2026-12-22. The FUSE protocol carries the two separately, so a mount that could set both might report one inode number for every node. That was not tried. The kernel also reports an open descriptor's path in `/proc/PID/fd` as `(deleted)` once anyone has looked the name up again, so a program that recovers a path that way gets a wrong one. And `flock` between two opens stops excluding, because the kernel keeps those locks on the node. A FUSE filesystem can ask to be sent the locks, which was not tried either.
+**What a node for each open costs.** On the probe a file stopped looking like one file. Two opens of a path reported two inode numbers and a `stat` of the path a third, `flock` between two opens stopped excluding, and an open descriptor's path in `/proc/PID/fd` read `(deleted)` once anyone had looked the name up again. The staging mount pays only the last. It reports the file's own inode number from `getattr`, which the probe did not try, and it keeps the locks itself: see [One node for each open](#one-node-for-each-open).
 
 **A node can still be shared.** An open that looks no name up, such as one of `/proc/PID/fd/N`, gets the node that descriptor has. A process that maps the file through a shared node is ended by the other open's truncation, as with one node for the file. A mount can see this coming, because it is told of every open and release of a node. The guard that was measured has two rules: while a node has more than one open, never answer for it with less than the saved length, and refuse with `ESTALE` an open of it with `O_TRUNC`. With the guard the process kept the file in both cases. A handle whose node is shared is then told the saved end if it was truncated.
 
@@ -317,9 +368,7 @@ It ran on Linux 7.2.12 under OrbStack, as root and as an ordinary user, and twen
 What is not shown:
 
 - Calls that race, beyond one test: eight threads opened the path at once, half of them with `O_TRUNC`, a hundred times. Every open was granted and read its own bytes. Whether two racing opens can be given one node is not settled by that. The guard is what a mount would rely on if they can.
-- What real programs do with an inode number that changes. Tools that compare them exist: `cp` to detect copying a file onto itself, editors when they save, and Git's index. None was run.
-- Record locks (`fcntl`), change notification (`inotify`), and hard links, with a node for each open.
-- What it costs the mount to hold a node for each lookup until the kernel forgets it.
+- Change notification (`inotify`) and hard links, with a node for each open.
 - A shared mapping, which every column refuses because every open has direct I/O.
 - An open whose thread the mount cannot see. In a container with another process namespace the mount may be told no thread for every caller. "`O_TRUNC` by thread" would then take them all for one thread, and could give one caller's truncation to another's open.
 
@@ -332,30 +381,29 @@ of these were silent no-ops and that assumption was stale. None of them changes 
 
 - **Already explicit `ENOSYS` + a `warn!` log by default**, so nothing
   silent is happening: `getxattr`, `listxattr`, `access`, `readdirplus`,
-  `lseek`, the file-locking/`ioctl`/`poll`/`bmap` family, and on macOS
+  `lseek`, the `ioctl`/`poll`/`bmap` family, and on macOS
   `getxtimes`. The kernel turns the `ENOSYS` from `getxattr` and
   `listxattr` into `EOPNOTSUPP`, which matches the reply of `setxattr`
   and `removexattr`.
-- **`forget`/`batch_forget`** have no reply channel at all — `forget` is a
-  fire-and-forget kernel notification in the FUSE protocol itself, so
-  there is nothing to make "explicit": silence is the only valid response.
+- **`batch_forget`** calls `forget` for each node in it. `forget` is overridden: it does nothing on a mount without the staging capability, whose nodes live as long as the mount, and has no reply to send either way.
 
 ## Known gaps
 
 - Nothing is saved, on any mount. A mount with the staging capability holds a handle's basis and its staged bytes, and no method proposes them: there is no Intent and no Receipt. A writable mount without the capability refuses everything. See the [write-path design](../../design/echo-file-aperture-write-path.md) for what fills that in, starting with admission in [#41](https://github.com/flyingrobots/warp-drive/issues/41).
 - A session records the basis its `open()` read and nothing compares it with anything yet. Two handles that stage different bytes for one file both keep them until they close, and neither is told the other exists. Telling them is what admission is for.
 - The staging mount's tests make one system call at a time. The session's own lock is tested with two threads writing through one session, in `staging.rs`, without a mount. What two processes see when their calls race through the kernel is untested.
-- The staging mount has run on two kernels: Linux 7.2.12 under OrbStack, as root and as an ordinary user, and Linux 7.0.0-1024-azure in CI, as an ordinary user. They differ in what `fstat` tells a staged handle, and in nothing else the tests assert. A kernel that sends a `read()` call with no lock owner would make a staged handle read the saved bytes back, and the tests for a handle reading its own bytes would fail there.
-- On a kernel that sends `fstat` without the handle, a staged handle's `fstat` reports the saved length. See [What `fstat` tells a staged handle](#what-fstat-tells-a-staged-handle). On the probe, a node for each open made `fstat` right without the handle being named. The staging mount does not do that.
+- The staging mount has run on two kernels: Linux 7.2.12 under OrbStack, as root and as an ordinary user, and Linux 7.0.0-1024-azure in CI, as an ordinary user. A kernel that sends a `read()` call with no lock owner would make a staged handle read the saved bytes back, and the tests for a handle reading its own bytes would fail there.
+- Nothing limits how many nodes a mount holds while files are open. See [One node for each open](#one-node-for-each-open).
+- While a node is shared, through `/proc/PID/fd`, an open that truncated is told the saved end. An open that shares the node of a handle that had already truncated it was not measured with a mapping: the kernel's length for the node is short until something asks for it again.
+- The path of an open descriptor in `/proc/PID/fd` reads `(deleted)` once anyone looks the name up again. A program that recovers a path that way gets a wrong one.
+- A caller cannot wait for a lock, and `flock()` and `fcntl()` locks exclude each other. See [Locks](#locks).
 - `sendfile` and `splice` from a staged handle are untested. `copy_file_range` from one copies the saved bytes, and those two may do the same.
-- A staged truncation to nothing ends another process that reads its private mapping of the file, until something stats the path. See [What a staged truncation does to another process](#what-a-staged-truncation-does-to-another-process). What can be done about it was measured on the probe: see [Can a handle's staged state stay out of the kernel's state for the file](#can-a-handles-staged-state-stay-out-of-the-kernels-state-for-the-file). The staging mount does none of it yet.
 - A `write()` that crosses the 16 MiB limit in more than one request is a short write, and the request that would have crossed is refused whole. On both kernels a 2 MiB write that started 1 MiB below the limit returned 1,048,560 bytes, which left sixteen bytes of room unused. The mount is not told where a system call ends.
 - The open of a file saved with more than 16 MiB is refused with `EFBIG`, and only the session's own refusal is tested, because no fixture file is that long.
-- After an append that followed a `stat` of the path, a descriptor's position is short of the end of what its handle holds. The kernel sends such an append to the offset of the one before it and moves the descriptor from there. The bytes are held in order, and a `read()` from the position, or a seek relative to it, starts four bytes early after two four-byte appends. The mount cannot set a descriptor's position. Refusing the append was considered and rejected: it would fail an appending program whenever anything stats the path.
 - A synchronous write is recognized by `O_SYNC` or `O_DSYNC` on the write request, and refused. A `pwritev2()` that asks for the same with `RWF_SYNC` or `RWF_DSYNC` on an ordinary open is untested, and it is not known whether its request says so.
 - A write is placed at the end of its session only when the request carries `O_APPEND`. A `pwritev2()` with `RWF_APPEND` on a handle opened without `O_APPEND` is untested, and it is not known whether its request says it is an append.
 - A session's 16 MiB limit is for each handle. Nothing limits how many handles a process opens, so nothing limits the memory a mount can be made to hold. [#46](https://github.com/flyingrobots/warp-drive/issues/46) moves staged bytes out of memory.
-- A writable directory says `0755` and then refuses every entry change. A tool that asks `access()` first is told it may create a file there. No real editor has been run against a writable mount, with or without the capability. An editor that saves by writing a new file and renaming it over the old one is refused at the `create`. The first task that runs one is the stale-save demo, [#11](https://github.com/flyingrobots/warp-drive/issues/11).
+- A writable directory says `0755` and then refuses every entry change. A tool that asks `access()` first is told it may create a file there. Vim has been run against a mount with the capability, saving in place, and no editor against one without it. An editor that saves by writing a new file and renaming it over the old one is refused at the `create`. The first task that runs one is the stale-save demo, [#11](https://github.com/flyingrobots/warp-drive/issues/11).
 - The write-path design's close rule submits a staged write at `flush`. A `flush` also arrives when a spawned child or a duplicated descriptor is closed, while the writer is still writing. On a staging mount each of those `flush` calls is answered `EIO` and the session is kept, which is tested for a duplicate. What a submission does with an early `flush` is #42. See "A `flush` is not the opener saying it is done" above.
 - The two macOS-only refusals have never run. They compile on macOS and no gate mounts there.
 - `opendir`'s no-validation behavior is only correct because the kernel is assumed to call `opendir()` only against inodes it already resolved via a prior `lookup()`. That assumption is unverified against a malicious or buggy FUSE client bypassing normal lookup order — not a concern for the read-only mount this describes today, but worth re-examining if this mount's threat model ever changes.
