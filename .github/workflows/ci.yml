@@ -57,6 +57,17 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
+  markdown:
+    name: Markdown lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      # The command the pre-commit hook runs, at a pinned version so a new
+      # release of the tool cannot fail a pull request that changed no
+      # Markdown. The rules are in `.markdownlint.yaml`.
+      - run: npx --yes markdownlint-cli2@0.19.1 "**/*.md"
+
   echo-seam:
     name: Echo pinned
     uses: ./.github/workflows/echo-seam.yml
