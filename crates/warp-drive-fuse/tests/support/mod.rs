@@ -29,13 +29,19 @@
 //!   something is actually broken, not merely absent.
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Counts the mounts this test process has started, so each gets its own
 /// mount point.
 static MOUNT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// How many times a guard tries to unmount before it kills the mount.
+const UNMOUNT_ATTEMPTS: usize = 20;
+
+/// How long a guard waits between unmount attempts.
+const UNMOUNT_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Why a mount attempt did not produce a live mount.
 #[derive(Debug)]
@@ -70,8 +76,12 @@ pub(crate) enum MountOutcome {
 /// This is the entry point integration tests should call — never
 /// [`MountGuard::mount_in_memory`] directly — so the
 /// `WARP_DRIVE_REQUIRE_FUSE` policy is applied in exactly one place.
-pub(crate) fn mount_or_decide(gate: &str) -> Result<MountGuard, MountOutcome> {
-    MountGuard::mount_in_memory(gate).map_err(|err| match err {
+///
+/// `mount_args` are passed to the binary after `--gate` and `--mount`.
+/// `&[]` is the read-only mount, and `&["--writable"]` turns the write path
+/// on.
+pub(crate) fn mount_or_decide(gate: &str, mount_args: &[&str]) -> Result<MountGuard, MountOutcome> {
+    MountGuard::mount_in_memory(gate, mount_args).map_err(|err| match err {
         MountAttemptError::Unavailable(reason) => {
             if std::env::var_os("WARP_DRIVE_REQUIRE_FUSE").is_some() {
                 MountOutcome::Fail(format!(
@@ -97,7 +107,8 @@ pub(crate) struct MountGuard {
 
 impl MountGuard {
     /// Mount the in-memory `warp-drive-fuse` binary at a fresh temp
-    /// directory for the given `--gate` value (e.g. `"g1"`, `"g3"`).
+    /// directory for the given `--gate` value (e.g. `"g1"`, `"g3"`), with
+    /// `mount_args` as further arguments.
     ///
     /// Prefer [`mount_or_decide`] over calling this directly — it applies
     /// the `WARP_DRIVE_REQUIRE_FUSE` policy consistently.
@@ -105,7 +116,10 @@ impl MountGuard {
     /// # Errors
     ///
     /// See [`MountAttemptError`] for what each variant means.
-    pub(crate) fn mount_in_memory(gate: &str) -> Result<Self, MountAttemptError> {
+    pub(crate) fn mount_in_memory(
+        gate: &str,
+        mount_args: &[&str],
+    ) -> Result<Self, MountAttemptError> {
         if !Path::new("/dev/fuse").exists() {
             return Err(MountAttemptError::Unavailable(
                 "/dev/fuse not present in this environment".to_owned(),
@@ -132,6 +146,7 @@ impl MountGuard {
             .arg(gate)
             .arg("--mount")
             .arg(&mount_point)
+            .args(mount_args)
             .spawn()
             .map_err(|e| {
                 MountAttemptError::Failed(format!("failed to spawn warp-drive-fuse: {e}"))
@@ -174,21 +189,34 @@ impl MountGuard {
     }
 }
 
+impl MountGuard {
+    /// Ask `fusermount3`, then `fusermount`, to unmount the mount point.
+    /// `quiet` discards what they print, for an attempt that will be retried.
+    fn try_unmount(&self, quiet: bool) -> bool {
+        ["fusermount3", "fusermount"].iter().any(|tool| {
+            let mut command = Command::new(tool);
+            command.arg("-u").arg(&self.mount_point);
+            if quiet {
+                command.stderr(Stdio::null());
+            }
+            command.status().is_ok_and(|s| s.success())
+        })
+    }
+}
+
 impl Drop for MountGuard {
     fn drop(&mut self) {
-        let unmounted = Command::new("fusermount3")
-            .arg("-u")
-            .arg(&self.mount_point)
-            .status()
-            .is_ok_and(|s| s.success())
-            || Command::new("fusermount")
-                .arg("-u")
-                .arg(&self.mount_point)
-                .status()
-                .is_ok_and(|s| s.success());
+        // The kernel can answer an unmount "Device or resource busy" for a
+        // moment after the test closed its last file. It was seen once in
+        // eighteen parallel mounts on 2026-12-21, and the very next attempt
+        // succeeded. So an unmount is retried for up to a second, and only
+        // the last attempt prints its reason.
+        let unmounted = succeeds_within(UNMOUNT_ATTEMPTS, UNMOUNT_RETRY_DELAY, |_, is_last| {
+            self.try_unmount(!is_last)
+        });
 
         if !unmounted {
-            // Both unmount attempts failed. The child may still be blocked
+            // Every unmount attempt failed. The child may still be blocked
             // inside fuser::mount2() waiting for the kernel to report an
             // unmount that never happened — an unconditional wait() below
             // could then hang forever. Kill it directly rather than trust
@@ -197,5 +225,54 @@ impl Drop for MountGuard {
         }
         let _ = self.child.wait();
         let _ = std::fs::remove_dir(&self.mount_point);
+    }
+}
+
+/// Call `attempt` up to `attempts` times, waiting `delay` before each retry,
+/// and stop at the first that returns `true`. `attempt` is given its index
+/// and whether it is the last one allowed.
+fn succeeds_within(
+    attempts: usize,
+    delay: Duration,
+    mut attempt: impl FnMut(usize, bool) -> bool,
+) -> bool {
+    (0..attempts).any(|index| {
+        if index > 0 {
+            std::thread::sleep(delay);
+        }
+        attempt(index, index + 1 == attempts)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::succeeds_within;
+
+    #[test]
+    fn an_attempt_that_succeeds_later_is_retried_until_it_does() {
+        let mut calls = Vec::new();
+
+        let succeeded = succeeds_within(5, Duration::ZERO, |attempt, is_last| {
+            calls.push((attempt, is_last));
+            attempt == 2
+        });
+
+        assert!(succeeded);
+        assert_eq!(calls, [(0, false), (1, false), (2, false)]);
+    }
+
+    #[test]
+    fn an_attempt_that_never_succeeds_stops_at_the_limit_and_is_told_which_is_last() {
+        let mut calls = Vec::new();
+
+        let succeeded = succeeds_within(3, Duration::ZERO, |attempt, is_last| {
+            calls.push((attempt, is_last));
+            false
+        });
+
+        assert!(!succeeded);
+        assert_eq!(calls, [(0, false), (1, false), (2, true)]);
     }
 }

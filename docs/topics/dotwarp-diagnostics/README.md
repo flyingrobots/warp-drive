@@ -20,8 +20,10 @@ Returns a fresh JSON snapshot of `warp_drive_fuse::MountStats` on every
 `read()`:
 
 ```json
-{"gate":"G3","runtime":"in-memory","schema_version":1,"lookup_count":9,"getattr_count":11,"readdir_count":3,"open_count":3,"read_count":2,"readlink_count":2,"runtime_observe_count":0,"runtime_observe_error_count":0}
+{"gate":"G3","runtime":"in-memory","schema_version":1,"lookup_count":9,"getattr_count":11,"readdir_count":3,"open_count":3,"read_count":2,"readlink_count":2,"runtime_observe_count":0,"runtime_observe_error_count":0,"create_count":0,"mknod_count":0,"mkdir_count":0,"unlink_count":0,"rmdir_count":0,"rename_count":0,"symlink_count":0,"link_count":0,"setattr_count":0,"fallocate_count":0,"setxattr_count":0,"removexattr_count":0,"copy_file_range_count":0,"write_count":0,"fsync_count":0,"fsyncdir_count":0,"flush_count":3}
 ```
+
+The example drops the padding. In the file every number is right-aligned in a field of 20 characters (see below).
 
 Each `*_count` field is an independent, per-process `AtomicU64` owned by
 the `FuseAdapter`, incremented with `Ordering::Relaxed`. That's a real
@@ -43,6 +45,19 @@ Counter semantics:
 | `readlink_count` | Every `READLINK`. |
 | `runtime_observe_count` | Successful `warp_wasm::observe_cbor()` calls the Echo backend made during mount startup. Always `0` for `in-memory`; `2` for the current `echo-rlib` gates (one head observation, one query-projected `/echo/head.json` observation). Does not increment after mount — there is no live refresh yet. |
 | `runtime_observe_error_count` | Always `0` for any mount you can observe: an Echo observation error aborts startup before a mount exists to report from. Not a durable record of failed attempts. |
+
+The seventeen counters after `runtime_observe_error_count` came with [#38](https://github.com/flyingrobots/warp-drive/issues/38). Each counts one write-adjacent FUSE call the adapter answered, whatever the answer was:
+
+| Field | Bumped by |
+| --- | --- |
+| `create_count`, `mknod_count`, `mkdir_count`, `unlink_count`, `rmdir_count`, `rename_count`, `symlink_count`, `link_count`, `setattr_count`, `fallocate_count`, `setxattr_count`, `removexattr_count`, `copy_file_range_count` | Every call of that kind, each of which the adapter refuses. Always `0` on a read-only mount, where the kernel refuses the call before the adapter sees it. |
+| `write_count` | Every `WRITE`. Always `0` today: no open for writing succeeds, so no descriptor can carry one. |
+| `fsync_count`, `fsyncdir_count` | Every `FSYNC` of a file and of a directory. Both succeed. |
+| `flush_count` | Every `FLUSH`. The kernel sends one for each `close()` of each copy of a file's descriptor, including a `close()` of `/.warp/stats` itself and the copy a spawned process closes when it reaches `exec`. So it can exceed the number of files opened. A directory's `close()` sends none. |
+
+What each call is answered with is in the [method surface topic](../fuse-method-surface/README.md#write-adjacent-calls). A refused open for writing is counted in `open_count`, as it was before.
+
+Adding these counters did not change `schema_version`. The eight G3 counters keep their names, their order and their width, and the new ones follow them, so a reader that knows the G3 keys still finds them. A reader that compared the whole document byte for byte would break: the document is longer.
 
 The `read_count` exemption is deliberate, not an oversight: if reading
 `/.warp/stats` counted as an ordinary read, the acceptance proof could pass
