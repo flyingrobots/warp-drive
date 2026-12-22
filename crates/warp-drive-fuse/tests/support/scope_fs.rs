@@ -18,7 +18,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -791,13 +791,17 @@ impl fuser::Filesystem for ScopeFs {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        if self.state().at(TRANSACTION).ok() != Some(ino.0) {
+        let is_transaction = {
+            let state = self.state();
+            state.at(TRANSACTION).ok() == Some(state.real(ino.0))
+        };
+        if !is_transaction {
             reply.ok();
             return;
         }
         let canonical = self.mount_point.join(CANONICAL);
         let state = Arc::clone(&self.state);
-        thread::spawn(move || done(publish(&canonical, &state), reply));
+        thread::spawn(move || done(publish(&canonical, &state, || Ok(())), reply));
     }
 
     fn readdir(
@@ -832,8 +836,17 @@ impl fuser::Filesystem for ScopeFs {
 
 /// Put the transaction's bytes in the canonical file, once an open of that
 /// file for writing is granted. It asks without waiting, which tells whoever
-/// holds a lease, and asks again until `PATIENCE` runs out.
-fn publish(canonical: &Path, state: &Mutex<State>) -> Result<(), Errno> {
+/// holds a lease, and asks again until `PATIENCE` runs out. If the name has
+/// another node by then, nothing was asked of whoever holds a lease on that
+/// one, so it changes nothing and says `ESTALE`.
+///
+/// `once_open` runs between that open and the change, for a test of what may
+/// happen there.
+fn publish(
+    canonical: &Path,
+    state: &Mutex<State>,
+    once_open: impl FnOnce() -> Result<(), Errno>,
+) -> Result<(), Errno> {
     let deadline = Instant::now() + PATIENCE;
     let writer = loop {
         match open_without_waiting(canonical) {
@@ -843,13 +856,20 @@ fn publish(canonical: &Path, state: &Mutex<State>) -> Result<(), Errno> {
             Err(_) => thread::sleep(Duration::from_millis(20)),
         }
     };
+    once_open()?;
+    // Asked before the state is locked, because the answer may have to come
+    // from this filesystem.
+    let opened = writer.metadata().map_err(|_| Errno::EIO)?.ino();
     {
         let mut state = lock(state);
+        let node = state.at(CANONICAL)?;
+        if state.real(opened) != node {
+            return Err(Errno::ESTALE);
+        }
         let bytes = state.at(TRANSACTION).and_then(|node| {
             let bytes = state.bytes(node)?;
             Ok(bytes.to_vec())
         })?;
-        let node = state.at(CANONICAL)?;
         *state.bytes_mut(node)? = bytes;
     }
     drop(writer);
@@ -1027,6 +1047,17 @@ impl Scope {
             })
             .map(drop)
             .map_err(|error| format!("{}: {error:?}", name.display()))
+    }
+
+    /// Publish the transaction as its `fsync` does, with the canonical file
+    /// replaced by one that holds `bytes` once the publisher has the old one
+    /// open. The error is an errno.
+    pub(crate) fn publish_across_a_replacement(&self, bytes: &[u8]) -> Result<(), i32> {
+        let replace = || {
+            self.replace_in_the_server(CANONICAL, bytes)
+                .map_err(|_| Errno::EIO)
+        };
+        publish(&self.path(CANONICAL), &self.state, replace).map_err(Errno::code)
     }
 
     /// How many descriptors the server holds as guards.

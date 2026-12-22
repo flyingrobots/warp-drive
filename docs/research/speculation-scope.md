@@ -29,14 +29,14 @@ A write on a WARP DRIVE mount is a proposal, private until it is admitted. Priva
 
 ## The guarantees, kept apart
 
-"Today" is the experimental staging mount, a node for each open.
+"Today" is the experimental staging mount, a node for each open. The mount with experimental in-memory writes, which came later the same day, gives each open a node in the same way and differs in the row on publication.
 
 | | Today | D: workspace | E: transaction beside a canonical file | F: today, with leases refused |
 | --- | --- | --- | --- | --- |
 | **Speculative isolation** | Between any two opens by path | Between workspaces. None between opens inside one | Between a transaction and the canonical file. None between two opens of one transaction | As today |
 | **Filesystem identity** | One inode number for a file. The path of an open descriptor in `/proc` can read as deleted | One number inside a workspace, valid `/proc` paths. Another number in the next workspace | The canonical file has one node, or one for each published version. A transaction is another file with another name | As today |
 | **Lease coordination** | None: a lease is granted and excludes nobody | Real, inside the workspace. None across | Real on the canonical file, if the publisher opens it for writing first | None, and the caller is told so |
-| **Publication and admission** | A handle proposes at `fsync()` | Not settled by this work: a file, or the workspace, proposes | Admission in Echo does nothing to a lease. Publishing is a separate step that can be held off | As today |
+| **Publication and admission** | None on the staging mount: `fsync()` of a staged handle returns `EIO`, and nothing is proposed or saved. With experimental in-memory writes a handle proposes at `fsync()` | Not settled by this work: a file, or the workspace, proposes | Admission in Echo does nothing to a lease. Publishing is a separate step that can be held off | As today |
 | **Unmodified programs** | A waiting lock is refused, shared mappings fail, `flock()` and `fcntl()` locks exclude each other | Work, if the mount can create, rename and remove files. Git and `sed -i` need that | Have to be pointed at the transaction file. Those that save by `rename()` over the canonical name do not fit | As today. A program that needs a lease hears that it has none |
 | **Deployment** | A FUSE mount by an ordinary user | The same | The same, and the server writes to its own mount | The same, and one server descriptor for each open |
 
@@ -104,7 +104,7 @@ sequenceDiagram
 | A client commits with `fsync()` and somebody else holds the lease | The commit succeeds when the holder lets go | `a_commit_waits_for_a_holder_and_fails_for_a_caller_whose_only_thread_is_the_holder` |
 | The client that commits holds the lease itself, and has one thread | It learns of the break only after its own call has returned. The probe gives up with `EBUSY` after two seconds, with nothing published. The source agrees: after a first signal a FUSE call waits for its answer or for a fatal signal (`request_wait_answer`, `fs/fuse/dev.c`) | The same |
 | The same, and another of its threads gives up the lease | The commit succeeds | The same |
-| The holder ignores the break | The kernel takes the lease away after `/proc/sys/fs/lease-break-time`, 45 seconds by default. Measured: 46.4 seconds | `a_lease_whose_holder_does_not_answer_is_taken_away_after_the_hosts_limit`, run by hand because it takes that long |
+| The holder ignores the break | The kernel takes the lease away after `/proc/sys/fs/lease-break-time`, 45 seconds by default. Measured: 45.3 and 46.4 seconds | `a_lease_whose_holder_does_not_answer_is_taken_away_after_the_hosts_limit`, run by hand because it takes that long |
 | The published file is a program that is running | It cannot be opened for writing: `ETXTBSY`, as for an ordinary file | `a_publisher_cannot_open_a_canonical_file_that_is_running` |
 
 A publisher on the thread that serves the kernel would wait for itself. That was not run: the open sends a request that only that thread can answer.
@@ -136,13 +136,13 @@ The client cannot ask for a lease before step 3, so no open is ever without its 
 
 | Measured | Result | Test |
 | --- | --- | --- |
-| Read lease, write lease and delegation (`F_SETDELEG`), on files opened for reading, for writing, with `O_TRUNC`, or just created | `EAGAIN`. Without the guard each is granted | `a_server_that_holds_each_node_open_for_writing_has_the_kernel_refuse_every_lease` |
+| Read lease on a file opened for reading, and on one just created and opened again for reading. Write lease on a file opened for reading, for writing, and with `O_TRUNC`. Read delegation (`F_SETDELEG`) on a file opened for reading, and no other delegation. The test leaves the delegation out on a kernel that refuses one on an ordinary file with `EINVAL`. Both kernels here have them | `EAGAIN`. Without the guard each is granted | `a_server_that_holds_each_node_open_for_writing_has_the_kernel_refuse_every_lease` |
 | Two opens of one node, through `/proc/PID/fd` | Each has a guard. The second stays guarded after the first closes | `a_guard_lasts_as_long_as_the_open_it_guards` |
 | Git, Vim, `cp`, `sed -i`, `flock` | No difference | `programs_work_with_every_open_guarded` |
 | A file its owner may not write, mode `0444`. Git makes them | An ordinary user's server cannot open it, and the probe then refuses the client. If the server's own thread is told a writable mode, it works, and the client still sees `0444` | The same |
 | Running a program from the mount | Works if opens for running are not guarded. The kernel marks them, and with a node for each open the guard of a reader is on another node. With one node for a file it fails with `ETXTBSY` while anybody has the file open | `a_file_can_be_run_beside_a_guard_only_if_the_guard_is_on_another_node` |
 | The server is killed while it guards an open | It ends, and the mount can be taken away once the client closes | `a_guarding_server_can_be_killed_and_its_mount_taken_away` |
-| Cost | 7 more requests for each open and close, 15 in place of 8. In seven pairs of runs an open and close took between 0.8 and 2.2 times as long with the guard, 48 to 181 µs in all, so the time is too noisy to give one figure | `a_guard_adds_a_handful_of_requests_to_each_open` |
+| Cost | 7 more requests for each open and close, 15 in place of 8. In nine pairs of runs an open and close took between 0.7 and 2.2 times as long with the guard, 48 to 195 µs in all, so the time is too noisy to give one figure | `a_guard_adds_a_handful_of_requests_to_each_open` |
 
 `EAGAIN` is what Linux says when a lease conflicts with another open. It is true here: another process does have the file open. A program that retries until it gets a lease would retry for ever, as it would beside any long-lived writer.
 

@@ -114,6 +114,12 @@ fn program(name: &str) -> PathBuf {
 
 // ── Processes that use files as they are told to ────────────────────────
 
+/// `path` as one word of a command. The agent splits its commands as a shell
+/// does.
+fn word(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r#"'"'"'"#))
+}
+
 /// A second process, running `programs/file_agent.py`. Dropping it ends it.
 struct Agent {
     process: Child,
@@ -192,7 +198,7 @@ impl Agent {
     /// Open `path` as `name`. `how` is the kind of access, and `nonblock` for
     /// one that does not wait for a lease.
     fn open(&mut self, name: &str, path: &Path, how: &str) -> Result<String, String> {
-        self.ask(&format!("open {name} {} {how}", path.display()))
+        self.ask(&format!("open {name} {} {how}", word(path)))
     }
 
     /// Open `path` as `f`, which must succeed.
@@ -250,6 +256,75 @@ const LEASES_ARE_REFUSED: [&str; 4] = [
     "read lease beside a writer: EAGAIN",
 ];
 
+// ── The means of measuring ──────────────────────────────────────────────
+
+/// A path is one word to the agent, whatever is in it.
+#[test]
+fn an_agent_opens_a_path_with_spaces_and_quotes_in_it() -> Result<(), String> {
+    let path = ordinary_directory()?.join("it's a \"file\"");
+    fs::write(&path, SAVED).map_err(|error| error.to_string())?;
+    let mut agent = Agent::start()?;
+    agent.opens(&path, "read")?;
+    assert_eq!(agent.ask("read f 5")?, "saved");
+    Ok(())
+}
+
+/// A script that fails is not taken for one that ran, whatever it printed.
+#[test]
+fn a_script_that_fails_is_an_error() -> Result<(), String> {
+    let directory = ordinary_directory()?;
+    assert_eq!(script_in(&directory, "echo ran")?, "ran\n");
+    assert!(script_in(&directory, "echo ran; exit 3").is_err());
+    Ok(())
+}
+
+/// Syncing the transaction publishes it also when the kernel knows it by a
+/// node of the lookup's own.
+#[test]
+fn syncing_the_transaction_publishes_it_with_a_node_for_each_lookup() -> Result<(), String> {
+    let Some(scope) = mounted(ScopeOptions {
+        node_for_each_lookup: true,
+        ..ScopeOptions::plain()
+    })?
+    else {
+        return Ok(());
+    };
+    let mut writer = Agent::start()?;
+    writer.opens(&scope.path(TRANSACTION), "write")?;
+    writer.does(&["put f 0 COMMIT", "sync f"])?;
+    assert_eq!(
+        fs::read(scope.path(CANONICAL)).ok().as_deref(),
+        Some(&b"COMMITsaved saved\n"[..])
+    );
+    Ok(())
+}
+
+/// A publisher's open and its wait for leases are about one node. If the name
+/// has another by the time it writes, it writes nothing.
+#[test]
+fn a_publisher_writes_nothing_to_a_file_that_replaced_the_one_it_opened() -> Result<(), String> {
+    for node_for_each_lookup in [false, true] {
+        let Some(scope) = mounted(ScopeOptions {
+            node_for_each_lookup,
+            ..ScopeOptions::plain()
+        })?
+        else {
+            return Ok(());
+        };
+        let published = scope.publish_across_a_replacement(b"another\n");
+        scope
+            .notifier()
+            .inval_entry(INodeNo::ROOT, CANONICAL.as_ref())
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            fs::read(scope.path(CANONICAL)).ok().as_deref(),
+            Some(&b"another\n"[..])
+        );
+        assert_eq!(published, Err(libc::ESTALE));
+    }
+    Ok(())
+}
+
 // ── Control ─────────────────────────────────────────────────────────────
 
 /// With one kernel node for a file, a lease on a FUSE mount does what it does
@@ -295,7 +370,7 @@ fn a_lease_coordinates_inside_a_workspace_and_not_across_workspaces() -> Result<
     assert_eq!(other.open("across", &there, "write nonblock")?, "ok");
     assert_eq!(holder.ask("breaks 0.4")?, "0");
 
-    other.begin(&format!("open within {} write", here.display()))?;
+    other.begin(&format!("open within {} write", word(&here)))?;
     assert_eq!(holder.ask("breaks 5")?, "1");
     assert_eq!(other.answer_within(A_WHILE)?, None);
     holder.does(&["lease f none"])?;
@@ -497,9 +572,11 @@ fn a_file_has_one_inode_number_in_a_workspace_and_another_in_the_next() -> Resul
 }
 
 /// A day's work with real programs. It prints what they say and what is left,
-/// with nothing in it that differs between two directories.
+/// with nothing in it that differs between two directories. It ends with an
+/// error at the first command that fails, except for the two that have to.
 const PROGRAMS: &str = r#"
-exec 2>&1
+set -euo pipefail
+exec 3>&1 2>&1
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null LC_ALL=C
 git() { command git -c user.name=test -c user.email=test@example.invalid "$@"; }
 echo "== git"
@@ -510,7 +587,9 @@ git status --porcelain
 echo more >> README.md
 git diff --stat
 git commit -q -a -m second
-git checkout -q HEAD~1 && cat README.md && git checkout -q main
+git checkout -q HEAD~1
+cat README.md
+git checkout -q main
 git gc -q
 git fsck
 git diff-files --name-only
@@ -520,18 +599,25 @@ vim -es -u NONE -i NONE -N README.md -c 'set backup backupcopy=no' -c '%s/less/f
 echo "vim: $?"
 cat README.md
 echo "== cp"
-cp README.md README.md; echo "onto itself: $?"
-cp -p README.md copy && cmp README.md copy; echo "copy: $?"
+status=0; cp README.md README.md || status=$?; echo "onto itself: $status"
+cp -p README.md copy
+cmp README.md copy; echo "copy: $?"
 echo "== sed"
-sed -i s/fewer/none/ copy && tail -n 1 copy
+sed -i s/fewer/none/ copy
+tail -n 1 copy
 echo "== flock"
 flock README.md sh -c 'flock -n README.md true || echo kept out'
-(flock 9; sleep 0.3; echo first) 9>>lock & sleep 0.1; flock lock echo second; wait
+coproc HOLDER { exec 9>>lock; flock 9; echo held; sleep 0.3; echo first >&3; }
+holder=$HOLDER_PID
+read -r _ <&"${HOLDER[0]}"
+flock lock echo second
+wait "$holder"
 echo "== status"
 git status --porcelain
 "#;
 
 /// Run `script` in `directory` with a time limit and return what it printed.
+/// It is an error if the script fails.
 fn script_in(directory: &Path, script: &str) -> Result<String, String> {
     let output = Command::new("timeout")
         .args(["60", "bash", "-c", script])
@@ -541,6 +627,9 @@ fn script_in(directory: &Path, script: &str) -> Result<String, String> {
         .map_err(|error| format!("bash did not start: {error}"))?;
     let said = String::from_utf8_lossy(&output.stdout).into_owned();
     println!("IN {}: {}\n{said}", directory.display(), output.status);
+    if !output.status.success() {
+        return Err(format!("the script ended with {}: {said}", output.status));
+    }
     Ok(said)
 }
 
@@ -788,7 +877,7 @@ fn a_lease_whose_holder_does_not_answer_is_taken_away_after_the_hosts_limit() ->
     holder.does(&["lease f read"])?;
 
     let asked = Instant::now();
-    publisher.begin(&format!("open f {} write", scope.path(CANONICAL).display()))?;
+    publisher.begin(&format!("open f {} write", word(&scope.path(CANONICAL))))?;
     let answer = publisher.answer_within(Duration::from_secs(limit + 20))?;
 
     println!("WAITED: {:?} with a limit of {limit} s", asked.elapsed());
@@ -1105,11 +1194,14 @@ fn a_file_can_be_run_beside_a_guard_only_if_the_guard_is_on_another_node() -> Re
         let ran = Command::new(&program).status();
 
         println!("RAN: {ran:?}");
-        assert_eq!(
-            ran.err().and_then(|error| error.raw_os_error()),
-            expected,
-            "{options:?}"
-        );
+        match (ran, expected) {
+            (Ok(status), None) => assert!(status.success(), "{status}, {options:?}"),
+            (ran, _) => assert_eq!(
+                ran.err().and_then(|error| error.raw_os_error()),
+                expected,
+                "{options:?}"
+            ),
+        }
     }
     Ok(())
 }
