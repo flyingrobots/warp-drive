@@ -683,7 +683,10 @@ fn workflow_echo_ref(workflow: &str) -> Option<&str> {
 
 /// The crate directories a workspace manifest lists under `exclude = [`.
 ///
-/// Returns nothing if the manifest has no such list.
+/// It reads the layout the root manifest uses and no other: `exclude = [`
+/// alone on a line, one quoted directory to a line, and `]` alone on a line.
+/// Returns nothing if the manifest has no list written that way, so a caller
+/// has to check that it got the list it expects.
 #[cfg(test)]
 fn workspace_excludes(manifest: &str) -> Vec<&str> {
     manifest
@@ -743,7 +746,8 @@ mod tests {
                 "crates/warp-drive-echo-backend",
                 "crates/warp-drive-fuse-echo",
             ],
-            "the exclude list changed: this test reads it from Cargo.toml"
+            "this test reads the exclude list from Cargo.toml: either the list changed, or it \
+             is no longer written with `exclude = [` on a line of its own and one crate to a line"
         );
 
         for directory in excluded {
@@ -773,6 +777,10 @@ mod tests {
             ["a/b", "c"]
         );
         assert!(workspace_excludes("[workspace]\nmembers = [\n    \"d\",\n]\n").is_empty());
+        assert!(
+            workspace_excludes("[workspace]\nexclude = [\"a/b\", \"c\"]\n").is_empty(),
+            "a list written on one line is not read, and the caller's own check catches that"
+        );
     }
 
     /// WARP DRIVE names its Echo commit in two places: the Git revision of
