@@ -35,5 +35,8 @@ tracing            = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+# Tests only: `truncate()` by path, which `std` and `rustix` have no safe
+# wrapper for. `fuser` already links nix with this feature.
+nix                = { workspace = true, features = ["fs"] }
 rustix             = { workspace = true }
 vmap               = { workspace = true }
