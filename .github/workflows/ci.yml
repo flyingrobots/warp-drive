@@ -25,6 +25,8 @@ jobs:
         run: cargo xtask acceptance
       - name: Run G3 acceptance (in-memory)
         run: cargo xtask acceptance --gate g3 --runtime in-memory
+      - name: Run G4a acceptance (in-memory, experimental writes)
+        run: cargo xtask acceptance --gate g4a --runtime in-memory
 
   unit:
     name: Unit tests
