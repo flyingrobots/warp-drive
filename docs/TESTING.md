@@ -385,13 +385,15 @@ The workflow files are the source of truth. This section says what each one is f
 
 ### Workflow: `.github/workflows/ci.yml`
 
-Runs on every pull request to `main` and every push to `main`.
+Runs on every pull request, whatever its base branch, and every push to `main`.
 
 | Check | What it runs |
 | --- | --- |
 | `G1 + G3 gate acceptance (Linux / Docker)` | `cargo xtask acceptance`, then `cargo xtask acceptance --gate g3 --runtime in-memory` |
 | `Unit tests` | `cargo test --workspace -- --show-output` with `WARP_DRIVE_REQUIRE_FUSE=1`, so a runner that cannot mount FUSE fails instead of skipping |
 | `Clippy + fmt` | `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`, so test code is linted as well as library code |
+| `Markdown lint` | `markdownlint-cli2 "**/*.md"` at a pinned version |
+| `Dependency checks` | `scripts/check-dependencies.sh`: `cargo deny check` at a pinned version, against the root `deny.toml`, for the workspace's lockfile and those of the two Echo-backed crates. `crates/warp-drive-g0-spike` has no lockfile and is not checked. `CONTRIBUTING.md` says what to do when it fails |
 | `Echo pinned / …` (four checks) | The Echo seam jobs below, against the pinned Echo commit |
 
 ### Workflows: `.github/workflows/echo-seam.yml` and `echo-drift.yml`
@@ -408,4 +410,4 @@ The pin has to be at least the `rust-version` Echo's crates declare, because the
 
 ### Branch protection
 
-`main` requires `Clippy + fmt`, `Unit tests`, and `G1 + G3 gate acceptance (Linux / Docker)`, and requires a branch to be up to date before it merges. The `Echo pinned` checks are not required: they report on every pull request and do not block a merge.
+`main` requires `Clippy + fmt`, `Unit tests`, `G1 + G3 gate acceptance (Linux / Docker)` and the four `Echo pinned` checks, and requires a branch to be up to date before it merges. `Markdown lint` and `Dependency checks` are not required: they report on every pull request and do not block a merge.
