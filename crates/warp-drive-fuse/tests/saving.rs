@@ -4,7 +4,7 @@
 //! What a mount started with `--experimental-in-memory-writes` does with a
 //! save, asserted through a real FUSE mount.
 //!
-//! `fsync()` of a handle that staged a change proposes it on the basis the
+//! `fsync()` or `close()` of a handle that staged a change proposes it on the basis the
 //! handle read at `open()`. The first of two writers is admitted and the
 //! second is told `ESTALE`. A test reads each errno from its system call.
 //!
@@ -24,12 +24,16 @@
 
 mod support;
 
+use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use support::{MountGuard, MountOutcome};
 use vmap::MapMut;
@@ -385,54 +389,6 @@ fn a_handle_that_staged_nothing_proposes_nothing() -> Result<(), String> {
     Ok(())
 }
 
-/// `close()` saves nothing yet, and says so. A program that never calls
-/// `fsync()` is told that its bytes were not kept.
-#[test]
-fn a_close_without_a_synchronization_fails_and_saves_nothing() -> Result<(), String> {
-    let Some(guard) = saving()? else {
-        return Ok(());
-    };
-    let writer = writer_of(&guard, README)?;
-    stage(&writer, b"never saved\n")?;
-
-    assert_eq!(close(writer), Some(libc::EIO));
-
-    assert_eq!(contents(&guard, README)?, original(README)?);
-    assert_eq!(proposals(&guard)?, [0; 6]);
-    Ok(())
-}
-
-/// A child that is spawned while a file is open sends a `flush` for it. The
-/// parent goes on writing and saves exactly what it staged.
-#[test]
-fn a_child_spawned_between_two_writes_does_not_disturb_the_save() -> Result<(), String> {
-    let Some(guard) = saving()? else {
-        return Ok(());
-    };
-    let writer = writer_of(&guard, README)?;
-    stage(&writer, b"before the child, ")?;
-    // A Rust `File` is closed in a child when it executes a program, so one
-    // is inherited on purpose here.
-    let inherited = writer.try_clone().map_err(|e| format!("dup: {e}"))?;
-    let child = Command::new("true")
-        .stdin(inherited)
-        .status()
-        .map_err(|e| format!("spawn: {e}"))?;
-    assert!(child.success());
-    writer
-        .write_all_at(b"and after it\n", 18)
-        .map_err(|e| format!("write: {e}"))?;
-
-    save(&writer)?;
-
-    assert_eq!(
-        contents(&guard, README)?,
-        b"before the child, and after it\n"
-    );
-    assert_eq!(proposals(&guard)?, [1, 1, 0, 0, 0, 0]);
-    Ok(())
-}
-
 /// A `write()` on a descriptor opened with `O_SYNC` or `O_DSYNC` is saved
 /// when it returns success, and returns the refusal when it is refused.
 #[test]
@@ -459,6 +415,264 @@ fn a_synchronous_write_is_saved_before_it_returns_or_fails() -> Result<(), Strin
         writer
             .write_at(&original(README)?[..4], 0)
             .map_err(|e| format!("write: {e}"))?;
+    }
+    Ok(())
+}
+
+// ── Closing ─────────────────────────────────────────────────────────────
+
+/// Golden: a program that writes and closes and never synchronizes has
+/// saved.
+#[test]
+fn a_close_saves_what_was_never_synchronized() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let writer = writer_of(&guard, README)?;
+    stage(&writer, b"closed\n")?;
+
+    assert_eq!(close(writer), None);
+
+    assert_eq!(contents(&guard, README)?, b"closed\n");
+    assert_eq!(proposals(&guard)?, [1, 1, 0, 0, 0, 0]);
+    Ok(())
+}
+
+/// Golden: `close()` tells a stale writer that its bytes were not saved.
+#[test]
+fn a_close_on_a_stale_basis_is_refused_and_the_file_is_unchanged() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let (first, second) = (writer_of(&guard, README)?, writer_of(&guard, README)?);
+    stage(&first, b"first\n")?;
+    stage(&second, b"second\n")?;
+
+    assert_eq!(close(first), None);
+    assert_eq!(close(second), Some(libc::ESTALE));
+
+    assert_eq!(contents(&guard, README)?, b"first\n");
+    assert_eq!(proposals(&guard)?, [2, 1, 0, 1, 0, 0]);
+    Ok(())
+}
+
+/// One staged state is one save, however many copies of the descriptor are
+/// closed after it and whether or not it was synchronized first.
+#[test]
+fn closing_every_copy_of_a_descriptor_saves_once() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    for (sent, synchronized) in [(1, false), (2, true)] {
+        let writer = writer_of(&guard, README)?;
+        let mut copies = Vec::new();
+        for _ in 0..3 {
+            copies.push(writer.try_clone().map_err(|e| format!("dup: {e}"))?);
+        }
+        stage(&writer, format!("save {sent}\n").as_bytes())?;
+        if synchronized {
+            save(&writer)?;
+        }
+
+        for copy in copies.into_iter().chain([writer]) {
+            assert_eq!(close(copy), None);
+        }
+
+        assert_eq!(proposals(&guard)?, [sent, sent, 0, 0, 0, 0]);
+    }
+    Ok(())
+}
+
+/// Every close of a refused writer's descriptor says so, and none of them
+/// asks again.
+#[test]
+fn closing_every_copy_of_a_refused_writer_is_refused_and_asks_once() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let (first, second) = (writer_of(&guard, README)?, writer_of(&guard, README)?);
+    let copy = second.try_clone().map_err(|e| format!("dup: {e}"))?;
+    stage(&first, b"first\n")?;
+    stage(&second, b"second\n")?;
+    save(&first)?;
+    assert_eq!(errno(second.sync_all()), Some(libc::ESTALE));
+
+    assert_eq!(close(copy), Some(libc::ESTALE));
+    assert_eq!(close(second), Some(libc::ESTALE));
+
+    assert_eq!(proposals(&guard)?, [2, 1, 0, 1, 0, 0]);
+    Ok(())
+}
+
+/// Closing one copy while the writer goes on writing saves the half that was
+/// written. The writer's next save follows it and is not obstructed by it.
+#[test]
+fn an_early_close_of_a_copy_saves_the_half_and_the_rest_follows() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let writer = writer_of(&guard, README)?;
+    let copy = writer.try_clone().map_err(|e| format!("dup: {e}"))?;
+    stage(&writer, b"half, ")?;
+
+    assert_eq!(close(copy), None);
+
+    assert_eq!(contents(&guard, README)?, b"half, ");
+    writer
+        .write_all_at(b"and the rest\n", 6)
+        .map_err(|e| format!("write: {e}"))?;
+    assert_eq!(close(writer), None);
+    assert_eq!(contents(&guard, README)?, b"half, and the rest\n");
+    assert_eq!(proposals(&guard)?, [2, 2, 0, 0, 0, 0]);
+    Ok(())
+}
+
+/// A child that is spawned between two writes closes its copy, which saves
+/// the half that was written.
+#[test]
+fn a_child_spawned_between_two_writes_saves_the_half_and_the_rest_follows() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let writer = writer_of(&guard, README)?;
+    stage(&writer, b"before the child, ")?;
+    // A Rust `File` is closed in a child when it executes a program, so one
+    // is inherited on purpose here.
+    let inherited = writer.try_clone().map_err(|e| format!("dup: {e}"))?;
+    let child = Command::new("true")
+        .stdin(inherited)
+        .status()
+        .map_err(|e| format!("spawn: {e}"))?;
+    assert!(child.success());
+    writer
+        .write_all_at(b"and after it\n", 18)
+        .map_err(|e| format!("write: {e}"))?;
+
+    assert_eq!(close(writer), None);
+
+    assert_eq!(
+        contents(&guard, README)?,
+        b"before the child, and after it\n"
+    );
+    assert_eq!(proposals(&guard)?, [2, 2, 0, 0, 0, 0]);
+    Ok(())
+}
+
+// ── Closing, by real shells ─────────────────────────────────────────────
+
+/// How long a test waits for a shell to reach a point.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// What a shell's redirection came to.
+#[derive(Debug, PartialEq, Eq)]
+struct Redirected {
+    /// The shell's exit status.
+    status: Option<i32>,
+    /// What the file held afterwards.
+    file: Vec<u8>,
+    /// What was proposed, as [`proposals`] counts it.
+    proposals: [u64; 6],
+}
+
+/// Run `script` in `shell`, with `$FILE` a file of a new mount and `$FIFO` a
+/// pipe the script reads. With `rival`, another writer saves those bytes to
+/// the file after the shell's first proposal and before it reads the pipe.
+/// `None` when the shell is not installed or there is no mount.
+fn redirect(shell: &str, script: &str, rival: Option<&[u8]>) -> Result<Option<Redirected>, String> {
+    let Some(guard) = saving()? else {
+        return Ok(None);
+    };
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let fifo = env::temp_dir().join(format!("warp-drive-fifo-{}-{sequence}", std::process::id()));
+    let made = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .map_err(|e| format!("mkfifo: {e}"))?;
+    assert!(made.success());
+    let spawned = Command::new(shell)
+        .args(["-c", script])
+        .env("FILE", path_of(&guard, README))
+        .env("FIFO", &fifo)
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            println!("skipping: {shell} is not installed");
+            return Ok(None);
+        }
+        Err(error) => return Err(format!("{shell}: {error}")),
+    };
+
+    let deadline = Instant::now() + PATIENCE;
+    while proposals(&guard)?[0] == 0 {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{shell} proposed nothing before it read the pipe"));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    if let Some(bytes) = rival {
+        let writer = writer_of(&guard, README)?;
+        stage(&writer, bytes)?;
+        save(&writer)?;
+    }
+    fs::write(&fifo, b"text\n").map_err(|e| format!("write of the pipe: {e}"))?;
+    let status = child.wait().map_err(|e| format!("wait: {e}"))?;
+    fs::remove_file(&fifo).map_err(|e| format!("removing the pipe: {e}"))?;
+    Ok(Some(Redirected {
+        status: status.code(),
+        file: contents(&guard, README)?,
+        proposals: proposals(&guard)?,
+    }))
+}
+
+/// A builtin's `> FILE`, as the owner asked to have it probed.
+const BUILTIN: &str = r#"{ read -r line < "$FIFO"; echo "$line"; } > "$FILE""#;
+
+/// An external command's `> FILE`.
+const EXTERNAL: &str = r#"cat "$FIFO" > "$FILE""#;
+
+/// A shell's `>` makes two saves: the empty file, when the shell closes the
+/// descriptor it opened, and then the content.
+#[test]
+fn a_shell_redirection_saves_the_empty_file_and_then_the_content() -> Result<(), String> {
+    for shell in ["bash", "dash"] {
+        for script in [BUILTIN, EXTERNAL] {
+            let Some(found) = redirect(shell, script, None)? else {
+                continue;
+            };
+            let expected = Redirected {
+                status: Some(0),
+                file: b"text\n".to_vec(),
+                proposals: [2, 2, 0, 0, 0, 0],
+            };
+            assert_eq!(found, expected, "{shell}: {script}");
+        }
+    }
+    Ok(())
+}
+
+/// Known limitation. When another writer saves after the shell's first
+/// close, the shell's content is refused. A builtin's exit status is still
+/// zero, because the shell closes the file inside `dup2()` and is told
+/// nothing. `cat` closes its own output and says that it failed. The file
+/// keeps the other writer's bytes either way.
+#[test]
+fn a_shell_builtin_does_not_notice_that_its_content_was_refused() -> Result<(), String> {
+    for shell in ["bash", "dash"] {
+        for (script, status) in [(BUILTIN, 0), (EXTERNAL, 1)] {
+            let Some(found) = redirect(shell, script, Some(b"the rival's\n"))? else {
+                continue;
+            };
+            let expected = Redirected {
+                status: Some(status),
+                file: b"the rival's\n".to_vec(),
+                proposals: [3, 2, 0, 1, 0, 0],
+            };
+            assert_eq!(found, expected, "{shell}: {script}");
+        }
     }
     Ok(())
 }

@@ -7,7 +7,7 @@
 **Established by:** [`docs/gates/G1.md`](../../gates/G1.md) (the original
 seven read-path methods). Extended by the 2026-07-22 backlog-crunch PR
 (closing issue #23) to make every genuinely-silent `fuser` default
-explicit. Extended on 2026-12-21 by [#38](https://github.com/flyingrobots/warp-drive/issues/38), the first G4a task to touch it: every write-adjacent method is overridden and has one documented reply. Extended on 2026-12-22 by [#56](https://github.com/flyingrobots/warp-drive/issues/56): a mount started with [the experimental staging capability](#the-staging-capability) grants an open for writing and stages what is written, and saves nothing. Extended the same day by [#41](https://github.com/flyingrobots/warp-drive/issues/41): a mount started with [the in-memory writes capability](#the-in-memory-writes-capability) saves at `fsync()`, for as long as the mount lasts.
+explicit. Extended on 2026-12-21 by [#38](https://github.com/flyingrobots/warp-drive/issues/38), the first G4a task to touch it: every write-adjacent method is overridden and has one documented reply. Extended on 2026-12-22 by [#56](https://github.com/flyingrobots/warp-drive/issues/56): a mount started with [the experimental staging capability](#the-staging-capability) grants an open for writing and stages what is written, and saves nothing. Extended the same day by [#41](https://github.com/flyingrobots/warp-drive/issues/41): a mount started with [the in-memory writes capability](#the-in-memory-writes-capability) saves at `fsync()`, and since [#42](https://github.com/flyingrobots/warp-drive/issues/42) at `close()`, for as long as the mount lasts.
 **Test plan:** [`test-plan.md`](test-plan.md).
 
 `FuseAdapter` (`crates/warp-drive-fuse/src/adapter.rs`) implements
@@ -113,7 +113,7 @@ The table lives in one function, `write_call_reply` in `crates/warp-drive-fuse/s
 
 **Root sees the adapter where others see the kernel.** Root passes the kernel's mode check. Opening a diagnostic file for writing is `EACCES` from the kernel for an ordinary user and `EROFS` from the adapter for root. With the staging capability the adapter answers root `EACCES` as well.
 
-**What #56 and #41 replaced.** On a mount started with the staging capability, #56 replaced `open` for writing on a content file, `write`, and the part of `setattr` that truncates. `flush` and `fsync` on a staged handle return `EIO` there, because nothing can be saved. #41 added a second capability, on which `fsync` submits. The plain `--writable` mount this section describes was changed by neither, by the owner's ruling in [#68](https://github.com/flyingrobots/warp-drive/issues/68): it saves once the production compatibility question is decided. Every other row stays until a later gate supports the operation. [What the kernel does around a staged write](#what-the-kernel-does-around-a-staged-write) records what was measured first.
+**What #56 and #41 replaced.** On a mount started with the staging capability, #56 replaced `open` for writing on a content file, `write`, and the part of `setattr` that truncates. `flush` and `fsync` on a staged handle return `EIO` there, because nothing can be saved. #41 added a second capability, on which `fsync` submits, and #42 made `flush` submit there too. The plain `--writable` mount this section describes was changed by neither, by the owner's ruling in [#68](https://github.com/flyingrobots/warp-drive/issues/68): it saves once the production compatibility question is decided. Every other row stays until a later gate supports the operation. [What the kernel does around a staged write](#what-the-kernel-does-around-a-staged-write) records what was measured first.
 
 ## The staging capability
 
@@ -263,7 +263,7 @@ It falls on every file of the mount, read or written. No `read()` is served from
 
 ### Every close of a staged handle fails
 
-`flush` is answered `EIO` for a staged handle, and the kernel sends a `flush` for every close of every copy of the descriptor. So `close()` fails for the writer, for a duplicate of its descriptor, and for the copy a spawned process inherits, which has nobody to tell. The session is not touched by any of them. It is discarded at `release`, when the last copy is closed. That is the honest reply while nothing is saved, and it is loud on purpose. #41 and [#42](https://github.com/flyingrobots/warp-drive/issues/42) replace it with a submission.
+`flush` is answered `EIO` for a staged handle, and the kernel sends a `flush` for every close of every copy of the descriptor. So `close()` fails for the writer, for a duplicate of its descriptor, and for the copy a spawned process inherits, which has nobody to tell. The session is not touched by any of them. It is discarded at `release`, when the last copy is closed. That is the honest reply while nothing is saved, and it is loud on purpose. On a mount that saves, the same calls save: see [What a save is answered with](#what-a-save-is-answered-with).
 
 ## The in-memory writes capability
 
@@ -283,9 +283,9 @@ Everything under [The staging capability](#the-staging-capability) holds here to
 
 ### What a save is answered with
 
-`fsync()` or `fdatasync()` of a staged handle proposes the handle's bytes to Echo's in-memory file aperture, on the basis the handle read at `open()`.
+`fsync()`, `fdatasync()` or `close()` of a staged handle proposes the handle's bytes to Echo's in-memory file aperture, on the basis the handle read at `open()`.
 
-| What the aperture decides | `fsync()` returns | The handle afterwards |
+| What the aperture decides | The call returns | The handle afterwards |
 | --- | --- | --- |
 | Committed | Success | Clean, on what it saved. It can save again |
 | Unchanged, because the bytes are the ones saved | Success | Clean. No other writer is made stale |
@@ -294,14 +294,26 @@ Everything under [The staging capability](#the-staging-capability) holds here to
 | Obstructed, footprint conflict | `EBUSY` | The same |
 | Obstructed, unresolved site | `ENXIO` | The same |
 | Obstructed, unknown basis or missing evidence | `ENODATA` | The same |
-| No decision | `EIO` | Uncertain. It takes no change. The next `fsync()` sends the same proposal under the same operation ID |
+| No decision | `EIO` | Uncertain. It takes no change. The next `fsync()` or `close()` sends the same proposal under the same operation ID |
 | Any obstruction, to that second sending | `EIO` | Unresolved. The first may have been saved. Nothing more is sent, and no change is taken |
 
 The in-memory aperture as the mount uses it is expected to give only the first three. The rest are tested in `src/staging_save_tests.rs`, over an aperture that is told what to answer. The errnos of the middle rows are this mount's choice. `EINVAL`, `EROFS` and `ENOTSUP` were passed over because programs ignore those from `fsync()`, taking them for a file that cannot be synchronized.
 
 - **`O_SYNC` and `O_DSYNC`.** Each write request on such a descriptor is staged and then saved before it is answered, and returns what `fsync()` would. A `write()` large enough for the kernel to split is therefore several saves.
-- **`close()` saves nothing yet.** A staged handle's `close()` fails with `EIO` and its bytes are lost at the last close. [#42](https://github.com/flyingrobots/warp-drive/issues/42) makes it submit.
-- **`fsync()` of a clean handle** proposes nothing and succeeds.
+- **One staged state is one save.** An `fsync()` or `close()` that finds nothing staged since the last decision proposes nothing. It returns success on a clean handle and the refusal again on a refused one. So a program that synchronizes and closes saves once.
+- **A `close()` of any copy of a descriptor saves what is staged then** ([#42](https://github.com/flyingrobots/warp-drive/issues/42)). A program that spawns a child between two writes saves the half it had written, and then the rest. Everyone who opens the file in between reads the half.
+
+### What a shell's `>` does
+
+`command > file` is two saves: the empty file, when the shell closes the descriptor it opened, and then the content. The middle state can be read, and another writer can save in it. Measured on 2026-12-22 through real mounts, with `{ read -r line < fifo; echo "$line"; } > file` for a builtin and `cat fifo > file` for an external command, in `bash` and in `dash`, which gave the same results:
+
+| Another writer saves between the two | Command | Exit status | The file holds | Proposals |
+| --- | --- | --- | --- | --- |
+| No | builtin or `cat` | 0 | the command's output | 2, both committed |
+| Yes | builtin | **0** | the other writer's bytes | the shell's second is refused as stale |
+| Yes | `cat` | 1 | the other writer's bytes | the same |
+
+The second row is a silent failure, and the mount cannot prevent it. The shell closes the file inside `dup2()`, which does not pass on what that close returned. The refused bytes are lost today. Keeping them is [#46](https://github.com/flyingrobots/warp-drive/issues/46).
 
 `/.warp/stats` counts proposals and each kind of decision, on this kind of mount only. See [the diagnostics topic](../dotwarp-diagnostics/README.md#warpstats).
 
@@ -319,6 +331,7 @@ A save through the only open of a node moves the node on, so the writer's later 
 
 G4a's gate record has to carry these. Each differs from what a program may expect of an ordinary Linux filesystem.
 
+- **A shell builtin's `>` can lose its output and exit with success,** when another writer saves in the middle of it. See [What a shell's `>` does](#what-a-shells--does).
 - **A save lasts until the unmount.** `fsync()` says that the change was decided and that others can read it. It does not say that it is on a disk.
 - **A file lease excludes nobody.** `fcntl(F_SETLEASE)` succeeds, a competing open is granted, and the holder is not told. Here the file under the lease can change. The owner accepted that for the two experimental capabilities and for no other mount.
 - **The modification time never changes.** A program that looks for changes by time, or by time and length, misses a save that keeps the length. Git and build tools do that.
@@ -471,6 +484,6 @@ of these were silent no-ops and that assumption was stale. None of them changes 
 - A write is placed at the end of its session only when the request carries `O_APPEND`. A `pwritev2()` with `RWF_APPEND` on a handle opened without `O_APPEND` is untested, and it is not known whether its request says it is an append.
 - A session's 16 MiB limit is for each handle. Nothing limits how many handles a process opens, so nothing limits the memory a mount can be made to hold. [#46](https://github.com/flyingrobots/warp-drive/issues/46) moves staged bytes out of memory.
 - A writable directory says `0755` and then refuses every entry change. A tool that asks `access()` first is told it may create a file there. Vim has been run against a mount with the capability, saving in place, and no editor against one without it. An editor that saves by writing a new file and renaming it over the old one is refused at the `create`. The first task that runs one is the stale-save demo, [#11](https://github.com/flyingrobots/warp-drive/issues/11).
-- The write-path design's close rule submits a staged write at `flush`. A `flush` also arrives when a spawned child or a duplicated descriptor is closed, while the writer is still writing. On both experimental mounts each of those `flush` calls is answered `EIO` and the session is kept, which is tested for a duplicate and for a spawned child. What a submission does with an early `flush` is #42. See "A `flush` is not the opener saying it is done" above.
+- The write-path design's close rule submits a staged write at `flush`. A `flush` also arrives when a spawned child or a duplicated descriptor is closed, while the writer is still writing. On a staging mount each of those `flush` calls is answered `EIO` and the session is kept, which is tested for a duplicate. On a mount that saves, each one saves what is staged, which is tested for a duplicate, a spawned child and two shells. See "A `flush` is not the opener saying it is done" above.
 - The two macOS-only refusals have never run. They compile on macOS and no gate mounts there.
 - `opendir`'s no-validation behavior is only correct because the kernel is assumed to call `opendir()` only against inodes it already resolved via a prior `lookup()`. That assumption is unverified against a malicious or buggy FUSE client bypassing normal lookup order — not a concern for the read-only mount this describes today, but worth re-examining if this mount's threat model ever changes.
