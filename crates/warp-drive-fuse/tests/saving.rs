@@ -1,0 +1,646 @@
+// SPDX-License-Identifier: Apache-2.0
+// © James Ross Ω FLYING•ROBOTS <https://github.com/flyingrobots>
+
+//! What a mount started with `--experimental-in-memory-writes` does with a
+//! save, asserted through a real FUSE mount.
+//!
+//! `fsync()` of a handle that staged a change proposes it on the basis the
+//! handle read at `open()`. The first of two writers is admitted and the
+//! second is told `ESTALE`. A test reads each errno from its system call.
+//!
+//! What stands in for a save that loses its answer, which a mounted process
+//! cannot be made to do, is in `src/staging_save_tests.rs`. How a mount
+//! keeps an unsaved change to itself is in `staging.rs`, on the mount that
+//! saves nothing. The tests under "What a save leaves alone" hold a mount
+//! that does save to the same rules.
+//!
+//! Requires a real FUSE mount, and skips or fails without one exactly as
+//! `mount_smoke.rs` does.
+
+#![allow(
+    clippy::print_stdout,
+    reason = "printing that a test mounted for real, or why it skipped, so a skip is never mistaken for a pass"
+)]
+
+mod support;
+
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use support::{MountGuard, MountOutcome};
+use vmap::MapMut;
+use warp_drive_core::FixtureTree;
+
+/// The argument that starts a mount that saves in memory.
+const IN_MEMORY_WRITES: &str = "--experimental-in-memory-writes";
+
+/// The content file most tests write to.
+const README: &str = "README.md";
+
+/// Another content file.
+const PACKAGE: &str = "package.json";
+
+/// A live mount that saves in memory, or `None` after printing why this
+/// environment skips it.
+///
+/// # Errors
+///
+/// Returns the reason when the mount is broken, or absent while
+/// `WARP_DRIVE_REQUIRE_FUSE` is set.
+fn saving() -> Result<Option<MountGuard>, String> {
+    match support::mount_or_decide("g1", &[IN_MEMORY_WRITES]) {
+        Ok(guard) => {
+            println!("mounted G1 through FUSE with {IN_MEMORY_WRITES}");
+            Ok(Some(guard))
+        }
+        Err(MountOutcome::Skip(reason)) => {
+            println!(
+                "skipping: {reason} (set WARP_DRIVE_REQUIRE_FUSE=1 to make this a hard failure)"
+            );
+            Ok(None)
+        }
+        Err(MountOutcome::Fail(reason)) => Err(reason),
+    }
+}
+
+/// The bytes the fixture defines for the content file `name`, which is what
+/// it holds before a test saves to it.
+fn original(name: &str) -> Result<Vec<u8>, String> {
+    let path = format!("/{name}");
+    FixtureTree::new()
+        .content_files()
+        .into_iter()
+        .find(|file| file.path == path.as_bytes())
+        .map(|file| file.bytes.to_vec())
+        .ok_or_else(|| format!("the fixture has no content file {path}"))
+}
+
+/// Where `name` is under the mount.
+fn path_of(guard: &MountGuard, name: &str) -> PathBuf {
+    guard.path().join(name)
+}
+
+/// Open `path` for reading and writing with the extra flag `bits`.
+fn open_with(path: &Path, bits: i32) -> Result<File, String> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(bits)
+        .open(path)
+        .map_err(|e| format!("open of {} for writing: {e}", path.display()))
+}
+
+/// Open `name` for reading and writing.
+fn writer_of(guard: &MountGuard, name: &str) -> Result<File, String> {
+    open_with(&path_of(guard, name), 0)
+}
+
+/// Open `name` for reading.
+fn reader_of(guard: &MountGuard, name: &str) -> Result<File, String> {
+    File::open(path_of(guard, name)).map_err(|e| format!("open of {name} for reading: {e}"))
+}
+
+/// What a new open of `name` reads, which is what the file holds.
+fn contents(guard: &MountGuard, name: &str) -> Result<Vec<u8>, String> {
+    fs::read(path_of(guard, name)).map_err(|e| format!("read of {name}: {e}"))
+}
+
+/// Everything `file` reads from its start.
+fn read_all(file: &File) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let offset = u64::try_from(bytes.len()).map_err(|e| e.to_string())?;
+        let read = file
+            .read_at(&mut chunk, offset)
+            .map_err(|e| format!("read at {offset}: {e}"))?;
+        if read == 0 {
+            return Ok(bytes);
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+}
+
+/// Make `bytes` the whole of what `file` holds, without saving it.
+fn stage(file: &File, bytes: &[u8]) -> Result<(), String> {
+    file.set_len(0).map_err(|e| format!("ftruncate: {e}"))?;
+    file.write_all_at(bytes, 0)
+        .map_err(|e| format!("write: {e}"))
+}
+
+/// `fsync()` that must succeed.
+fn save(file: &File) -> Result<(), String> {
+    file.sync_all().map_err(|e| format!("fsync: {e}"))
+}
+
+/// The errno `call` failed with, or `None` when it succeeded.
+fn errno<T>(call: io::Result<T>) -> Option<i32> {
+    call.err()
+        .map(|error| error.raw_os_error().unwrap_or_default())
+}
+
+/// Close `file` and give the errno `close()` failed with, or `None`.
+fn close(file: File) -> Option<i32> {
+    nix::unistd::close(file).err().map(|errno| errno as i32)
+}
+
+/// The length `fstat` reports for `file`.
+fn length_of(file: &File) -> Result<u64, String> {
+    file.metadata()
+        .map(|metadata| metadata.len())
+        .map_err(|e| format!("fstat: {e}"))
+}
+
+/// What `/.warp/stats` counts of proposals: how many were sent, and how many
+/// were committed, unchanged, obstructed as stale, obstructed for another
+/// reason, and undecided.
+fn proposals(guard: &MountGuard) -> Result<[u64; 6], String> {
+    let stats = fs::read_to_string(guard.path().join(".warp/stats"))
+        .map_err(|e| format!("read of the stats: {e}"))?;
+    let count = |key: &str| {
+        let (_, rest) = stats
+            .split_once(&format!("\"{key}\":"))
+            .ok_or_else(|| format!("no {key} in {stats}"))?;
+        rest.trim_start()
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap_or_default()
+            .parse::<u64>()
+            .map_err(|e| format!("{key} in {stats}: {e}"))
+    };
+    Ok([
+        count("proposal_count")?,
+        count("proposal_committed_count")?,
+        count("proposal_unchanged_count")?,
+        count("proposal_obstructed_stale_count")?,
+        count("proposal_obstructed_other_count")?,
+        count("proposal_undecided_count")?,
+    ])
+}
+
+/// A private mapping of all `file` holds, which reads nothing until it is
+/// used.
+fn map_privately(file: &File) -> Result<MapMut, String> {
+    MapMut::with_options()
+        .copy()
+        .map(file)
+        .map_err(|error| format!("private mapping: {error:?}"))
+}
+
+// ── One save, and two writers ───────────────────────────────────────────
+
+/// Golden: a writer saves, and every later open reads what it saved.
+#[test]
+fn a_save_on_a_valid_basis_is_admitted_and_the_next_open_reads_it() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let writer = writer_of(&guard, README)?;
+    stage(&writer, b"the first save\n")?;
+    assert_eq!(contents(&guard, README)?, original(README)?);
+
+    assert_eq!(errno(writer.sync_all()), None);
+
+    assert_eq!(contents(&guard, README)?, b"the first save\n");
+    let length = fs::metadata(path_of(&guard, README)).map_err(|e| e.to_string())?;
+    assert_eq!(length.len(), 15);
+    assert_eq!(read_all(&writer)?, b"the first save\n");
+    assert_eq!(length_of(&writer)?, 15);
+    assert_eq!(proposals(&guard)?, [1, 1, 0, 0, 0, 0]);
+    assert_eq!(close(writer), None, "a saved handle closes cleanly");
+    Ok(())
+}
+
+/// Golden: two writers, one file, one admitted future. The second writer's
+/// handle is finished, and the same writer saves after it opens the file
+/// again.
+#[test]
+fn a_save_on_a_stale_basis_is_obstructed_and_the_file_is_unchanged() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let first = writer_of(&guard, README)?;
+    let second = writer_of(&guard, README)?;
+    stage(&first, b"the first writer's\n")?;
+    stage(&second, b"the second writer's\n")?;
+
+    save(&first)?;
+    assert_eq!(errno(second.sync_all()), Some(libc::ESTALE));
+
+    assert_eq!(contents(&guard, README)?, b"the first writer's\n");
+    let after_the_refusal = proposals(&guard)?;
+    assert_eq!(after_the_refusal, [2, 1, 0, 1, 0, 0]);
+    assert_eq!(errno(second.write_at(b"x", 0)), Some(libc::ESTALE));
+    assert_eq!(errno(second.set_len(0)), Some(libc::ESTALE));
+    assert_eq!(errno(second.sync_all()), Some(libc::ESTALE));
+    assert_eq!(read_all(&second)?, b"the second writer's\n");
+    assert_eq!(close(second), Some(libc::ESTALE));
+    assert_eq!(proposals(&guard)?, after_the_refusal);
+
+    let again = writer_of(&guard, README)?;
+    assert_eq!(read_all(&again)?, b"the first writer's\n");
+    stage(&again, b"the second writer's\n")?;
+    save(&again)?;
+    assert_eq!(contents(&guard, README)?, b"the second writer's\n");
+    Ok(())
+}
+
+/// Two handles that read the same bytes and stage the same bytes are two
+/// saves. The second is not told the first one's success.
+#[test]
+fn two_writers_of_the_same_bytes_get_two_decisions() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let (first, second) = (writer_of(&guard, README)?, writer_of(&guard, README)?);
+    stage(&first, b"the same\n")?;
+    stage(&second, b"the same\n")?;
+
+    save(&first)?;
+
+    assert_eq!(errno(second.sync_all()), Some(libc::ESTALE));
+    assert_eq!(proposals(&guard)?, [2, 1, 0, 1, 0, 0]);
+    Ok(())
+}
+
+/// A writer whose basis is stale is refused although it stages exactly what
+/// the file holds now. Success would tell it that it had read this file.
+#[test]
+fn a_stale_writer_that_stages_the_current_bytes_is_refused() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let (first, second) = (writer_of(&guard, README)?, writer_of(&guard, README)?);
+    stage(&first, b"changed\n")?;
+    save(&first)?;
+    stage(&second, &contents(&guard, README)?)?;
+
+    assert_eq!(errno(second.sync_all()), Some(libc::ESTALE));
+    Ok(())
+}
+
+/// A valid writer that stages the bytes the file holds is told it saved, and
+/// a competing writer that read the same bytes is not made stale by it.
+#[test]
+fn a_save_that_changes_nothing_succeeds_and_makes_nobody_stale() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let (first, second) = (writer_of(&guard, README)?, writer_of(&guard, README)?);
+    stage(&first, &original(README)?)?;
+    stage(&second, b"changed\n")?;
+
+    save(&first)?;
+    save(&second)?;
+
+    assert_eq!(contents(&guard, README)?, b"changed\n");
+    assert_eq!(proposals(&guard)?, [2, 1, 1, 0, 0, 0]);
+    Ok(())
+}
+
+/// A save to one file leaves a handle on another able to save.
+#[test]
+fn a_save_to_one_file_leaves_a_writer_of_another_able_to_save() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let (readme, package) = (writer_of(&guard, README)?, writer_of(&guard, PACKAGE)?);
+    stage(&readme, b"readme\n")?;
+    stage(&package, b"{}\n")?;
+
+    save(&readme)?;
+    save(&package)?;
+
+    assert_eq!(contents(&guard, README)?, b"readme\n");
+    assert_eq!(contents(&guard, PACKAGE)?, b"{}\n");
+    Ok(())
+}
+
+/// A handle that saved goes on from what it saved. Once someone else has
+/// saved since, it is as stale as any other.
+#[test]
+fn a_writer_saves_again_until_someone_else_saves() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let writer = writer_of(&guard, README)?;
+    for text in [b"one\n".as_slice(), b"and two\n", b"3\n"] {
+        stage(&writer, text)?;
+        save(&writer)?;
+        assert_eq!(contents(&guard, README)?, text);
+    }
+    let other = writer_of(&guard, README)?;
+    stage(&other, b"other\n")?;
+    save(&other)?;
+
+    stage(&writer, b"four\n")?;
+
+    assert_eq!(errno(writer.sync_all()), Some(libc::ESTALE));
+    assert_eq!(contents(&guard, README)?, b"other\n");
+    Ok(())
+}
+
+// ── What stages, and what does not ──────────────────────────────────────
+
+/// An emptied file is a change, however it was emptied and with no
+/// `write()`.
+#[test]
+fn a_file_truncated_and_synchronized_is_saved_empty() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let by_open = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path_of(&guard, README))
+        .map_err(|e| format!("open with O_TRUNC: {e}"))?;
+    assert_eq!(contents(&guard, README)?, original(README)?);
+    save(&by_open)?;
+    assert_eq!(contents(&guard, README)?, b"");
+
+    let by_ftruncate = writer_of(&guard, PACKAGE)?;
+    by_ftruncate.set_len(0).map_err(|e| e.to_string())?;
+    assert_eq!(contents(&guard, PACKAGE)?, original(PACKAGE)?);
+    save(&by_ftruncate)?;
+    assert_eq!(contents(&guard, PACKAGE)?, b"");
+    Ok(())
+}
+
+/// Opening, synchronizing and closing proposes nothing, for a reader and for
+/// a writer that wrote nothing.
+#[test]
+fn a_handle_that_staged_nothing_proposes_nothing() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    for file in [reader_of(&guard, README)?, writer_of(&guard, README)?] {
+        save(&file)?;
+        assert_eq!(close(file), None);
+    }
+    assert_eq!(proposals(&guard)?, [0; 6]);
+    Ok(())
+}
+
+/// `close()` saves nothing yet, and says so. A program that never calls
+/// `fsync()` is told that its bytes were not kept.
+#[test]
+fn a_close_without_a_synchronization_fails_and_saves_nothing() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let writer = writer_of(&guard, README)?;
+    stage(&writer, b"never saved\n")?;
+
+    assert_eq!(close(writer), Some(libc::EIO));
+
+    assert_eq!(contents(&guard, README)?, original(README)?);
+    assert_eq!(proposals(&guard)?, [0; 6]);
+    Ok(())
+}
+
+/// A child that is spawned while a file is open sends a `flush` for it. The
+/// parent goes on writing and saves exactly what it staged.
+#[test]
+fn a_child_spawned_between_two_writes_does_not_disturb_the_save() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let writer = writer_of(&guard, README)?;
+    stage(&writer, b"before the child, ")?;
+    // A Rust `File` is closed in a child when it executes a program, so one
+    // is inherited on purpose here.
+    let inherited = writer.try_clone().map_err(|e| format!("dup: {e}"))?;
+    let child = Command::new("true")
+        .stdin(inherited)
+        .status()
+        .map_err(|e| format!("spawn: {e}"))?;
+    assert!(child.success());
+    writer
+        .write_all_at(b"and after it\n", 18)
+        .map_err(|e| format!("write: {e}"))?;
+
+    save(&writer)?;
+
+    assert_eq!(
+        contents(&guard, README)?,
+        b"before the child, and after it\n"
+    );
+    assert_eq!(proposals(&guard)?, [1, 1, 0, 0, 0, 0]);
+    Ok(())
+}
+
+/// A `write()` on a descriptor opened with `O_SYNC` or `O_DSYNC` is saved
+/// when it returns success, and returns the refusal when it is refused.
+#[test]
+fn a_synchronous_write_is_saved_before_it_returns_or_fails() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    for flag in [libc::O_SYNC, libc::O_DSYNC] {
+        let path = path_of(&guard, README);
+        let (writer, late) = (open_with(&path, flag)?, open_with(&path, flag)?);
+        let before = contents(&guard, README)?;
+        let sent = proposals(&guard)?[0];
+
+        assert_eq!(errno(writer.write_at(b"SYNC", 0)), None);
+        let mut after = before;
+        after[..4].copy_from_slice(b"SYNC");
+        assert_eq!(contents(&guard, README)?, after);
+
+        assert_eq!(errno(late.write_at(b"LATE", 0)), Some(libc::ESTALE));
+        assert_eq!(contents(&guard, README)?, after);
+        assert_eq!(proposals(&guard)?[0], sent + 2);
+
+        // Put the file back for the next flag.
+        writer
+            .write_at(&original(README)?[..4], 0)
+            .map_err(|e| format!("write: {e}"))?;
+    }
+    Ok(())
+}
+
+// ── What a save leaves alone ────────────────────────────────────────────
+
+/// An open made before a save keeps the reading it took: its bytes, its
+/// length, and the pages of a mapping it had not touched. The save makes the
+/// file shorter, so a mapping that followed it would end this process.
+#[test]
+fn an_open_made_before_a_save_keeps_what_it_read() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let was = original(README)?;
+    let reader = reader_of(&guard, README)?;
+    let mapping = map_privately(&reader)?;
+    let writer = writer_of(&guard, README)?;
+    writer.set_len(0).map_err(|e| format!("ftruncate: {e}"))?;
+
+    save(&writer)?;
+
+    assert_eq!(contents(&guard, README)?, b"");
+    assert_eq!(read_all(&reader)?, was);
+    assert_eq!(length_of(&reader)?, was.len() as u64);
+    assert_eq!(&mapping[..], was);
+    assert_eq!(read_all(&reader)?, was);
+    Ok(())
+}
+
+/// The same for a second writer. Its mapping shows what it read and not what
+/// was saved since, so it can still see what its refused change was made to.
+#[test]
+fn a_stale_writer_still_reads_what_it_staged_and_maps_what_it_read() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let was = original(README)?;
+    let (first, second) = (writer_of(&guard, README)?, writer_of(&guard, README)?);
+    second
+        .write_all_at(b"SECOND", 0)
+        .map_err(|e| format!("write: {e}"))?;
+    stage(&first, b"first\n")?;
+    save(&first)?;
+    assert_eq!(errno(second.sync_all()), Some(libc::ESTALE));
+
+    assert_eq!(&map_privately(&second)?[..], was);
+    let mut staged = was;
+    staged[..6].copy_from_slice(b"SECOND");
+    assert_eq!(read_all(&second)?, staged);
+    Ok(())
+}
+
+/// A path to a descriptor under `/proc` opens the same kernel node again,
+/// and a node has one page cache. While nothing was saved the second open
+/// reads what the first does. After a save it is refused, because it would
+/// be given old bytes as if they were current.
+#[test]
+fn reopening_a_descriptor_after_a_save_is_refused_as_stale() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let reader = reader_of(&guard, README)?;
+    let again = PathBuf::from(format!("/proc/self/fd/{}", reader.as_raw_fd()));
+    let was = original(README)?;
+    assert_eq!(fs::read(&again).ok().as_ref(), Some(&was));
+
+    let writer = writer_of(&guard, README)?;
+    stage(&writer, b"saved\n")?;
+    save(&writer)?;
+
+    assert_eq!(errno(File::open(&again)), Some(libc::ESTALE));
+    assert_eq!(read_all(&reader)?, was);
+    assert_eq!(contents(&guard, README)?, b"saved\n");
+    Ok(())
+}
+
+/// Two opens of one node, and a save through one of them. The other still
+/// reads and maps what it was shown, although the kernel has one length and
+/// one page cache for both.
+#[test]
+fn a_save_through_a_shared_node_leaves_its_other_open_alone() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let was = original(README)?;
+    let writer = writer_of(&guard, README)?;
+    let reader = File::open(format!("/proc/self/fd/{}", writer.as_raw_fd()))
+        .map_err(|e| format!("reopen: {e}"))?;
+    let mapping = map_privately(&reader)?;
+    writer
+        .write_all_at(b"SHARED", 0)
+        .map_err(|e| format!("write: {e}"))?;
+
+    save(&writer)?;
+
+    assert_eq!(&mapping[..], was);
+    assert_eq!(read_all(&reader)?, was);
+    let mut saved = was;
+    saved[..6].copy_from_slice(b"SHARED");
+    assert_eq!(contents(&guard, README)?, saved);
+    assert_eq!(read_all(&writer)?, saved);
+    Ok(())
+}
+
+/// Nobody who opened the file before or after sees a refused change.
+#[test]
+fn a_refused_change_is_never_read_by_anyone_else() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let before = reader_of(&guard, README)?;
+    let (first, second) = (writer_of(&guard, README)?, writer_of(&guard, README)?);
+    stage(&first, b"admitted\n")?;
+    stage(&second, b"obstructed\n")?;
+    save(&first)?;
+    assert_eq!(errno(second.sync_all()), Some(libc::ESTALE));
+
+    assert_eq!(read_all(&before)?, original(README)?);
+    assert_eq!(read_all(&first)?, b"admitted\n");
+    assert_eq!(contents(&guard, README)?, b"admitted\n");
+    Ok(())
+}
+
+// ── Known limitations ───────────────────────────────────────────────────
+//
+// These say what a program can get wrong on this mount. They are records and
+// not promises. The topic lists them.
+
+/// A save does not change a file's modification time, because the mount
+/// keeps none. A program that compares times, or a time and a length, misses
+/// a save that keeps the length.
+#[test]
+fn a_save_does_not_change_the_modification_time() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let modified = || {
+        fs::metadata(path_of(&guard, README))
+            .and_then(|metadata| metadata.modified())
+            .map_err(|e| format!("stat: {e}"))
+    };
+    let before = modified()?;
+    let writer = writer_of(&guard, README)?;
+    writer
+        .write_all_at(b"X", 0)
+        .map_err(|e| format!("write: {e}"))?;
+    save(&writer)?;
+
+    assert_eq!(modified()?, before);
+    Ok(())
+}
+
+/// The kernel grants a lease on this mount and an open elsewhere does not
+/// break it. On this mount that matters more than on the one that saves
+/// nothing, because the file under the lease can change.
+#[test]
+fn a_file_lease_excludes_nobody_although_the_file_can_change() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let program = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/programs/file_lease.py");
+    let probe = match Command::new("python3")
+        .arg(program)
+        .arg(path_of(&guard, README))
+        .output()
+    {
+        Ok(probe) => probe,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            println!("skipping: python3 is not installed");
+            return Ok(());
+        }
+        Err(error) => return Err(format!("the lease probe: {error}")),
+    };
+
+    assert!(probe.status.success(), "{probe:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&probe.stdout),
+        "write lease: granted\n\
+         competing open: granted\n\
+         holder told: no\n\
+         read lease beside a writer: granted\n"
+    );
+    Ok(())
+}

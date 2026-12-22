@@ -13,7 +13,7 @@
 
 use std::time::Duration;
 
-use fuser::{Errno, FileHandle, FopenFlags, OpenFlags};
+use fuser::{Errno, FileHandle, FopenFlags, INodeNo, OpenFlags};
 use warp_drive_core::{FixtureTree, Ino, NodeKind, WARP_STATS_INO};
 
 use super::{ATTR_TTL, FuseAdapter, NO_SESSION, Presentation};
@@ -105,7 +105,7 @@ fn length(adapter: &FuseAdapter, ino: Ino, handle: Option<FileHandle>) -> Result
     let Some(node) = adapter.tree.get(ino) else {
         return Err(libc::ENOENT);
     };
-    code(adapter.attr_for(node, handle)).map(|attr| attr.size)
+    code(adapter.attr_of_node(INodeNo(ino.0), node, handle)).map(|attr| attr.size)
 }
 
 /// Whether `/.warp/stats` would show `call` counted `expected` times.
