@@ -575,7 +575,7 @@ fn assert_sanitized_repo_copy(repo: &Path) -> Result<(), String> {
 }
 
 fn write_copyin_dockerfile(stage: &Path) -> Result<(), String> {
-    let dockerfile = r#"FROM rust:1.90
+    let dockerfile = r#"FROM rust:1.100.1-bookworm
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PATH="/usr/local/cargo/bin:${PATH}"
 RUN apt-get update \
