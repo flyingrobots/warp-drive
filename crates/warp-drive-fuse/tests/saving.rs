@@ -552,6 +552,7 @@ fn an_early_close_of_a_copy_saves_the_half_and_the_rest_follows() -> Result<(), 
     assert_eq!(close(copy), None);
 
     assert_eq!(contents(&guard, README)?, b"half, ");
+    assert_eq!(&map_privately(&writer)?[..], b"half, ");
     writer
         .write_all_at(b"and the rest\n", 6)
         .map_err(|e| format!("write: {e}"))?;
