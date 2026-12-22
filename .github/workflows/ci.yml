@@ -71,6 +71,52 @@ jobs:
       # Markdown. The rules are in `.markdownlint.yaml`.
       - run: npx --yes markdownlint-cli2@0.19.1 "**/*.md"
 
+  dependencies:
+    name: Dependency checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # Pinned with the checksum of the release archive, so that a new or a
+      # replaced release cannot change what is accepted. The advisories are
+      # not pinned: each run fetches the current RustSec database.
+      CARGO_DENY_VERSION: "0.22.3"
+      CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    steps:
+      # The sibling layout `echo-seam.yml` uses: two of the three lockfiles
+      # belong to crates that depend on Echo by path.
+      - uses: actions/checkout@v4
+        with:
+          path: warp-drive
+      # The commit the root Cargo.toml pins `echo-file-aperture` to, which a
+      # test in `xtask` holds equal to `echo_ref` below.
+      - name: Read the pinned Echo commit
+        id: echo
+        run: |
+          set -euo pipefail
+          rev=$(sed -nE 's/^echo-file-aperture = .*rev = "([0-9a-f]{40})".*/\1/p' warp-drive/Cargo.toml)
+          test -n "$rev"
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: flyingrobots/echo
+          ref: ${{ steps.echo.outputs.rev }}
+          path: echo-warp-drive
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - name: Install cargo-deny
+        run: |
+          set -euo pipefail
+          name="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o "$name.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/$name.tar.gz"
+          echo "${CARGO_DENY_SHA256}  $name.tar.gz" | sha256sum --check
+          tar -xzf "$name.tar.gz"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+      - run: warp-drive/scripts/check-dependencies.sh
+
   echo-seam:
     name: Echo pinned
     uses: ./.github/workflows/echo-seam.yml
