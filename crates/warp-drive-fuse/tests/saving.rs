@@ -564,6 +564,23 @@ fn a_save_through_a_shared_node_leaves_its_other_open_alone() -> Result<(), Stri
     Ok(())
 }
 
+/// A save moves the writer's own open on. A mapping made through it
+/// afterwards, and a second open of the same node, both show what was saved.
+#[test]
+fn a_writer_maps_and_reopens_what_it_saved() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let writer = writer_of(&guard, README)?;
+    stage(&writer, b"saved\n")?;
+    save(&writer)?;
+
+    assert_eq!(&map_privately(&writer)?[..], b"saved\n");
+    let again = format!("/proc/self/fd/{}", writer.as_raw_fd());
+    assert_eq!(fs::read(again).ok().as_deref(), Some(b"saved\n".as_slice()));
+    Ok(())
+}
+
 /// Nobody who opened the file before or after sees a refused change.
 #[test]
 fn a_refused_change_is_never_read_by_anyone_else() -> Result<(), String> {
@@ -609,6 +626,31 @@ fn a_save_does_not_change_the_modification_time() -> Result<(), String> {
     save(&writer)?;
 
     assert_eq!(modified()?, before);
+    Ok(())
+}
+
+/// A mapping a writer made before its save keeps the page it had read, and a
+/// mapping made afterwards shows what was saved.
+#[test]
+fn a_mapping_a_writer_read_before_its_save_stays_old_until_it_maps_again() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let was = original(README)?;
+    let writer = writer_of(&guard, README)?;
+    writer
+        .write_all_at(b"MAPPED", 0)
+        .map_err(|e| format!("write: {e}"))?;
+    let before = map_privately(&writer)?;
+    assert_eq!(&before[..], was);
+
+    save(&writer)?;
+
+    assert_eq!(&before[..], was);
+    let mut saved = was;
+    saved[..6].copy_from_slice(b"MAPPED");
+    assert_eq!(read_all(&writer)?, saved);
+    assert_eq!(&map_privately(&writer)?[..], saved);
     Ok(())
 }
 
