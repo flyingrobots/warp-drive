@@ -16,7 +16,7 @@ The design is [`docs/design/echo-file-aperture-write-path.md`](design/echo-file-
 
 Branch `gate/g4a` is kept for reference. Its failing tests were written against the earlier record, and nothing new is built on it.
 
-**Beside it:** Echo revises its `echo-file-aperture` contract to the criteria its owner accepted in flyingrobots/echo#719. The parts of G4a that consume a decision wait for that revision, so the mount is not built against types already known to change.
+**Beside it:** Echo revises its `echo-file-aperture` contract to the criteria its owner accepted in flyingrobots/echo#719. Echo records them in its [file aperture topic](https://github.com/flyingrobots/echo/blob/main/docs/topics/FileAperture.md). The parts of G4a that consume a decision wait for that revision, so the mount is not built against types already known to change.
 
 **After that:** G4b ([#21](https://github.com/flyingrobots/warp-drive/issues/21)) puts the Echo runtime behind the same aperture. Recovery blocks it: a proposal that Echo refuses has to stay readable after its handle is released.
 
