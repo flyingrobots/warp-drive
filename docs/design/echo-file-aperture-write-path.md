@@ -32,6 +32,8 @@ The witness binds the types of `echo-file-aperture` to a real Echo runtime. Each
 | A fresh host on the same filesystem log holds the saved bytes and keeps saving. A second live host cannot open that log. | Durable history works today, and one process owns it. |
 | 300 KiB of content commits. | The fixed operation is not bound by the 64 KiB input ceiling of authored packages. |
 
+The tests pass on macOS, and their step passes on Linux in Echo's CI for that pull request.
+
 A mutation check shows the tests depend on the kept basis. Submitting on a basis taken at submit time fails five of the twelve, and the site that returned to the same bytes then commits.
 
 `echo-file-aperture` also resolves as a git dependency pinned by revision and compiles under Rust 1.100.1. The main workspace can use the contract's types without a sibling Echo checkout.
@@ -162,7 +164,6 @@ Ambyte, formerly Edict, compiles authored laws that Echo executes. Its authored 
 
 ## Not verified
 
-- The witness ran on macOS. Its Linux run is the CI of flyingrobots/echo#1741.
 - The witness is itself the trusted host. An application-level handle is not shown.
 - The witness reads the host's worldline state directly. Reads that return evidence are not shown. One reading of Echo's source found no built-in observation that returns attachment bytes under `trusted_runtime` alone, and that finding is unchecked.
 - Each `fsync()` is one log-acknowledged submission and one Tick. The cost is unmeasured.
