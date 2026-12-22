@@ -97,8 +97,9 @@ struct Cli {
     /// Takes the place of --writable. An open for writing of a content file
     /// is granted, and fsync saves what was written, if no one else saved
     /// the file since it was opened. If someone did, fsync fails with ESTALE
-    /// and the file is unchanged. A close without an fsync fails with EIO
-    /// and saves nothing. Nothing is written to disk: every save is gone
+    /// and the file is unchanged. A close saves what no fsync saved, and
+    /// fails the same way. /.warp/intents/last has the receipt of the last
+    /// save. Nothing is written to disk: every save is gone
     /// when the mount ends. Files that are open keep showing what they
     /// showed when they were opened. No read is served from the page cache
     /// and no file can be mapped shared. A program that would wait for a

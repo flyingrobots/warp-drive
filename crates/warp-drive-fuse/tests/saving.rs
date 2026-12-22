@@ -37,6 +37,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use echo_file_aperture::FileContentDigest;
 use support::{MountGuard, MountOutcome};
 use vmap::MapMut;
 use warp_drive_core::FixtureTree;
@@ -718,6 +719,183 @@ fn a_shell_redirection_can_succeed_although_its_content_was_refused() -> Result<
             assert_eq!(found, expected, "{shell}: {script}");
         }
     }
+    Ok(())
+}
+
+// ── The receipt ─────────────────────────────────────────────────────────
+
+/// What `/.warp/intents/last` holds now.
+fn receipt(guard: &MountGuard) -> Result<String, String> {
+    fs::read_to_string(guard.path().join(".warp/intents/last"))
+        .map_err(|e| format!("read of the receipt: {e}"))
+}
+
+/// The value of the string member `key` of `receipt`, or an error when it
+/// is not a string.
+fn text(receipt: &str, key: &str) -> Result<String, String> {
+    receipt
+        .split_once(&format!("\"{key}\":\""))
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(value, _)| value.to_owned())
+        .ok_or_else(|| format!("no string {key} in {receipt}"))
+}
+
+/// The digest Echo's contract gives `bytes`.
+fn digest(bytes: &[u8]) -> String {
+    FileContentDigest::for_bytes(bytes).to_string()
+}
+
+/// Golden: the receipt of an admitted save. The bases chain from one save to
+/// the next, and nothing a runtime would have to supply is made up.
+#[test]
+fn a_committed_save_is_receipted_with_what_the_aperture_answered() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let writer = writer_of(&guard, README)?;
+    stage(&writer, b"one\n")?;
+    save(&writer)?;
+    let first = receipt(&guard)?;
+    stage(&writer, b"two\n")?;
+    save(&writer)?;
+    let second = receipt(&guard)?;
+
+    for (receipt, bytes) in [(&first, b"one\n"), (&second, b"two\n")] {
+        assert_eq!(text(receipt, "disposition")?, "Committed");
+        assert!(receipt.contains("\"obstruction\":null,"), "{receipt}");
+        assert_eq!(text(receipt, "answers")?, "first submission");
+        assert_eq!(text(receipt, "operation_id")?.len(), 32);
+        assert_eq!(text(receipt, "site_id")?.len(), 64);
+        assert_eq!(text(receipt, "input_digest")?, digest(bytes));
+        assert_eq!(text(receipt, "result_digest")?, digest(bytes));
+        for evidence in [
+            "reference",
+            "submission",
+            "commit",
+            "state_root_before",
+            "state_root_after",
+            "tick",
+        ] {
+            let absent = format!("\"{evidence}\":{{\"unavailable\":\"NoRuntime\",\"because\":\"");
+            assert!(receipt.contains(&absent), "{evidence} in {receipt}");
+        }
+        let observed = "\"observed_at\":{\"clock\":\"host\",\"unix_ms\":";
+        assert!(receipt.contains(observed), "{receipt}");
+        assert!(receipt.contains("\"failure\":null,\"retry_answer\":null}"));
+    }
+    assert_eq!(text(&first, "site_id")?, text(&second, "site_id")?);
+    assert_ne!(
+        text(&first, "operation_id")?,
+        text(&second, "operation_id")?
+    );
+    assert_ne!(
+        text(&first, "previous_basis")?,
+        text(&first, "updated_basis")?
+    );
+    assert_eq!(
+        text(&second, "previous_basis")?,
+        text(&first, "updated_basis")?
+    );
+    assert_eq!(
+        text(&second, "prior_revision")?,
+        text(&first, "settled_revision")?
+    );
+    Ok(())
+}
+
+/// Golden: the other half of G4a. Two writers read one basis. The second is
+/// refused, and its receipt names the obstruction and not the errno.
+#[test]
+fn a_refused_save_is_receipted_with_the_obstruction() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let first = writer_of(&guard, README)?;
+    let second = writer_of(&guard, README)?;
+    stage(&first, b"admitted\n")?;
+    stage(&second, b"refused\n")?;
+    save(&first)?;
+    let admitted = receipt(&guard)?;
+    assert_eq!(errno(second.sync_all()), Some(libc::ESTALE));
+    let refused = receipt(&guard)?;
+
+    assert_eq!(text(&admitted, "disposition")?, "Committed");
+    assert_eq!(text(&refused, "disposition")?, "Obstructed");
+    assert_eq!(text(&refused, "obstruction")?, "StaleBasis");
+    assert_eq!(
+        text(&refused, "previous_basis")?,
+        text(&admitted, "previous_basis")?
+    );
+    assert_ne!(
+        text(&refused, "operation_id")?,
+        text(&admitted, "operation_id")?
+    );
+    assert_eq!(text(&refused, "input_digest")?, digest(b"refused\n"));
+    for evidence in ["settled_revision", "result_digest", "updated_basis"] {
+        let absent = format!("\"{evidence}\":{{\"unavailable\":\"Refused\",\"because\":\"");
+        assert!(refused.contains(&absent), "{evidence} in {refused}");
+    }
+
+    // The refused handle stays refused, and asks for nothing more.
+    assert_eq!(close(second), Some(libc::ESTALE));
+    assert_eq!(receipt(&guard)?, refused);
+    Ok(())
+}
+
+/// Edge: a handle that staged nothing leaves the receipt byte for byte as it
+/// was, before the first proposal and after one.
+#[test]
+fn a_clean_handle_leaves_the_receipt_as_it_was() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let before = receipt(&guard)?;
+    assert_eq!(text(&before, "disposition")?, "None");
+    let clean = |was: &str| {
+        let writer = writer_of(&guard, README)?;
+        save(&writer)?;
+        assert_eq!(close(writer), None);
+        assert_eq!(receipt(&guard)?, was);
+        Ok::<(), String>(())
+    };
+    clean(&before)?;
+
+    let writer = writer_of(&guard, README)?;
+    stage(&writer, b"changed\n")?;
+    save(&writer)?;
+    let after = receipt(&guard)?;
+    assert_ne!(after, before);
+    clean(&after)
+}
+
+/// Edge: one open of the receipt reads what is there now, each time it reads
+/// from the start, and `stat` gives the length of what is there now. The
+/// kernel keeps neither.
+#[test]
+fn an_open_receipt_is_read_afresh_after_a_save() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let path = guard.path().join(".warp/intents/last");
+    let open = File::open(&path).map_err(|e| format!("open of the receipt: {e}"))?;
+    let length = || {
+        fs::metadata(&path)
+            .map(|m| m.len())
+            .map_err(|e| e.to_string())
+    };
+    let before = read_all(&open)?;
+    assert_eq!(length()?, u64::try_from(before.len()).unwrap_or(0));
+
+    let writer = writer_of(&guard, README)?;
+    stage(&writer, b"changed\n")?;
+    save(&writer)?;
+
+    let after = read_all(&open)?;
+    let after_text = String::from_utf8_lossy(&after).into_owned();
+    assert_eq!(text(&after_text, "disposition")?, "Committed");
+    assert_eq!(after_text, receipt(&guard)?);
+    assert_ne!(after.len(), before.len());
+    assert_eq!(length()?, u64::try_from(after.len()).unwrap_or(0));
     Ok(())
 }
 

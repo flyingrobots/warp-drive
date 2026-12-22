@@ -186,7 +186,7 @@ Named fixtures:
 
 | Name | Description | When to use |
 |------|-------------|-------------|
-| `FixtureTreeDef::g1_acceptance()` | The 13-node G1 gate tree | Gate tests, smoke tests |
+| `FixtureTreeDef::g1_acceptance()` | The 15-node G1 gate tree | Gate tests, smoke tests |
 | `FixtureTreeDef::minimal()` | Root + 1 file + 1 dir | Targeted unit tests for a single FUSE op |
 | `FixtureTreeDef::deep_symlinks()` | Chain of symlinks | Readlink / symlink-resolution edge cases |
 | `FixtureTreeDef::empty_dirs()` | Nested empty directories | Readdir edge cases |
