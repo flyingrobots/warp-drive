@@ -32,7 +32,7 @@ allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
-    # "MIT",
+    "MIT",
     "Unicode-3.0",
 ]
 # Tests are built from their dependencies too.
