@@ -395,6 +395,7 @@ Runs on every pull request, whatever its base branch, and every push to `main`.
 | `Markdown lint` | `markdownlint-cli2 "**/*.md"` at a pinned version |
 | `Dependency checks` | `scripts/check-dependencies.sh`: `cargo deny check` at a pinned version, against the root `deny.toml`, for the workspace's lockfile and those of the two Echo-backed crates. `crates/warp-drive-g0-spike` has no lockfile and is not checked. `CONTRIBUTING.md` says what to do when it fails |
 | `Echo pinned / …` (four checks) | The Echo seam jobs below, against the pinned Echo commit |
+| `All required checks` | Nothing of its own. It passes when every job above succeeded, and fails when one failed, was cancelled or was skipped |
 
 ### Workflows: `.github/workflows/echo-seam.yml` and `echo-drift.yml`
 
@@ -410,4 +411,4 @@ The pin has to be at least the `rust-version` Echo's crates declare, because the
 
 ### Branch protection
 
-`main` requires `Clippy + fmt`, `Unit tests`, `G1 + G3 gate acceptance (Linux / Docker)` and the four `Echo pinned` checks, and requires a branch to be up to date before it merges. `Markdown lint` and `Dependency checks` are not required: they report on every pull request and do not block a merge.
+`main` requires `Clippy + fmt`, `Unit tests`, `G1 + G3 gate acceptance (Linux / Docker)` and the four `Echo pinned` checks, and requires a branch to be up to date before it merges. It also requires `All required checks`, which makes `Markdown lint` and `Dependency checks` required too. A new job that has to pass before a merge goes into that job's `needs` list, and no repository setting changes.

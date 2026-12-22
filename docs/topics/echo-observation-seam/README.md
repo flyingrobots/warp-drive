@@ -70,7 +70,7 @@ Two workflows call it:
 | `ci.yml`, job `Echo pinned` | The pinned commit in the table above | Every pull request to `main` and every push to `main` | A change in WARP DRIVE broke the seam |
 | `echo-drift.yml`, job `Echo main` | Echo's `main` | Daily at 09:17 UTC, on demand, and on a pull request that changes either workflow | Echo moved in a way the seam does not survive |
 
-Branch protection on `main` requires all four `Echo pinned` checks, as the owner ruled on 2026-12-22: the three gate runs and the seam-crates job. The pinned commit is the supported configuration, so a pull request that breaks it cannot merge. The `Echo main` checks are advisory and are not required, because Echo's `main` can break them with no change here.
+Branch protection on `main` requires all four `Echo pinned` checks, as the owner ruled on 2026-12-22: the three gate runs and the seam-crates job. It names them one by one, and it also requires `All required checks`, which fails when any job of the seam workflow does. So a job added there is required without a change to the protection. The pinned commit is the supported configuration, so a pull request that breaks it cannot merge. The `Echo main` checks are advisory and are not required, because Echo's `main` can break them with no change here.
 
 The pinned jobs alone cannot notice Echo moving, because a pinned commit does not move. The drift run exists for that. Before it, Echo raised its `rust-version`, the seam stopped building, and nothing reported it for five months.
 
@@ -158,7 +158,6 @@ That result says the feature builds and behaves on this toolchain. It does not s
 
 ## Known gaps
 
-- Branch protection names the four `Echo pinned` checks one by one. A fifth job added to `echo-seam.yml` is not required until someone adds its name to the protection, and a renamed job leaves a required check that never reports. The owner noted that a single required check over all of them would remove that upkeep. It has not been built.
 - A failed drift run is reported only as a failed scheduled workflow. It opens no issue. GitHub also stops scheduled workflows in a repository that has had no activity for 60 days.
 - The backend crate has no unit tests. Its consistency checks are exercised only through the acceptance scripts, and `cargo test` on both Echo-backed crates runs zero tests.
 - The embedded kernel is ephemeral: each mount starts a fresh one ([#30](https://github.com/flyingrobots/warp-drive/issues/30)).

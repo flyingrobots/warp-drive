@@ -127,3 +127,27 @@ jobs:
       # Moving it is a deliberate change: see
       # docs/topics/echo-observation-seam/README.md.
       echo_ref: c9e54e578189cf8419bfcf826c56ae3358624735
+
+  # One check that stands for all of them, so that branch protection can
+  # require this name and a job can be added, split or renamed without
+  # changing a repository setting. A job that has to pass before a merge
+  # belongs in `needs`.
+  #
+  # `always()` is what makes it safe. Without it a failed job would leave
+  # this one skipped, and GitHub counts a skipped required check as passed.
+  required:
+    name: All required checks
+    if: always()
+    needs: [acceptance, unit, lint, markdown, dependencies, echo-seam]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to have succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          set -euo pipefail
+          echo "results: $RESULTS"
+          for result in $RESULTS; do
+            test "$result" = success
+          done
