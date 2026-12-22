@@ -381,51 +381,24 @@ it passes.
 
 ## 9. GitHub Actions CI
 
+The workflow files are the source of truth. This section says what each one is for.
+
 ### Workflow: `.github/workflows/ci.yml`
 
-```yaml
-name: CI
+Runs on every pull request to `main` and every push to `main`.
 
-on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+| Check | What it runs |
+| --- | --- |
+| `G1 + G3 gate acceptance (Linux / Docker)` | `cargo xtask acceptance`, then `cargo xtask acceptance --gate g3 --runtime in-memory` |
+| `Unit tests` | `cargo test --workspace -- --show-output` with `WARP_DRIVE_REQUIRE_FUSE=1`, so a runner that cannot mount FUSE fails instead of skipping |
+| `Clippy + fmt` | `cargo fmt --all -- --check` and `cargo clippy --workspace -- -D warnings` |
+| `Echo pinned / …` (four checks) | The Echo seam jobs below, against the pinned Echo commit |
 
-jobs:
-  acceptance:
-    name: G1 gate acceptance (Linux / Docker)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-      - name: Run G1 acceptance
-        run: cargo xtask acceptance
+### Workflows: `.github/workflows/echo-seam.yml` and `echo-drift.yml`
 
-  unit:
-    name: Unit tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-      - run: cargo test --workspace
+`echo-seam.yml` is a reusable workflow that takes an Echo ref. It runs `cargo xtask acceptance --gate <gate> --runtime echo-rlib` for `g2a`, `g2b`, and `g3`. It also checks format, lints, and tests for the two Echo-backed crates, which the workspace commands above never reach.
 
-  lint:
-    name: Clippy + fmt
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-          components: clippy,rustfmt
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace -- -D warnings
-```
+`ci.yml` calls it with the pinned Echo commit. `echo-drift.yml` calls it daily with Echo's `main`, so that Echo moving is reported without waiting for someone to move the pin. See [How CI runs the seam](topics/echo-observation-seam/README.md#how-ci-runs-the-seam).
 
 ### Toolchain pinning
 
@@ -435,13 +408,4 @@ The pin has to be at least the `rust-version` Echo's crates declare, because the
 
 ### Branch protection
 
-Add protection once the workflow passes twice on `ubuntu-latest`. Gate merges
-to `main` on all three jobs. The `acceptance` job is the load-bearing one.
-
-### Future jobs (added as gates advance)
-
-| Job | Added at | What it runs |
-|-----|----------|--------------|
-| `integration` | Harness complete | `cargo test` with Linux FUSE harness |
-| `acceptance-g2` | G2 gate | `cargo xtask acceptance --gate g2` |
-| `acceptance-echo-rlib` | G3 gate | `cargo xtask acceptance --backend echo-rlib` |
+`main` requires `Clippy + fmt`, `Unit tests`, and `G1 + G3 gate acceptance (Linux / Docker)`, and requires a branch to be up to date before it merges. The `Echo pinned` checks are not required: they report on every pull request and do not block a merge.
