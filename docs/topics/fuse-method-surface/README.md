@@ -26,10 +26,10 @@ branch inside several of these, not a new method):
 | Method | What it does |
 | --- | --- |
 | `lookup` | Resolves a child by name against `FixtureTree`; `ENOENT` on miss. |
-| `getattr` | Returns real `FileAttr` for an existing inode; `ENOENT` on miss. |
+| `getattr` | Returns real `FileAttr` for an existing inode; `ENOENT` on miss. A content file's size is the length of its projection in Echo's file aperture, the same source `read` serves from; `EIO` if the aperture cannot give it. |
 | `readlink` | Returns symlink target bytes; `EINVAL` if the inode isn't a symlink. |
 | `open` | Rejects any non-read-only open with `EROFS`; otherwise grants a stateless handle. |
-| `read` | Returns real byte content (or a live `/.warp/stats` snapshot — see the [`.warp/` diagnostics topic](../dotwarp-diagnostics/README.md)). |
+| `read` | Returns real byte content. A content file's bytes come from its projection in Echo's file aperture (see [The file-aperture contract](../echo-observation-seam/README.md#the-file-aperture-contract)), and the read fails with `EIO` if the aperture cannot give it. A diagnostic's come from the tree, or from a live `/.warp/stats` snapshot (see the [`.warp/` diagnostics topic](../dotwarp-diagnostics/README.md)). |
 | `readdir` | Returns real child entries plus `.`/`..`. |
 
 ## Overridden, explicit-and-documented, behaviorally a no-op today

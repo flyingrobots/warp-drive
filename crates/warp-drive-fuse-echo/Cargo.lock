@@ -370,6 +370,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "echo-file-aperture"
+version = "0.1.0"
+source = "git+https://github.com/flyingrobots/echo?rev=b2c1cecc6c5fe27fbe86d6cc1e59278ec303217b#b2c1cecc6c5fe27fbe86d6cc1e59278ec303217b"
+dependencies = [
+ "blake3",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "echo-registry-api"
 version = "0.1.0"
 
@@ -1170,6 +1179,7 @@ name = "warp-drive-fuse"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "echo-file-aperture",
  "fuser",
  "libc",
  "tracing",

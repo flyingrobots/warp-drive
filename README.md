@@ -31,6 +31,8 @@ Echo-backend crates (`warp-drive-echo-backend`, `warp-drive-fuse-echo`,
 workspace until the Echo-side adapter seam is settled (see the note in
 `Cargo.toml`).
 
+The default workspace compiles one Echo crate: the file-aperture contract, `echo-file-aperture`. Cargo fetches it from Echo's Git repository at a pinned commit, so a first build needs network access and no Echo checkout. A mount holds its content files in that contract's in-memory aperture and reads them from it. See [the Echo observation seam](docs/topics/echo-observation-seam/README.md#the-file-aperture-contract).
+
 The deep dive is intentionally substrate-agnostic. WARP DRIVE will work
 against any runtime that speaks the [Continuum](#origin) causal-history
 protocol — Echo today, others in principle.

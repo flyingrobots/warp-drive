@@ -7,21 +7,23 @@
 **Established by:** [`docs/gates/G0.md`](../../gates/G0.md) (rlib embedding), [`docs/gates/G2a.md`](../../gates/G2a.md) (coordinate metadata), [`docs/gates/G2b.md`](../../gates/G2b.md) (projected file bytes), and [`docs/gates/G3.md`](../../gates/G3.md) (observation accounting). Those records are frozen at the Echo commit each one validated; this page tracks the Echo commit the seam is validated against now.
 **Test plan:** [`test-plan.md`](test-plan.md).
 
-The seam is the whole of what WARP DRIVE asks of Echo: two crates, five functions, and one build arrangement. It is read-only. No write reaches Echo through this seam today.
+The seam is the whole of what WARP DRIVE asks of an Echo runtime: two crates, five functions, and one build arrangement. It is read-only. No write reaches Echo through this seam today.
 
-Most of an `echo-rlib` mount does not come through it. The backend keeps the G1 fixture tree, so `README.md`, `package.json`, `src/`, `empty/`, and `links/` are the same hardcoded fixture bytes the in-memory runtime serves. Three files carry Echo data: `/.warp/coordinate` and `/.warp/runtime` hold coordinate metadata from a head observation, and `/echo/head.json` holds bytes Echo projected. `/.warp/stats` is synthesized by the FUSE adapter; only its two `runtime_observe_*` counters come from the backend.
+WARP DRIVE also compiles one Echo crate that is not a runtime: the file-aperture contract, `echo-file-aperture`. Every build uses it, the default workspace included. [The file-aperture contract](#the-file-aperture-contract) covers it. It is why this repository names its Echo commit in two places, and [Moving the pin](#moving-the-pin) says how the two stay one commit.
+
+Most of an `echo-rlib` mount does not come through the seam. The backend keeps the G1 fixture tree, so `README.md`, `package.json`, `src/`, `empty/`, and `links/` are the same hardcoded fixture bytes the in-memory runtime serves. Three files carry Echo data: `/.warp/coordinate` and `/.warp/runtime` hold coordinate metadata from a head observation, and `/echo/head.json` holds bytes Echo projected. `/.warp/stats` is synthesized by the FUSE adapter; only its two `runtime_observe_*` counters come from the backend.
 
 ## Currently validated against
 
 | | |
 | --- | --- |
-| Echo commit | `845b53191fa4` (`origin/main`, 2026-12-18) |
+| Echo commit | `b2c1cecc6c5f` (`origin/main`, 2026-12-21) |
 | Echo `ABI_VERSION` | 12 (`echo-wasm-abi/src/kernel_port.rs`) |
 | Echo `rust-version` | 1.96.0 |
 | WARP DRIVE toolchain | 1.100.1 (`rust-toolchain.toml`) |
 | Acceptance image | `rust:1.100.1-bookworm` |
 | Date | 2026-12-21 |
-| Where the commit is pinned | `echo_ref` under the `echo-seam` job in `.github/workflows/ci.yml` |
+| Where the commit is pinned | Two places that name the same commit: `echo_ref` under the `echo-seam` job in `.github/workflows/ci.yml`, and the `rev` of `echo-file-aperture` in the root `Cargo.toml` |
 
 All three `echo-rlib` gates passed in the copy-in Docker runner at that commit, first by hand and then in CI:
 
@@ -31,11 +33,11 @@ G2b GATE PASSED  (60 / 60 assertions)
 G3 GATE PASSED (echo-rlib)  (74 / 74 assertions)
 ```
 
-The seam source needed no change to pass. Echo moved 2,788 commits between the G3-validated commit (`fd028a961f57`) and this one, and `ABI_VERSION` stayed at 12 throughout, which is why. Only the toolchain pin had to move.
+The seam source needed no change at either move of the pin. Echo moved 3,052 commits between the G3-validated commit (`fd028a961f57`) and `845b53191fa4`, the first commit this page tracked, and `ABI_VERSION` stayed at 12 throughout, which is why. Only the toolchain pin had to move. From there to `b2c1cecc6c5f` is seven commits that change documentation and add a test package. No crate's source changes in them. The pin moved across them so that the seam and the contract name one commit.
 
 ## The build arrangement
 
-`crates/warp-drive-echo-backend` and `crates/warp-drive-fuse-echo` depend on Echo by path, through a sibling checkout at `../echo-warp-drive`. Both crates are excluded from the workspace (see the root `Cargo.toml`), so `cargo build --workspace`, the workspace jobs in CI, and the default `Dockerfile` never need Echo to be present. The CI jobs that do need it check Echo out beside the repository; see [How CI runs the seam](#how-ci-runs-the-seam).
+`crates/warp-drive-echo-backend` and `crates/warp-drive-fuse-echo` depend on Echo by path, through a sibling checkout at `../echo-warp-drive`. Both crates are excluded from the workspace (see the root `Cargo.toml`), so `cargo build --workspace`, the workspace jobs in CI, and the default `Dockerfile` never need an Echo checkout to be present. They do fetch one Echo crate from Echo's Git repository; see [The file-aperture contract](#the-file-aperture-contract). The CI jobs that do need it check Echo out beside the repository; see [How CI runs the seam](#how-ci-runs-the-seam).
 
 Create the sibling checkout as a worktree of an existing Echo clone:
 
@@ -64,7 +66,36 @@ Two workflows call it:
 
 The pinned jobs alone cannot notice Echo moving, because a pinned commit does not move. The drift run exists for that. Before it, Echo raised its `rust-version`, the seam stopped building, and nothing reported it for five months.
 
-To move the pin, change `echo_ref` in `ci.yml` to the new Echo commit's full SHA and update the table above in the same pull request. The `Echo pinned` jobs on that pull request are the validation.
+## The file-aperture contract
+
+`crates/warp-drive-fuse` depends on Echo's `echo-file-aperture` crate as a Git dependency at one revision. The revision is declared in the root `Cargo.toml` and recorded in `Cargo.lock`. The crate holds Echo's file-aperture contract and an in-memory reference implementation of it. It depends on `blake3` and `thiserror` and on no other Echo crate, so the default workspace still builds with no Echo checkout and links no Echo runtime.
+
+When a mount starts, the adapter observes each content file of its tree into the crate's `InMemoryFileAperture`. A content file is a regular file outside `/.warp/` and `/echo/`: in the fixture, `README.md`, `package.json`, `src/main.ts`, and `src/lib.ts`. Each one gets a file site and a projection, which is its bytes with a basis token. The site is derived from the inode the mount assigned, not from the path, so two files with one path would still be two sites. `read()` serves the projection's bytes and `stat` reports the projection's length. The tree is never a second source for a content file: if the aperture cannot give the projection of a site the mount holds, both calls fail with `EIO`. Directories, symbolic links, the `/.warp/` diagnostics, and `/echo/head.json` have no site and are served as they were.
+
+This holds in both runtimes, because both mount through `warp_drive_fuse::mount_tree`. An `echo-rlib` mount therefore holds its fixture files in the in-memory reference, not in the Echo runtime it embeds. Binding the contract to that runtime is G4b ([#21](https://github.com/flyingrobots/warp-drive/issues/21)).
+
+The mount is still read-only. Nothing proposes content to the aperture yet; the write path that will is G4a ([#20](https://github.com/flyingrobots/warp-drive/issues/20)), designed in [`docs/design/echo-file-aperture-write-path.md`](../../design/echo-file-aperture-write-path.md).
+
+## Moving the pin
+
+The two places that name the Echo commit serve different builds:
+
+| Place | What it selects | Which builds read it |
+| --- | --- | --- |
+| `rev` of `echo-file-aperture` in the root `Cargo.toml` | The contract crate, fetched from Echo's Git repository | Every build: the default workspace, the default `Dockerfile`, and both Echo-backed crates through `warp-drive-fuse` |
+| `echo_ref` in `.github/workflows/ci.yml` | The Echo checkout placed beside the repository, which supplies `warp-wasm` and `echo-wasm-abi` by path | The `Echo pinned` jobs only |
+
+They name one commit. The test `the_contract_pin_and_the_seam_pin_name_one_echo_commit` in `xtask` reads both files and fails when the two differ, or when either is not a full 40-digit SHA. It runs in `cargo test --workspace`, so the `Unit tests` job enforces it.
+
+To move the pin, do all of this in one pull request:
+
+1. Change `echo_ref` in `ci.yml` and the `rev` in the root `Cargo.toml` to the new Echo commit's full SHA.
+2. Refresh the two lockfiles that record the contract. `cargo check --workspace` rewrites the root `Cargo.lock`. With the sibling checkout at the new commit, `cargo check --manifest-path crates/warp-drive-fuse-echo/Cargo.toml` rewrites that crate's.
+3. Update the table under [Currently validated against](#currently-validated-against).
+
+The `Echo pinned` jobs on that pull request validate the seam at the new commit, and the workspace jobs validate the contract's callers.
+
+One commit is the rule because G4b links the contract and Echo's runtime crates into one mount. A contract from one Echo commit and a runtime from another could disagree about the same types, and nothing would report it until that link. The rule has a cost: a contract change the mount needs cannot land here until the seam also passes at that Echo commit.
 
 ## What WARP DRIVE calls
 
@@ -126,3 +157,5 @@ That result says the feature builds and behaves on this toolchain. It does not s
 - Whether a mount is live or pinned to the coordinate it observed at startup is undecided ([#29](https://github.com/flyingrobots/warp-drive/issues/29)). Today it is pinned by construction.
 - `experimental-warp-drive-g2b` is a scaffold on Echo's side, not a supported contract. Echo may remove it.
 - The backend's lockfiles are separate from Echo's. Echo's `Cargo.lock` does not govern the versions this seam resolves for Echo's dependencies.
+- The drift run moves only the checkout. It builds the runtime crates of Echo's `main` with the contract still at the pinned revision, so it reports a seam that Echo's `main` breaks and says nothing about a change to the contract.
+- In an Echo-backed build the contract comes from Echo's Git repository and the runtime crates come from the checkout. Cargo treats those as two sources even at one commit, so a crate in the checkout that used the contract would compile its own copy, and its types would not be the mount's. No crate the seam builds uses the contract today. G4b has to settle this before it binds the two, most likely by patching the Git source to the checkout in the Echo-backed manifests.

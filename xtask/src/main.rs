@@ -654,9 +654,94 @@ fn prepend_path(first: PathBuf) -> Result<std::ffi::OsString, String> {
     env::join_paths(paths).map_err(|e| format!("failed to build PATH: {e}"))
 }
 
+/// The 40-digit commit a `rev = "…"` pins `package` to in a Cargo manifest.
+///
+/// Returns `None` if the manifest has no such line or the revision is not a
+/// full SHA-1. A short or symbolic revision is not a pin.
+#[cfg(test)]
+fn manifest_git_rev<'a>(manifest: &'a str, package: &str) -> Option<&'a str> {
+    let line = manifest
+        .lines()
+        .find(|line| line.trim_start().starts_with(&format!("{package} =")))?;
+    let (_, after) = line.split_once("rev = \"")?;
+    let (rev, _) = after.split_once('"')?;
+    is_full_sha(rev).then_some(rev)
+}
+
+/// The 40-digit commit a workflow's `echo_ref:` input names.
+///
+/// Returns `None` if the workflow has no such line or the ref is not a full
+/// SHA-1.
+#[cfg(test)]
+fn workflow_echo_ref(workflow: &str) -> Option<&str> {
+    let rev = workflow
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("echo_ref:"))?
+        .trim();
+    is_full_sha(rev).then_some(rev)
+}
+
+/// Whether `rev` is 40 lowercase hexadecimal digits.
+#[cfg(test)]
+fn is_full_sha(rev: &str) -> bool {
+    rev.len() == 40
+        && rev
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Gate, Runtime, resolve_gate};
+    use super::{Gate, Runtime, manifest_git_rev, resolve_gate, workflow_echo_ref};
+
+    const ROOT_MANIFEST: &str = include_str!("../../Cargo.toml");
+    const CI_WORKFLOW: &str = include_str!("../../.github/workflows/ci.yml");
+
+    /// WARP DRIVE names its Echo commit in two places: the Git revision of
+    /// the file-aperture contract the main workspace compiles, and the
+    /// checkout the read seam is built against in CI. They are one commit,
+    /// so the mount never links a contract from one Echo and a runtime from
+    /// another. See `docs/topics/echo-observation-seam/README.md`.
+    #[test]
+    fn the_contract_pin_and_the_seam_pin_name_one_echo_commit() {
+        let contract = manifest_git_rev(ROOT_MANIFEST, "echo-file-aperture");
+        let seam = workflow_echo_ref(CI_WORKFLOW);
+
+        assert!(contract.is_some(), "no full-SHA contract pin in Cargo.toml");
+        assert!(seam.is_some(), "no full-SHA echo_ref in ci.yml");
+        assert_eq!(contract, seam);
+    }
+
+    #[test]
+    fn a_pin_that_is_not_a_full_commit_is_not_read_as_one() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+
+        assert_eq!(
+            manifest_git_rev(
+                &format!("demo = {{ git = \"https://example.invalid/x\", rev = \"{sha}\" }}"),
+                "demo"
+            ),
+            Some(sha)
+        );
+        assert_eq!(
+            manifest_git_rev("demo = { git = \"u\", rev = \"0123abc\" }", "demo"),
+            None
+        );
+        assert_eq!(
+            manifest_git_rev("demo = { git = \"u\", branch = \"main\" }", "demo"),
+            None
+        );
+        assert_eq!(
+            manifest_git_rev(&format!("other = {{ rev = \"{sha}\" }}"), "demo"),
+            None
+        );
+        assert_eq!(
+            workflow_echo_ref(&format!("    with:\n      echo_ref: {sha}\n")),
+            Some(sha)
+        );
+        assert_eq!(workflow_echo_ref("      echo_ref: main\n"), None);
+        assert_eq!(workflow_echo_ref("      ref: main\n"), None);
+    }
 
     #[test]
     fn resolve_gate_covers_all_ten_combinations() {

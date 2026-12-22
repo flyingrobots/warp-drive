@@ -10,6 +10,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Each content file of a mount is projected through Echo's file-aperture contract (#37). `warp-drive-fuse` depends on Echo's `echo-file-aperture` crate as a Git dependency pinned to one revision. At start a mount observes every regular file outside `/.warp/` and `/echo/` into the contract's in-memory aperture, giving each a file site derived from its inode and a projection with a basis token. `read()` serves the projection's bytes and `stat` reports its length. The tree is never a second source: a content file whose projection the aperture cannot give fails with `EIO`. Every read returns the bytes it returned before, and the mount is still read-only. `FixtureTree::content_files()` lists those files with their paths.
+- `cargo test -p xtask` fails when the contract's revision in the root `Cargo.toml` and `echo_ref` in `.github/workflows/ci.yml` name different Echo commits, or when either is not a full SHA.
+- A real-mount test reads every content file through FUSE and compares it byte for byte with the fixture.
 - Write-path design, `docs/design/echo-file-aperture-write-path.md`, accepted by the owner with amendments. The write path consumes Echo's file-aperture contract and Echo decides staleness for each file. A clean handle proposes nothing and a staged one is always validated. An obstructed proposal stays recoverable, and `write()` then `close()` without `fsync()` may not lose bytes silently. It supersedes three decisions of the unmerged G4a design and rests on nineteen tests merged in flyingrobots/echo#1741.
 - CI runs the Echo seam. `.github/workflows/echo-seam.yml` runs the `g2a`, `g2b`, and `g3` `echo-rlib` gates and checks format, lints, and tests for both Echo-backed crates. `ci.yml` calls it on every pull request against a pinned Echo commit, and `echo-drift.yml` calls it daily against Echo's `main`.
 - `rust-toolchain.toml` pins the toolchain for local builds, so a local build uses the same compiler as CI and the acceptance images.
@@ -42,6 +45,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The Echo seam's pin moves from `845b53191fa4` to `b2c1cecc6c5f`, so that the seam and the file-aperture contract name one Echo commit. The seven commits between them change no crate's source. All three `echo-rlib` gates pass at the new commit with no change to the seam: G2a 38 / 38, G2b 60 / 60, and G3 74 / 74. `docs/topics/echo-observation-seam/README.md` says which place pins what and how to move both in one pull request.
+- The default workspace, the default `Dockerfile`, and both Echo-backed crates now fetch `echo-file-aperture` from Echo's Git repository at build time. They still need no Echo checkout and link no Echo runtime crate.
 - The plan is filed as GitHub issues. A ROADMAP (#48) holds two milestones, G4a (#20) and G4b (#21). G4a is split into eight tasks and G4b into five, and the nine older issues carry frontmatter. `docs/BEARING.md` points at them.
 - The process is Taskalisk. GitHub issues with `issue-dag/2` frontmatter are the plan, and `docs/PROCESS.md` is rewritten to say how work moves from an issue to `main`. METHOD is retired: `docs/method/` stays as an archive behind a notice in `docs/method/README.md`, and nothing in it is a rule. `CONTRIBUTING.md` and `docs/DOCUMENTATION_STANDARDS.md` no longer present METHOD or its legends as current.
 - Markdown lints clean across the repository. Sixteen errors in thirteen archived cards are fixed without changing their wording, and `.markdownlint-cli2.yaml` keeps the lint out of directories Git ignores. `.gitignore` now ignores `.parley/`, where Taskalisk writes its run receipts.
@@ -54,6 +59,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Gate status documentation now records the G2b caveat explicitly: G2b proves
   only `/echo/head.json` as Echo-projected normal file content. G1 fixture files
   and directories remain mostly fixture-backed.
+
+### Fixed
+
+- The `MountGuard` test harness gave two mounts of the same gate in one test binary the same mount point, because the directory was named from the process ID and the gate alone. Each mount now gets its own directory.
+- `docs/BEARING.md` and the Echo seam topic said Echo moved 2,788 commits between the commit G3 validated and `845b53191fa4`. The count is 3,052. The earlier figure was measured from a later commit than the one G3 validated.
 
 ---
 

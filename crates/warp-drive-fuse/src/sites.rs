@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: Apache-2.0
+// © James Ross Ω FLYING•ROBOTS <https://github.com/flyingrobots>
+
+//! Host file sites — the mount's content files, held in Echo's file aperture.
+//!
+//! At start the mount observes each content file of its [`FixtureTree`] into
+//! an [`InMemoryFileAperture`]. Each file then has a file site and a
+//! projection: its bytes with a basis token. `read()` serves the projection,
+//! so the aperture is the one source of a content file's bytes.
+//!
+//! A site is the mount's own identity for a file within this mount. The
+//! mount assigns it as it assigns an inode, and it grants no authority
+//! outside this mount. It is derived from the inode, so it is unique within
+//! one mount's aperture and does not tell two mounts apart. Each mount has
+//! its own aperture today.
+//!
+//! **Layer:** platform (depends on `warp-drive-core` and Echo's
+//! `echo-file-aperture` contract; no Echo runtime).
+
+use std::collections::HashMap;
+
+use echo_file_aperture::{
+    FileApertureError, FileContentProjection, FileSiteId, HostFileIdentity, HostFileSnapshot,
+    InMemoryFileAperture,
+};
+use warp_drive_core::{ContentFile, FixtureTree, Ino};
+
+/// Prefix of the platform identity the mount assigns a content file.
+const SITE_IDENTITY_PREFIX: &str = "warp-drive.mount.ino:";
+
+/// The mount's content files, each observed into Echo's in-memory aperture.
+pub(crate) struct ContentSites {
+    aperture: InMemoryFileAperture,
+    sites: HashMap<Ino, FileSiteId>,
+}
+
+impl ContentSites {
+    /// Observe every content file of `tree`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the aperture's error if a file's identity or bytes cannot be
+    /// encoded.
+    pub(crate) fn observe(tree: &FixtureTree) -> Result<Self, FileApertureError> {
+        Self::observe_files(&tree.content_files())
+    }
+
+    /// Observe `files`, giving each a site derived from its inode.
+    ///
+    /// # Errors
+    ///
+    /// Returns the aperture's error if a file's identity or bytes cannot be
+    /// encoded.
+    pub(crate) fn observe_files(files: &[ContentFile<'_>]) -> Result<Self, FileApertureError> {
+        let mut aperture = InMemoryFileAperture::default();
+        let mut sites = HashMap::with_capacity(files.len());
+        for file in files {
+            let platform_identity = format!("{SITE_IDENTITY_PREFIX}{}", file.ino.0).into_bytes();
+            let identity = HostFileIdentity::new(file.path.clone(), Some(platform_identity))?;
+            let observed =
+                aperture.observe(HostFileSnapshot::new(identity, file.bytes.to_vec())?)?;
+            sites.insert(file.ino, observed.site_id);
+        }
+        Ok(Self { aperture, sites })
+    }
+
+    /// The site of `ino`, if it is a content file.
+    pub(crate) fn site(&self, ino: Ino) -> Option<FileSiteId> {
+        self.sites.get(&ino).copied()
+    }
+
+    /// The current projection of `ino`'s content.
+    ///
+    /// `None` means `ino` is not a content file. `Some(Err(_))` means it is
+    /// one and the aperture cannot give its projection. The caller must
+    /// report that as a failure and not serve the file from anywhere else.
+    ///
+    /// Each call copies the file's bytes, because the reference aperture
+    /// returns an owned projection. Fixture files are small.
+    pub(crate) fn projection(
+        &self,
+        ino: Ino,
+    ) -> Option<Result<FileContentProjection, FileApertureError>> {
+        let site = self.site(ino)?;
+        Some(self.aperture.projection(site))
+    }
+
+    /// Sites that hold `ino` as a content file the aperture never observed,
+    /// so its projection fails.
+    #[cfg(test)]
+    pub(crate) fn with_unobserved_site(ino: Ino) -> Self {
+        Self {
+            aperture: InMemoryFileAperture::default(),
+            sites: HashMap::from([(ino, FileSiteId::from_bytes([0x5a; 32]))]),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use echo_file_aperture::{FileContentDigest, FileContentProjection, FileSiteIdentityPosture};
+    use warp_drive_core::{ContentFile, FixtureTree, Ino, WARP_STATS_INO};
+
+    use super::ContentSites;
+
+    /// The sites of `tree`'s content files, or `None` if observing failed —
+    /// lets a test fail on an ordinary assertion instead of a banned
+    /// `unwrap`/`expect`/`panic!`.
+    fn observed(tree: &FixtureTree) -> Option<ContentSites> {
+        ContentSites::observe(tree).ok()
+    }
+
+    /// The projection of `ino`, or `None` if there are no sites, `ino` has
+    /// no site, or the aperture cannot give the projection.
+    fn projected(sites: Option<&ContentSites>, ino: Ino) -> Option<FileContentProjection> {
+        sites?.projection(ino)?.ok()
+    }
+
+    #[test]
+    fn each_content_file_has_a_projection_holding_its_bytes() {
+        let tree = FixtureTree::new();
+        let sites = observed(&tree);
+        let files = tree.content_files();
+
+        assert_eq!(files.len(), 4);
+        for file in files {
+            let projection = projected(sites.as_ref(), file.ino);
+            assert_eq!(
+                projection.as_ref().map(|found| found.bytes.as_slice()),
+                Some(file.bytes),
+                "bytes of inode {}",
+                file.ino.0
+            );
+            assert_eq!(
+                projection.as_ref().map(|found| found.byte_len),
+                Some(file.bytes.len() as u64)
+            );
+            assert_eq!(
+                projection.as_ref().map(|found| found.content_digest),
+                Some(FileContentDigest::for_bytes(file.bytes))
+            );
+            assert_eq!(
+                projection.map(|found| found.site_identity_posture),
+                Some(FileSiteIdentityPosture::PlatformStable)
+            );
+        }
+    }
+
+    #[test]
+    fn no_two_content_files_share_a_site_or_a_basis() {
+        let tree = FixtureTree::new();
+        let sites = observed(&tree);
+        let inos: Vec<Ino> = tree.content_files().iter().map(|file| file.ino).collect();
+
+        let site_ids: HashSet<_> = inos
+            .iter()
+            .filter_map(|ino| sites.as_ref()?.site(*ino))
+            .collect();
+        let bases: HashSet<_> = inos
+            .iter()
+            .filter_map(|ino| Some(projected(sites.as_ref(), *ino)?.basis))
+            .collect();
+
+        assert_eq!(inos.len(), 4);
+        assert_eq!(site_ids.len(), inos.len());
+        assert_eq!(bases.len(), inos.len());
+    }
+
+    /// A directory, a symbolic link and the mount's diagnostics hold no
+    /// content, so none has a site.
+    #[test]
+    fn a_directory_a_symlink_and_a_diagnostic_file_have_no_site() {
+        let tree = FixtureTree::new();
+        let sites = observed(&tree);
+
+        assert!(sites.is_some());
+        for ino in [Ino(1), Ino(4), Ino(9), Ino(11), Ino(12), WARP_STATS_INO] {
+            let site = sites.as_ref().and_then(|sites| sites.site(ino));
+            let projection = sites.as_ref().and_then(|sites| sites.projection(ino));
+            assert_eq!(site, None, "site of inode {}", ino.0);
+            assert_eq!(projection, None, "projection of inode {}", ino.0);
+        }
+    }
+
+    #[test]
+    fn an_empty_content_file_has_a_site_and_an_empty_projection() {
+        let files = [ContentFile {
+            ino: Ino(40),
+            path: b"/empty.txt".to_vec(),
+            bytes: b"",
+        }];
+
+        let sites = ContentSites::observe_files(&files).ok();
+
+        let projection = projected(sites.as_ref(), Ino(40));
+        assert!(
+            sites
+                .as_ref()
+                .and_then(|sites| sites.site(Ino(40)))
+                .is_some()
+        );
+        assert_eq!(
+            projection.as_ref().map(|found| found.bytes.as_slice()),
+            Some(b"".as_slice())
+        );
+        assert_eq!(projection.map(|found| found.byte_len), Some(0));
+    }
+
+    /// The site comes from the inode the mount assigned, not from the path:
+    /// two files with one path are two sites, and neither's bytes reach the
+    /// other.
+    #[test]
+    fn two_files_with_one_path_and_different_inodes_are_different_sites() {
+        let files = [
+            ContentFile {
+                ino: Ino(40),
+                path: b"/same.txt".to_vec(),
+                bytes: b"first",
+            },
+            ContentFile {
+                ino: Ino(41),
+                path: b"/same.txt".to_vec(),
+                bytes: b"second",
+            },
+        ];
+
+        let sites = ContentSites::observe_files(&files).ok();
+
+        let site = |ino| sites.as_ref().and_then(|sites| sites.site(ino));
+        let bytes = |ino| projected(sites.as_ref(), ino).map(|found| found.bytes);
+        assert!(site(Ino(40)).is_some());
+        assert_ne!(site(Ino(40)), site(Ino(41)));
+        assert_eq!(bytes(Ino(40)), Some(b"first".to_vec()));
+        assert_eq!(bytes(Ino(41)), Some(b"second".to_vec()));
+    }
+
+    /// A site the mount holds and the aperture never observed is a failure
+    /// the caller can see. It is not the same answer as "not a content file".
+    #[test]
+    fn a_held_site_the_aperture_never_observed_reports_an_error_not_absence() {
+        let sites = ContentSites::with_unobserved_site(Ino(40));
+
+        assert!(matches!(sites.projection(Ino(40)), Some(Err(_))));
+        assert!(sites.projection(Ino(41)).is_none());
+    }
+}
