@@ -864,9 +864,11 @@ impl FuseAdapter {
     /// session answers it: from what the node shows, or from the file as it
     /// is when the node shows nothing of its own.
     ///
-    /// A page cache read is always answered here, so the cache of a node
-    /// never holds bytes of two readings while a second open of it could
-    /// see them.
+    /// A page cache read is always answered here. A node's reading changes
+    /// only while it has one open, so no second open sees its cache hold
+    /// bytes of two readings. The one open can: a mapping it made before its
+    /// save keeps the pages it had read and fills the others from what was
+    /// saved.
     ///
     /// # Errors
     ///
@@ -896,16 +898,15 @@ impl FuseAdapter {
         let Some(staging) = &self.staging else {
             return Ok(());
         };
-        let reading = self.session(ino, handle, |session| {
-            (!session.is_staged()).then(|| Arc::clone(session.reading()))
+        // Inside the session, so that two saves of one open move the node in
+        // the order they were made.
+        let shown = self.session(ino, handle, |session| {
+            if session.is_staged() {
+                return Ok(());
+            }
+            staging.nodes.saved_through(number.0, session.reading())
         })?;
-        match reading.flatten() {
-            Some(reading) => staging
-                .nodes
-                .saved_through(number.0, &reading)
-                .map_err(table_unavailable),
-            None => Ok(()),
-        }
+        shown.unwrap_or(Ok(())).map_err(table_unavailable)
     }
 
     /// What `open()` replies for the node `number` opened with `flags`, as
@@ -977,7 +978,8 @@ impl FuseAdapter {
     }
 
     /// Forget an open of the node `number`: its write session, its place in
-    /// the node's count, and every lock taken through it.
+    /// the node's count, and every lock taken through it. A writer that is
+    /// now the node's only open has the node show what it last saved.
     ///
     /// The kernel names no owner for an open file description lock when its
     /// open goes away, so its locks are found by its handle. A process that
@@ -999,7 +1001,17 @@ impl FuseAdapter {
         staging
             .nodes
             .release(number.0, handle.0)
-            .map_err(table_unavailable)
+            .map_err(table_unavailable)?;
+        let left = staging
+            .nodes
+            .sole_writer(number.0)
+            .map_err(table_unavailable)?;
+        let caught_up = left.map_or(Ok(None), |writer| {
+            self.session(ino, FileHandle(writer), |session| {
+                staging.nodes.left_alone(number.0, session.reading())
+            })
+        })?;
+        caught_up.unwrap_or(Ok(())).map_err(table_unavailable)
     }
 
     /// Take or give up a lock on the file of the node `number`, as a

@@ -24,12 +24,16 @@
 
 mod support;
 
+use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Seek};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{self, Command};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use support::{MountGuard, MountOutcome};
 use vmap::MapMut;
@@ -578,6 +582,123 @@ fn a_writer_maps_and_reopens_what_it_saved() -> Result<(), String> {
     assert_eq!(&map_privately(&writer)?[..], b"saved\n");
     let again = format!("/proc/self/fd/{}", writer.as_raw_fd());
     assert_eq!(fs::read(again).ok().as_deref(), Some(b"saved\n".as_slice()));
+    Ok(())
+}
+
+/// How long a test waits for the mount to hear that an open went away. The
+/// kernel tells it after `close()` has returned.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// What `copy_file_range` copies from the start of `file`.
+fn copied_from(mut file: &File) -> Result<Vec<u8>, String> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let path = env::temp_dir().join(format!("warp-drive-copy-{}-{sequence}", process::id()));
+    file.rewind().map_err(|e| format!("lseek: {e}"))?;
+    let mut copy = File::create_new(&path).map_err(|e| format!("create: {e}"))?;
+    io::copy(&mut file, &mut copy).map_err(|e| format!("copy: {e}"))?;
+    let bytes = fs::read(&path).map_err(|e| format!("read of the copy: {e}"))?;
+    fs::remove_file(&path).map_err(|e| format!("removing the copy: {e}"))?;
+    Ok(bytes)
+}
+
+/// A save through a node that another open shares cannot move the node on.
+/// Once the other open is closed, the writer's mappings and copies show
+/// what it saved, whether that is as long as before, longer or shorter.
+#[test]
+fn a_writer_catches_up_when_the_other_open_of_its_node_is_closed() -> Result<(), String> {
+    let was = original(README)?;
+    for saved in [vec![b's'; was.len()], vec![b'l'; 8192], b"short".to_vec()] {
+        let Some(guard) = saving()? else {
+            return Ok(());
+        };
+        let writer = writer_of(&guard, README)?;
+        let other = File::open(format!("/proc/self/fd/{}", writer.as_raw_fd()))
+            .map_err(|e| format!("reopen: {e}"))?;
+        assert_eq!(&map_privately(&other)?[..], was);
+        stage(&writer, &saved)?;
+        save(&writer)?;
+        assert_eq!(read_all(&other)?, was);
+
+        assert_eq!(close(other), None);
+
+        let deadline = Instant::now() + PATIENCE;
+        while copied_from(&writer)? != saved && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(copied_from(&writer)?, saved);
+        assert_eq!(length_of(&writer)?, u64::try_from(saved.len()).unwrap_or(0));
+        assert_eq!(&map_privately(&writer)?[..], saved);
+    }
+    Ok(())
+}
+
+/// A mapping of staged content longer than the saved file is filled from the
+/// saved file, which leaves the kernel with too short a length for the node.
+/// A later open of the same node has the whole length all the same, because
+/// the kernel asks for it before it opens.
+#[test]
+fn a_node_a_mapping_left_short_is_reopened_with_its_whole_length() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let was = original(README)?;
+    let writer = writer_of(&guard, README)?;
+    let longer = vec![b'l'; 8192];
+    writer
+        .write_all_at(&longer, 0)
+        .map_err(|e| format!("write: {e}"))?;
+    assert_eq!(map_privately(&writer)?[..4], was[..4]);
+    save(&writer)?;
+    let again = format!("/proc/self/fd/{}", writer.as_raw_fd());
+
+    let reopened = File::open(&again).map_err(|e| format!("reopen: {e}"))?;
+    assert_eq!(&map_privately(&reopened)?[..], longer);
+    Ok(())
+}
+
+/// A name that was looked up before a save made the file longer, and is
+/// opened after it without being looked up again, has the whole length.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_name_looked_up_before_a_longer_save_is_opened_with_its_whole_length() -> Result<(), String> {
+    let Some(guard) = saving()? else {
+        return Ok(());
+    };
+    let looked_up = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(path_of(&guard, README))
+        .map_err(|e| format!("open for its path: {e}"))?;
+    let writer = writer_of(&guard, README)?;
+    let longer = vec![b'l'; 8192];
+    stage(&writer, &longer)?;
+    save(&writer)?;
+
+    let opened = File::open(format!("/proc/self/fd/{}", looked_up.as_raw_fd()))
+        .map_err(|e| format!("open of the name: {e}"))?;
+
+    assert_eq!(&map_privately(&opened)?[..], longer);
+    Ok(())
+}
+
+/// A synchronous write saves, so it moves the writer's own open on as
+/// `fsync()` does.
+#[test]
+fn a_writer_maps_what_a_synchronous_write_saved() -> Result<(), String> {
+    for flag in [libc::O_SYNC, libc::O_DSYNC] {
+        let Some(guard) = saving()? else {
+            return Ok(());
+        };
+        let writer = open_with(&path_of(&guard, README), flag)?;
+        let mut saved = original(README)?;
+        saved[..6].copy_from_slice(b"SYNCED");
+        writer
+            .write_all_at(b"SYNCED", 0)
+            .map_err(|e| format!("write: {e}"))?;
+
+        assert_eq!(&map_privately(&writer)?[..], saved);
+    }
     Ok(())
 }
 

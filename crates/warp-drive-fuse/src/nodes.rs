@@ -277,6 +277,34 @@ impl Nodes {
         Ok(())
     }
 
+    /// Another open of `number` was released and left the write session that
+    /// holds `reading` its only open. The node shows that reading from now
+    /// on. It showed an older one if the session was saved while the node was
+    /// shared.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Unavailable`] when the table cannot be used.
+    pub(crate) fn left_alone(
+        &self,
+        number: u64,
+        reading: &Arc<FileContentProjection>,
+    ) -> Result<(), Unavailable> {
+        if let Some(node) = self.lock()?.known.get_mut(&number)
+            && node.opens == 1
+            && node
+                .reading
+                .as_ref()
+                .is_some_and(|shown| shown.basis != reading.basis)
+        {
+            node.reading = Some(Arc::clone(reading));
+            // While it was shared the kernel may have been told the older
+            // length last. An open waits until it has asked again.
+            node.cut_short = node.told.is_some_and(|told| told < reading.byte_len);
+        }
+        Ok(())
+    }
+
     /// The open of `number` just counted has the write session `handle`.
     ///
     /// # Errors
@@ -542,6 +570,37 @@ mod tests {
         assert_eq!(nodes.open(node, false), Ok(()));
         nodes.saved_through(node, &third)?;
         assert_eq!(shown(&nodes, node)?, Some(second.byte_len));
+        Ok(())
+    }
+
+    /// Once a writer is the only open left, its node shows what it saved
+    /// while the node was shared. The kernel may hold the older length, so
+    /// nothing opens the node before the kernel has asked for the new one.
+    #[test]
+    fn a_node_catches_up_with_the_writer_left_alone_on_it() -> Result<(), Unavailable> {
+        let readings = readings();
+        assert!(readings.is_some());
+        let Some([first, second, _]) = readings else {
+            return Ok(());
+        };
+        let nodes = Nodes::new();
+        let node = nodes.look_up(README)?;
+        nodes.introduced_as(node, first.byte_len)?;
+        for _ in 0..2 {
+            assert_eq!(nodes.open(node, false), Ok(()));
+            assert_eq!(nodes.show(node, &first, false), Ok(()));
+        }
+        nodes.saved_through(node, &second)?;
+        nodes.left_alone(node, &second)?;
+        assert_eq!(shown(&nodes, node)?, Some(first.byte_len), "still shared");
+
+        nodes.release(node, 0)?;
+        nodes.left_alone(node, &second)?;
+
+        assert_eq!(shown(&nodes, node)?, Some(second.byte_len));
+        assert_eq!(nodes.open(node, false), Err(OpenRefusal::CutShort));
+        nodes.tell(node, second.byte_len, second.byte_len)?;
+        assert_eq!(nodes.open(node, false), Ok(()));
         Ok(())
     }
 
