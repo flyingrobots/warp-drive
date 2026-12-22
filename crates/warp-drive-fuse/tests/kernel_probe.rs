@@ -2,17 +2,18 @@
 // © James Ross Ω FLYING•ROBOTS <https://github.com/flyingrobots>
 
 //! What the Linux kernel sends a FUSE filesystem for a truncation and for an
-//! append, and what one open of a file is shown of another open's writes.
+//! append, and what one open of a file is shown of another open's writes,
+//! through `read()` and through a mapping.
 //!
 //! These are measurements of the kernel, not tests of WARP DRIVE. The write
 //! path stages a handle's writes and truncations in memory before anything
-//! is saved, and three facts decide how it can: whether a truncation names
+//! is saved, and four facts decide how it can: whether a truncation names
 //! the handle it came from, whether bytes written through one open can be
-//! read through another, and where the kernel says an append starts. None
-//! is WARP DRIVE's to choose.
+//! read through another, where the kernel says an append starts, and what a
+//! mapping of the file is shown. None is WARP DRIVE's to choose.
 //!
 //! The tests assert what was observed. They do not say why the kernel does
-//! it, and two guesses about that made while writing them were wrong.
+//! it, and four guesses about that made while writing them were wrong.
 //!
 //! Each test mounts the probe filesystem below in this process, makes
 //! ordinary system calls against it, and asserts what the kernel did. The
@@ -20,8 +21,10 @@
 //! gets a private copy of them, and a write or a truncation that names that
 //! handle changes only the copy. A read or a `getattr` that names a handle
 //! with a copy is answered from the copy, and every other one from the saved
-//! bytes. So whatever a second open reads that is not the saved bytes, the
-//! kernel gave it.
+//! bytes. So whatever a second open is shown that is not the saved bytes,
+//! the kernel gave it. One option changes that for one test: it answers a
+//! read that names no lock owner with the saved bytes on any handle, which
+//! is the rule the design proposes for keeping staged bytes out of mappings.
 //!
 //! The findings are recorded in
 //! `docs/topics/fuse-method-surface/README.md`. A test that fails here means

@@ -41,6 +41,10 @@ Two test files use it:
 - `crates/warp-drive-fuse/tests/mount_smoke.rs` holds a smoke test proving the harness itself against the existing G1 read-only surface, and a golden test: every content file reads the fixture's bytes through a real mount, and `stat` reports that length.
 - `crates/warp-drive-fuse/tests/write_refusals.rs` holds twenty-one tests of what a writable and a read-only mount answer to write-adjacent calls. See the [method surface topic](../fuse-method-surface/README.md#write-adjacent-calls).
 
+A third test file mounts for real and does not use `MountGuard`. `crates/warp-drive-fuse/tests/kernel_probe.rs` tests the kernel and not the `warp-drive-fuse` binary, and it has to read back every call its filesystem was sent. So it mounts a probe filesystem of its own inside the test process, with `fuser::spawn_mount2`. Dropping that session unmounts lazily and there is no process to wait for, so the limit described below does not apply to it. See [what the kernel does around a staged write](../fuse-method-surface/README.md#what-the-kernel-does-around-a-staged-write).
+
+`crates/warp-drive-fuse/tests/support/environment.rs` holds the one rule the two kinds of mount share: whether `/dev/fuse` exists, and whether a missing one skips the test or fails it. `MountGuard` calls it, and the probe includes that file alone, so the two cannot disagree about `WARP_DRIVE_REQUIRE_FUSE`.
+
 ### Why the unmount retries
 
 The kernel can answer an unmount "Device or resource busy" for a moment after a test closed its last file. It showed once, on 2026-12-21, in the first run that mounted eighteen times from parallel threads: `fusermount3 -u` failed and the `fusermount -u` that followed it at once succeeded. The busy state was gone within a process spawn, so it is transient.
