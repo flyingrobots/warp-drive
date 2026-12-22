@@ -689,12 +689,21 @@ fn a_shell_redirection_saves_the_empty_file_and_then_the_content() -> Result<(),
 /// Known limitation. When another writer saves after the shell's first
 /// close, the shell's content is refused. A builtin's exit status is still
 /// zero, because the shell closes the file inside `dup2()` and is told
-/// nothing. `cat` closes its own output and says that it failed. The file
-/// keeps the other writer's bytes either way.
+/// nothing. An external command's status is its own affair: GNU `cat` checks
+/// what closing its output returned and fails, and the `cat` of uutils, which
+/// Ubuntu 26.04 installs, does not check. The file keeps the other writer's
+/// bytes every time.
 #[test]
-fn a_shell_builtin_does_not_notice_that_its_content_was_refused() -> Result<(), String> {
+fn a_shell_redirection_can_succeed_although_its_content_was_refused() -> Result<(), String> {
+    let version = Command::new("cat")
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("cat --version: {e}"))?;
+    let version = String::from_utf8_lossy(&version.stdout).into_owned();
+    let external = i32::from(version.contains("GNU coreutils"));
+    println!("cat is {:?}", version.lines().next());
     for shell in ["bash", "dash"] {
-        for (script, status) in [(BUILTIN, 0), (EXTERNAL, 1)] {
+        for (script, status) in [(BUILTIN, 0), (EXTERNAL, external)] {
             let Some(found) = redirect(shell, script, Some(b"the rival's\n"))? else {
                 continue;
             };
