@@ -21,7 +21,7 @@ resolver = "2"
 [workspace.package]
 license     = "Apache-2.0"
 repository  = "https://github.com/flyingrobots/warp-drive"
-rust-version = "1.90.0"
+rust-version = "1.100.1"
 edition     = "2024"
 
 [workspace.dependencies]

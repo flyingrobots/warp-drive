@@ -29,7 +29,7 @@ WARP DRIVE is a correctness-critical translation layer. A bug here surfaces
 as data corruption or silent semantic divergence — not a crash. The testing
 philosophy follows directly from the engineering standard:
 
-```
+```text
 correctness > portability > observability > performance > cleverness
 ```
 
@@ -400,7 +400,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.90.0"
+          toolchain: "1.100.1"
       - name: Run G1 acceptance
         run: cargo xtask acceptance
 
@@ -411,7 +411,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.90.0"
+          toolchain: "1.100.1"
       - run: cargo test --workspace
 
   lint:
@@ -421,7 +421,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.90.0"
+          toolchain: "1.100.1"
           components: clippy,rustfmt
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace -- -D warnings
@@ -429,8 +429,9 @@ jobs:
 
 ### Toolchain pinning
 
-The workspace specifies `rust-version = "1.90.0"`. CI pins to the same
-version explicitly. Floating `stable` is how CI becomes haunted on a Tuesday.
+The workspace specifies `rust-version = "1.100.1"`, and `rust-toolchain.toml` pins the same channel for local builds. CI and both Docker acceptance images pin to the same version explicitly. Floating `stable` is how CI becomes haunted on a Tuesday.
+
+The pin has to be at least the `rust-version` Echo's crates declare, because the `echo-rlib` gates build them as path dependencies — see [`docs/topics/echo-observation-seam/README.md`](topics/echo-observation-seam/README.md).
 
 ### Branch protection
 
