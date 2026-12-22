@@ -17,7 +17,7 @@ Most of an `echo-rlib` mount does not come through the seam. The backend keeps t
 
 | | |
 | --- | --- |
-| Echo commit | `b2c1cecc6c5f` (`origin/main`, 2026-12-21) |
+| Echo commit | `c653ba6ca84d` (`origin/main`, 2026-12-22) |
 | Echo `ABI_VERSION` | 12 (`echo-wasm-abi/src/kernel_port.rs`) |
 | Echo `rust-version` | 1.96.0 |
 | WARP DRIVE toolchain | 1.100.1 (`rust-toolchain.toml`) |
@@ -34,6 +34,8 @@ G3 GATE PASSED (echo-rlib)  (74 / 74 assertions)
 ```
 
 The seam source needed no change at either move of the pin. Echo moved 3,052 commits between the G3-validated commit (`fd028a961f57`) and `845b53191fa4`, the first commit this page tracked, and `ABI_VERSION` stayed at 12 throughout, which is why. Only the toolchain pin had to move. From there to `b2c1cecc6c5f` is seven commits that change documentation and add a test package. No crate's source changes in them. The pin moved across them so that the seam and the contract name one commit.
+
+From `b2c1cecc6c5f` to `c653ba6ca84d` is one change, [flyingrobots/echo#1754](https://github.com/flyingrobots/echo/pull/1754), and it is the first move that changes a crate WARP DRIVE links. `echo-file-aperture` now answers a content proposal with a typed decision, `Committed`, `Unchanged` or `Obstructed`, where it returned a `Result` whose error doubled as a refusal. WARP DRIVE proposes nothing yet, and what it does call (`observe`, `projection`, and the types they take) is unchanged, so no source here changed either. `ABI_VERSION` is still 12. The admission task, [#41](https://github.com/flyingrobots/warp-drive/issues/41), is the first to use the new decision.
 
 ## The build arrangement
 
