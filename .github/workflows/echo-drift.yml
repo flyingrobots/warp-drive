@@ -26,5 +26,4 @@ jobs:
     name: Echo main
     uses: ./.github/workflows/echo-seam.yml
     with:
-      # DELIBERATE RED: an Echo commit without the seam's feature.
-      echo_ref: 1ac17e70bb18fd835db4a09fd871a2bb0c4bb7b9
+      echo_ref: main

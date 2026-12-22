@@ -59,6 +59,4 @@ jobs:
       # The Echo commit the observation seam is validated against. This line
       # is the one place it is named. Moving it is a deliberate change: see
       # docs/topics/echo-observation-seam/README.md.
-      #
-      # DELIBERATE RED: an Echo commit without the seam's feature.
-      echo_ref: 1ac17e70bb18fd835db4a09fd871a2bb0c4bb7b9
+      echo_ref: 845b53191fa487233b6e99f51af0c02551cdb06b
