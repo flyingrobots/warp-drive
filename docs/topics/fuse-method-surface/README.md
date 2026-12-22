@@ -119,7 +119,7 @@ The probe is `crates/warp-drive-fuse/tests/kernel_probe.rs`. It mounts a filesys
 
 Each test printed what it saw before any assertion was written, and the assertions were then pinned to that. Guesses were made beforehand from reading the kernel's FUSE source, and four of them were wrong. A writer on the page cache does not read its own bytes back. `fstat` does name its handle. And a reader left on the page cache was not shown a writer's length as zero bytes, in either of two sequences built to show it. So this section records what was observed and does not say why the kernel does it.
 
-It ran on Linux 7.2.12 under OrbStack, as root and as an ordinary user, and then forty more times as an ordinary user with every test in parallel. No run differed.
+It ran on Linux 7.2.12 under OrbStack, as root and as an ordinary user, and then forty more times as an ordinary user with every test in parallel. No run differed. CI's hosted runner then ran it on Linux 7.0.0-1024-azure, and every test passed there unchanged.
 
 | Observation | Test |
 | --- | --- |
@@ -145,7 +145,7 @@ It ran on Linux 7.2.12 under OrbStack, as root and as an ordinary user, and then
 **What is not shown.**
 
 - Every test makes one call at a time. Nothing here shows what two opens see when their calls race.
-- The probe ran on one kernel here. CI runs it on whatever kernel the hosted runner has, and a kernel that behaves differently fails the test for the row it differs on.
+- The probe has run on two kernels, both recent. Nothing older has been tried. CI runs it on whatever kernel the hosted runner has, and a kernel that behaves differently fails the test for the row it differs on.
 - The lock-owner observation is not a promise the FUSE interface makes. It is the one thing the fifth rule rests on.
 - What a staged truncation does to a mapping another open holds is unmeasured. A test cannot touch a page that was cut away without ending its own process.
 - `fallocate` and `copy_file_range` on a handle that is open for writing have still never reached a filesystem here. The probe does not implement them.
@@ -178,7 +178,7 @@ of these were silent no-ops and that assumption was stale. None of them changes 
   what fills it in, starting with admission in
   [#41](https://github.com/flyingrobots/warp-drive/issues/41).
 - `write`, `fallocate` and `copy_file_range` have never been called through a real mount. Their replies are asserted on the adapter. The pull request for #56 has to add the mount-level assertion for `fallocate` and `copy_file_range`, because it is the first change that can reach them.
-- The kernel facts a staged write depends on are measured on a probe filesystem, on one kernel here and on CI's. No mount of WARP DRIVE stages anything yet, so the five rules the design draws from them are untested where they matter.
+- The kernel facts a staged write depends on are measured on a probe filesystem, on two recent kernels. No mount of WARP DRIVE stages anything yet, so the five rules the design draws from them are untested where they matter.
 - A writable directory says `0755` and then refuses every entry change. A tool that asks `access()` first is told it may create a file there. No real editor has been run against a writable mount. The first task that does is the stale-save demo, [#11](https://github.com/flyingrobots/warp-drive/issues/11).
 - The write-path design's close rule submits a staged write at `flush`. A `flush` also arrives when a spawned child or a duplicated descriptor is closed, while the writer is still writing. Nothing tests what a staged handle does then, because no handle can be staged yet. See "A `flush` is not the opener saying it is done" above.
 - The two macOS-only refusals have never run. They compile on macOS and no gate mounts there.
