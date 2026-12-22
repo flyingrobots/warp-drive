@@ -10,9 +10,12 @@ permissions:
   contents: read
 
 jobs:
+  # Every job has a time limit. These jobs take one to three minutes, and a
+  # job without a limit runs for GitHub's six hours when a mount hangs.
   acceptance:
     name: G1 + G3 gate acceptance (Linux / Docker)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -26,6 +29,7 @@ jobs:
   unit:
     name: Unit tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -43,6 +47,7 @@ jobs:
   lint:
     name: Clippy + fmt
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
