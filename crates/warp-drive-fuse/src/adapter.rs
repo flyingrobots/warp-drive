@@ -396,8 +396,10 @@ impl FuseAdapter {
     /// With it, an open for writing of a regular file that is not a content
     /// file is refused with `EACCES`: it is a diagnostic, and those are never
     /// writable. An open for reading that carries `O_TRUNC` has no session
-    /// to stage the truncation on and is refused as unsupported. `EIO` means
-    /// the file has no projection or the session table cannot be used.
+    /// to stage the truncation on and is refused as unsupported. An open for
+    /// writing without `O_TRUNC` of a file saved with more bytes than a
+    /// session may hold is refused with `EFBIG`. `EIO` means the file has no
+    /// projection or the session table cannot be used.
     fn open_file(&self, ino: Ino, flags: OpenFlags) -> Result<(FileHandle, FopenFlags), Errno> {
         let for_writing = flags.acc_mode() != OpenAccMode::O_RDONLY;
         let Some(sessions) = &self.staging else {
@@ -421,7 +423,7 @@ impl FuseAdapter {
         let session = if truncating {
             WriteSession::truncated(&projection)
         } else {
-            WriteSession::clean(projection)
+            WriteSession::clean(projection).map_err(|StageError::PastLimit| Errno::EFBIG)?
         };
         let handle = sessions.open(session).map_err(sessions_unavailable)?;
         Ok((FileHandle(handle), FopenFlags::FOPEN_DIRECT_IO))

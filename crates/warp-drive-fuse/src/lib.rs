@@ -56,6 +56,11 @@ pub enum MountAccess {
     /// The cost falls on every file of the mount: no `read()` is served from
     /// the page cache, and no open can be mapped shared.
     ///
+    /// It is not safe to work in. A truncation to nothing that one handle
+    /// stages ends, with `SIGBUS`, another process that then reads its
+    /// private mapping of the file, until something stats the path.
+    /// `docs/topics/fuse-method-surface/README.md` records the measurement.
+    ///
     /// This setting goes away when [`Self::Writable`] saves what it stages.
     ExperimentalStagingSavesNothing,
 }

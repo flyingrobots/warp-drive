@@ -127,7 +127,7 @@ An `open()` for writing of a content file is granted and gets a **write session*
 
 A session is **clean** until a `write()` or a truncation is staged on it, and **staged** from then on. A handle opened with `O_TRUNC` is staged from the start and holds no bytes. A truncation stages its handle whatever it changes, because whether the bytes differ is for the aperture to decide. A write of no bytes stages nothing. A refused change leaves the session exactly as it was, and clean if it was clean.
 
-A session holds at most 16 MiB, `SESSION_BYTE_LIMIT` in `crates/warp-drive-fuse/src/staging.rs`. All the sessions of a mount sit behind one lock. The calls on one session are therefore applied one at a time, and nothing that reads a session sees part of a write. The lock also makes calls on different sessions wait for each other, which costs nothing a fixture file can show and is something #41 has to look at before a call holds it across a proposal.
+A session holds at most 16 MiB, `SESSION_BYTE_LIMIT` in `crates/warp-drive-fuse/src/staging.rs`. A file saved with more than that gets no session: an open of it for writing is refused with `EFBIG` unless it carries `O_TRUNC`, which starts from nothing. The limit is checked on each write request the kernel sends, and the kernel splits a large `write()` into several. So a `write()` that crosses the limit can be a short write and not a refusal: the requests before the refused one stay staged, and the call returns their bytes. All the sessions of a mount sit behind one lock. The calls on one session are therefore applied one at a time, and nothing that reads a session sees part of a write. The lock also makes calls on different sessions wait for each other, which costs nothing a fixture file can show and is something #41 has to look at before a call holds it across a proposal.
 
 ### What each call is answered with on a mount with the capability
 
@@ -151,7 +151,7 @@ A session holds at most 16 MiB, `SESSION_BYTE_LIMIT` in `crates/warp-drive-fuse/
 | `fallocate` | `EOPNOTSUPP`, as on a writable mount |
 | `copy_file_range` | `EOPNOTSUPP` from the mount. The kernel then makes the copy with reads and writes, and the system call succeeds. See [below](#what-a-staged-handle-reads-that-it-did-not-stage) |
 | `mmap`, shared | `ENODEV`, from the kernel, for every open of every file |
-| `mmap`, private | The kernel grants it. The mapping holds the file's saved bytes, on any open |
+| `mmap`, private | The kernel grants it. The mapping holds the file's saved bytes, on any open, and no staged write shows in it. A staged truncation to nothing does reach it: see [What a staged truncation does to another process](#what-a-staged-truncation-does-to-another-process) |
 
 Every other call is answered as [the table for a writable mount](#what-each-call-is-answered-with) says. The counters in `/.warp/stats` go on counting each call the adapter is sent, staged or refused.
 
@@ -190,9 +190,21 @@ A staged handle reads back what it staged with `read()`. Two other ways of readi
 
 Neither shows one open the unsaved bytes of another, which is what the rule is for. Both let a program copy bytes out of its own handle that are not the ones it wrote, with no error. The bytes a `copy_file_range` writes are staged on the target's session like any other write.
 
+### What a staged truncation does to another process
+
+**A staged truncation to nothing ends another process that reads its private mapping of the file.** Measured on 2026-12-22 through a real mount, with a second process that mapped a file privately and read it. The first process then staged a truncation to nothing on its own open, by `ftruncate()` in one run and by opening with `O_TRUNC` in another. When the second process read its mapping again it was ended by `SIGBUS`. Nothing had been saved and the file it mapped was unchanged.
+
+This is the one place found where a staged change reaches another open. A `>` redirection in a shell opens with `O_TRUNC`, so it takes nothing unusual to do it.
+
+It lasts until something asks the mount for the length of the path. In a third run the first process made a `stat` of the path after the truncation, the mount answered with the saved length, and the second process then read the saved bytes through its mapping and ended normally.
+
+Two things did not harm the second process. A staged write left it the saved bytes. So did a staged truncation to ten bytes: the file is shorter than a page, the mapped page was still inside the file, and the mapping held every saved byte. That last result was not what was expected, which was a page zeroed past the tenth byte.
+
+What is not shown: every fixture file fits in one page, so nothing was measured for a longer file whose mapping has a page wholly past a staged length. Why the kernel does this was not established by any test here. The third rule replies a handle's own length to the call that names the handle, and that reply is the only place the mount told the kernel the file was empty.
+
 ### What the capability costs
 
-It falls on every file of the mount, read or written. No `read()` is served from the page cache. No open can be mapped shared, a reader's included, so a tool that maps a file to read it gets `ENODEV`. And every use of a regular file's name is a lookup, because `fuser` gives a name and its attributes one lifetime. A mount without the capability pays none of it.
+It falls on every file of the mount, read or written. No `read()` is served from the page cache. No open can be mapped shared, a reader's included, so a tool that maps a file to read it gets `ENODEV`. A tool that maps it privately can be ended by another process's unsaved truncation, as above. And every use of a regular file's name is a lookup, because `fuser` gives a name and its attributes one lifetime. A mount without the capability pays none of it.
 
 ### Every close of a staged handle fails
 
@@ -237,7 +249,7 @@ It ran on Linux 7.2.12 under OrbStack, as root and as an ordinary user, and then
 - Every test makes one call at a time. Nothing here shows what two opens see when their calls race.
 - The probe has run on two kernels, both recent. Nothing older has been tried. CI runs it on whatever kernel the hosted runner has, and a kernel that behaves differently fails the test for the row it differs on, if the row is asserted. The `fstat` row was not, and the two kernels differed on it. Other things the probe prints and does not assert may differ too.
 - The lock-owner observation is not a promise the FUSE interface makes. It is the one thing the fifth rule rests on.
-- What a staged truncation does to a mapping another open holds is unmeasured. A test cannot touch a page that was cut away without ending its own process.
+- The probe does not measure what a staged truncation does to a mapping another open holds, because a test cannot touch a page that was cut away without ending its own process. The staging mount's tests measure it with a second process: see [What a staged truncation does to another process](#what-a-staged-truncation-does-to-another-process).
 - The probe does not implement `fallocate` or `copy_file_range`. Both were first sent to a filesystem here by the staging mount's own tests, and [The staging capability](#the-staging-capability) records what came back.
 
 **How `mmap` is called.** `mmap` is an `unsafe` function in `libc`, `rustix` and `memmap2`, and this workspace forbids `unsafe`. The probe uses `vmap`, whose calls to map a file are safe functions. It is a test-only dependency, MIT licensed, and its last release was in March 2024.
@@ -267,14 +279,12 @@ of these were silent no-ops and that assumption was stale. None of them changes 
 - The staging mount has run on two kernels: Linux 7.2.12 under OrbStack, as root and as an ordinary user, and Linux 7.0.0-1024-azure in CI, as an ordinary user. They differ in what `fstat` tells a staged handle, and in nothing else the tests assert. A kernel that sends a `read()` call with no lock owner would make a staged handle read the saved bytes back, and the tests for a handle reading its own bytes would fail there.
 - On a kernel that sends `fstat` without the handle, a staged handle's `fstat` reports the saved length. See [What `fstat` tells a staged handle](#what-fstat-tells-a-staged-handle). Nothing was tried against it: no kernel option and no FUSE flag was looked for that makes such a kernel name the handle.
 - `sendfile` and `splice` from a staged handle are untested. `copy_file_range` from one copies the saved bytes, and those two may do the same.
-- What a staged truncation does to a private mapping another open holds is unmeasured, for the reason given under [What is not shown](#what-the-kernel-does-around-a-staged-write).
+- A staged truncation to nothing ends another process that reads its private mapping of the file, until something stats the path. See [What a staged truncation does to another process](#what-a-staged-truncation-does-to-another-process). Nothing was tried against it. It was measured on files shorter than a page, and on Linux 7.2.12 before CI ran it.
+- A `write()` that crosses the 16 MiB limit in more than one request is a short write, and the request that would have crossed is refused whole. On Linux 7.2.12 a 2 MiB write that started 1 MiB below the limit returned 1,048,560 bytes, which left sixteen bytes of room unused. The mount is not told where a system call ends.
+- The open of a file saved with more than 16 MiB is refused with `EFBIG`, and only the session's own refusal is tested, because no fixture file is that long.
+- A write is placed at the end of its session only when the request carries `O_APPEND`. A `pwritev2()` with `RWF_APPEND` on a handle opened without `O_APPEND` is untested, and it is not known whether its request says it is an append.
 - A session's 16 MiB limit is for each handle. Nothing limits how many handles a process opens, so nothing limits the memory a mount can be made to hold. [#46](https://github.com/flyingrobots/warp-drive/issues/46) moves staged bytes out of memory.
 - A writable directory says `0755` and then refuses every entry change. A tool that asks `access()` first is told it may create a file there. No real editor has been run against a writable mount, with or without the capability. An editor that saves by writing a new file and renaming it over the old one is refused at the `create`. The first task that runs one is the stale-save demo, [#11](https://github.com/flyingrobots/warp-drive/issues/11).
 - The write-path design's close rule submits a staged write at `flush`. A `flush` also arrives when a spawned child or a duplicated descriptor is closed, while the writer is still writing. On a staging mount each of those `flush` calls is answered `EIO` and the session is kept, which is tested for a duplicate. What a submission does with an early `flush` is #42. See "A `flush` is not the opener saying it is done" above.
 - The two macOS-only refusals have never run. They compile on macOS and no gate mounts there.
-- `opendir`'s no-validation behavior is only correct because the kernel
-  is assumed to call `opendir()` only against inodes it already resolved
-  via a prior `lookup()`. That assumption is unverified against a
-  malicious or buggy FUSE client bypassing normal lookup order — not a
-  concern for the read-only mount this describes today, but worth
-  re-examining if this mount's threat model ever changes.
+- `opendir`'s no-validation behavior is only correct because the kernel is assumed to call `opendir()` only against inodes it already resolved via a prior `lookup()`. That assumption is unverified against a malicious or buggy FUSE client bypassing normal lookup order — not a concern for the read-only mount this describes today, but worth re-examining if this mount's threat model ever changes.

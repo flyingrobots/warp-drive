@@ -28,8 +28,12 @@ use echo_file_aperture::{FileBasisToken, FileContentProjection, FileSiteId};
 
 /// The most bytes one write session holds: 16 MiB.
 ///
-/// A `write()` or a truncation that would pass it is refused and stages
-/// nothing. `docs/topics/fuse-method-surface/README.md` documents the number.
+/// A write request or a truncation that would pass it is refused and stages
+/// nothing, and a file saved with more bytes than this gets no session
+/// unless its `open()` truncates it. The kernel splits a large `write()`
+/// into several requests, so a `write()` that crosses the limit can be a
+/// short write: the requests before the refused one stay staged.
+/// `docs/topics/fuse-method-surface/README.md` documents the number.
 pub(crate) const SESSION_BYTE_LIMIT: u64 = 16 * 1024 * 1024;
 
 /// The first file handle a session is given. Zero is the handle of every
@@ -67,13 +71,24 @@ pub(crate) struct WriteSession {
 impl WriteSession {
     /// The session of an `open()` that read `projection`. It holds the
     /// projection's bytes, and nothing is staged on it.
-    pub(crate) fn clean(projection: FileContentProjection) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StageError::PastLimit`] when the file is saved with more
+    /// than [`SESSION_BYTE_LIMIT`] bytes, so that no session ever holds more
+    /// than the limit. Such a file can still be opened with `O_TRUNC`, which
+    /// starts from [`Self::truncated`].
+    pub(crate) fn clean(projection: FileContentProjection) -> Result<Self, StageError> {
+        let length = u64::try_from(projection.bytes.len()).map_err(|_| StageError::PastLimit)?;
+        if length > SESSION_BYTE_LIMIT {
+            return Err(StageError::PastLimit);
+        }
+        Ok(Self {
             site: projection.site_id,
             basis: projection.basis,
             bytes: projection.bytes,
             staged: false,
-        }
+        })
     }
 
     /// The session of an `open()` with `O_TRUNC` that read `projection`. It
@@ -287,7 +302,7 @@ mod tests {
 
     /// A clean session over a file that holds `bytes`.
     fn clean(bytes: &[u8]) -> Option<WriteSession> {
-        projection_of(bytes).map(WriteSession::clean)
+        projection_of(bytes).and_then(|projection| WriteSession::clean(projection).ok())
     }
 
     /// What `session` holds and whether it is staged, to compare a session
@@ -304,12 +319,44 @@ mod tests {
         let (site, basis) = (projection.site_id, projection.basis);
 
         let session = WriteSession::clean(projection);
+        assert!(session.is_ok());
+        let Ok(session) = session else { return };
 
         assert_eq!(session.bytes(), b"saved bytes");
         assert_eq!(session.byte_len(), 11);
         assert!(!session.is_staged());
         assert_eq!(session.site(), site);
         assert_eq!(session.basis(), basis);
+    }
+
+    /// A file saved exactly as long as the limit gets a clean session that
+    /// holds all of it.
+    #[test]
+    fn a_file_saved_exactly_at_the_limit_gets_a_clean_session() {
+        let projection = projection_of(&vec![b'x'; LIMIT]);
+        assert!(projection.is_some());
+        let Some(projection) = projection else { return };
+
+        let held = WriteSession::clean(projection).map(|session| session.byte_len());
+
+        assert_eq!(held, Ok(SESSION_BYTE_LIMIT));
+    }
+
+    /// A file saved longer than the limit gets no clean session, so no
+    /// session ever holds more than the limit. Without this, a write inside
+    /// such a file and a truncation that shortened it would both be refused
+    /// as past a limit the session had already passed. Opened with a
+    /// truncation the session holds nothing, and that is allowed.
+    #[test]
+    fn a_file_saved_longer_than_the_limit_gets_no_clean_session() {
+        let projection = projection_of(&vec![b'x'; LIMIT + 1]);
+        assert!(projection.is_some());
+        let Some(projection) = projection else { return };
+
+        assert_eq!(WriteSession::truncated(&projection).byte_len(), 0);
+        let refused = WriteSession::clean(projection).err();
+
+        assert_eq!(refused, Some(StageError::PastLimit));
     }
 
     /// A handle opened with `O_TRUNC` is staged from the start. Without that

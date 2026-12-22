@@ -29,10 +29,13 @@
 
 mod support;
 
+use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 use support::{MountGuard, MountOutcome};
 use vmap::{Map, MapMut};
@@ -544,6 +547,246 @@ fn a_private_mapping_of_any_open_holds_the_saved_bytes() -> Result<(), String> {
     Ok(())
 }
 
+/// The environment variable that tells the second process which file to map.
+const MAPPED_FILE: &str = "WARP_DRIVE_TEST_MAPPED_FILE";
+
+/// What the second process prints before what its mapping held at first.
+const MAPPED: &str = "SECOND PROCESS MAPPED ";
+
+/// What the second process prints before what its mapping held afterwards.
+const READ_AGAIN: &str = "SECOND PROCESS READ AGAIN ";
+
+/// The name of the test that is the second process.
+const SECOND_PROCESS: &str = "the_second_process_maps_a_file_and_reads_it_twice";
+
+/// Not a test of its own. It is the second process of the three tests below,
+/// which start this test binary again to run it, with the file to map in
+/// `MAPPED_FILE`. It maps the file privately, reads the mapping and prints
+/// it, waits for a line on its input, and reads and prints the mapping
+/// again. Started any other way it does nothing.
+///
+/// It is a process of its own because reading a mapping past the end of its
+/// file ends the process that reads it.
+#[test]
+#[ignore = "the second process of the mapping tests, which start it themselves"]
+fn the_second_process_maps_a_file_and_reads_it_twice() -> Result<(), String> {
+    let Some(path) = env::var_os(MAPPED_FILE) else {
+        return Ok(());
+    };
+    let file = File::open(path).map_err(|e| format!("open for reading failed: {e}"))?;
+    let mapping = map_privately(&file)?;
+    println!("{MAPPED}{}", mapping.escape_ascii());
+    let mut word = String::new();
+    io::stdin()
+        .read_line(&mut word)
+        .map_err(|e| format!("no word from the first process: {e}"))?;
+    println!("{READ_AGAIN}{}", mapping.escape_ascii());
+    Ok(())
+}
+
+/// What became of a second process that had the file mapped while the first
+/// staged a change.
+#[derive(Debug, PartialEq, Eq)]
+struct SecondProcess {
+    /// What its mapping held before the change, as it printed it.
+    first: String,
+    /// What its mapping held after the change, if it lived to print it.
+    again: Option<String>,
+    /// The signal that ended it, if one did.
+    signal: Option<i32>,
+}
+
+/// `bytes` as the second process prints them.
+fn printed(bytes: &[u8]) -> String {
+    bytes.escape_ascii().to_string()
+}
+
+/// What follows `marker` on the first line of `lines` that has it, or `None`
+/// if the lines ended first.
+fn said_after(
+    lines: &mut impl Iterator<Item = io::Result<String>>,
+    marker: &str,
+) -> Result<Option<String>, String> {
+    for line in lines {
+        let line = line.map_err(|e| format!("reading the second process failed: {e}"))?;
+        if let Some((_, rest)) = line.split_once(marker) {
+            return Ok(Some(rest.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+/// Start a second process that maps `README` privately and reads its
+/// mapping, stage `change` through an open of this process, and report what
+/// the second process read when it read its mapping again.
+fn second_process_beside(
+    guard: &MountGuard,
+    change: impl FnOnce(&File) -> Result<(), String>,
+) -> Result<SecondProcess, String> {
+    let writer = open_to_write(guard, README)?;
+    let this_binary = env::current_exe().map_err(|e| format!("no path to this binary: {e}"))?;
+    let mut child = Command::new(this_binary)
+        .args(["--exact", SECOND_PROCESS, "--ignored", "--nocapture"])
+        .env(MAPPED_FILE, path_of(guard, README))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("the second process did not start: {e}"))?;
+    let output = child
+        .stdout
+        .take()
+        .ok_or("the second process has no output")?;
+    let mut lines = BufReader::new(output).lines();
+    let first = said_after(&mut lines, MAPPED)?.ok_or("the second process mapped nothing")?;
+
+    change(&writer)?;
+
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or("the second process has no input")?;
+    input
+        .write_all(b"read again\n")
+        .map_err(|e| format!("the second process could not be told to read again: {e}"))?;
+    drop(input);
+    let again = said_after(&mut lines, READ_AGAIN)?;
+    let status = child
+        .wait()
+        .map_err(|e| format!("the second process could not be waited for: {e}"))?;
+    let second = SecondProcess {
+        first,
+        again,
+        signal: status.signal(),
+    };
+    println!("SECOND PROCESS: {second:?}");
+    Ok(second)
+}
+
+/// The two-process arrangement itself changes nothing: while the first
+/// process stages a write, a second process that has the file mapped reads
+/// the saved bytes before and after, and ends normally.
+#[test]
+fn a_staged_write_leaves_another_process_its_mapping_of_the_saved_bytes() -> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let saved = saved(README)?;
+
+    let second = second_process_beside(&guard, |writer| write_at(writer, b"STAGED", 0))?;
+
+    assert_eq!(second, left_the_saved_bytes(&saved));
+    Ok(())
+}
+
+/// Stage a truncation of `README` to nothing through `writer`.
+fn truncate_to_nothing(writer: &File) -> Result<(), String> {
+    writer
+        .set_len(0)
+        .map_err(|e| format!("ftruncate to nothing failed: {e}"))
+}
+
+/// A second process that was ended by `SIGBUS` when it read its mapping
+/// again, having first read `saved` through it.
+fn ended_by_sigbus(saved: &[u8]) -> SecondProcess {
+    SecondProcess {
+        first: printed(saved),
+        again: None,
+        signal: Some(libc::SIGBUS),
+    }
+}
+
+/// A second process that read `saved` through its mapping both times and
+/// ended normally.
+fn left_the_saved_bytes(saved: &[u8]) -> SecondProcess {
+    SecondProcess {
+        first: printed(saved),
+        again: Some(printed(saved)),
+        signal: None,
+    }
+}
+
+/// A staged truncation is not kept from another process's mapping. When one
+/// open stages a truncation to nothing, with `ftruncate()` or by opening
+/// with `O_TRUNC`, a second process that then reads its private mapping of
+/// the file is ended by `SIGBUS`. Nothing was saved, and the file it mapped
+/// is unchanged.
+///
+/// The mount replies the truncating handle's own length to the call that
+/// names that handle, which is what keeps one open's length from another's
+/// `read()`. Nothing in that reply says which mappings it is for.
+#[test]
+fn a_staged_truncation_to_nothing_ends_another_process_that_reads_its_mapping() -> Result<(), String>
+{
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let saved = saved(README)?;
+
+    let beside_ftruncate = second_process_beside(&guard, truncate_to_nothing)?;
+    let beside_o_trunc = second_process_beside(&guard, |_| {
+        OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path_of(&guard, README))
+            .map(drop)
+            .map_err(|e| format!("open with O_TRUNC failed: {e}"))
+    })?;
+
+    assert_eq!(beside_ftruncate, ended_by_sigbus(&saved));
+    assert_eq!(beside_o_trunc, ended_by_sigbus(&saved));
+    Ok(())
+}
+
+/// The harm lasts until something asks the mount for the length of the path
+/// again. After the same staged truncation to nothing, a `stat` of the path
+/// is answered with the saved length, and the second process then reads the
+/// saved bytes through its mapping and ends normally.
+#[test]
+fn a_stat_of_the_path_after_a_staged_truncation_gives_another_process_its_mapping_back()
+-> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let saved = saved(README)?;
+
+    let second = second_process_beside(&guard, |writer| {
+        truncate_to_nothing(writer)?;
+        fs::metadata(path_of(&guard, README))
+            .map(drop)
+            .map_err(|e| format!("stat of the path failed: {e}"))
+    })?;
+
+    assert_eq!(second, left_the_saved_bytes(&saved));
+    Ok(())
+}
+
+/// A staged truncation that leaves the mapped page inside the file does not
+/// show in another process's mapping. The file is shorter than a page, and
+/// after one open stages a truncation to ten bytes a second process still
+/// reads every saved byte through its mapping. Before this ran, the page was
+/// expected to come back zeroed past the tenth byte, and it did not.
+///
+/// Every fixture file fits in one page, so nothing here shows what a mapping
+/// of a longer file holds in a page that lies wholly past a staged length.
+#[test]
+fn a_staged_truncation_inside_a_mapped_page_leaves_another_process_the_saved_bytes()
+-> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let saved = saved(README)?;
+
+    let second = second_process_beside(&guard, |writer| {
+        writer
+            .set_len(10)
+            .map_err(|e| format!("ftruncate to a shorter length failed: {e}"))
+    })?;
+
+    assert_eq!(second, left_the_saved_bytes(&saved));
+    Ok(())
+}
+
 /// The kernel refuses a shared mapping of any open on a mount with the
 /// capability, because every open there uses direct I/O: a writable mapping
 /// of a write handle, and a read-only one of a second open.
@@ -820,6 +1063,38 @@ fn a_write_that_ends_exactly_at_the_limit_is_staged() -> Result<(), String> {
     assert_eq!((read, last), (2, [0, b'x']));
     assert_eq!(refused_with(one_more)?, libc::EFBIG);
     assert_eq!(end_of(&writer)?, SESSION_BYTE_LIMIT);
+    Ok(())
+}
+
+/// The limit is applied to each write request, and the kernel splits a large
+/// `write()` into several. One `write()` of two mebibytes that starts one
+/// mebibyte below the limit is therefore a short write and not a refusal.
+/// The requests that end at or below the limit are staged, the call returns
+/// how many bytes those were, and the handle is staged although the call
+/// crossed the limit. The mount is never told where a system call ends, so
+/// it cannot refuse the whole call.
+#[test]
+fn a_large_write_across_the_limit_is_a_short_write_that_stays_staged() -> Result<(), String> {
+    const MEBIBYTE: u64 = 1024 * 1024;
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let writer = open_to_write(&guard, README)?;
+    let start = SESSION_BYTE_LIMIT - MEBIBYTE;
+    let two_mebibytes = vec![b'x'; 2 * 1024 * 1024];
+
+    let written = writer.write_at(&two_mebibytes, start);
+
+    println!("LARGE WRITE of 2 MiB starting 1 MiB below the limit returned {written:?}");
+    let written = as_u64(written.map_err(|e| format!("the large write failed: {e}"))?)?;
+    assert!(0 < written && written <= MEBIBYTE);
+    assert_eq!(end_of(&writer)?, start + written);
+    let mut around_the_start = [b'?'; 2];
+    let read = writer
+        .read_at(&mut around_the_start, start - 1)
+        .map_err(|e| format!("read at the start of the write failed: {e}"))?;
+    assert_eq!((read, around_the_start), (2, [0, b'x']));
+    assert_eq!(refused_with(writer.sync_all())?, libc::EIO);
     Ok(())
 }
 
