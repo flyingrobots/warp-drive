@@ -173,15 +173,15 @@ Recommendation: a record carries the wall-clock time the mount kept it, labelled
 
 ## Findings that need work
 
-Each of these needs an issue. Filing a new issue waits for the owner to approve its text, so none is filed yet and none is linked.
+None of these needs a new issue. Each is a decision for the owner or belongs to an issue that exists.
 
-| Finding | Kind |
+| Finding | Where it goes |
 | --- | --- |
-| The rule at the space bound, and how a kept proposal is released | Decision |
-| A port for kept proposals in `warp-drive-core`, with an in-memory adapter | Feature |
-| A real-mount test of a directory whose entries appear while the mount runs | Investigation, needed only for Shape A |
-| A state directory for the mount, shared by the Echo log and a durable store of kept proposals | Feature, with [#30](https://github.com/flyingrobots/warp-drive/issues/30) |
-| Echo: return an invocation's replacement bytes through a typed call | Feature in Echo, only if the mount leans on Echo's log |
+| The rule at the space bound, how a kept proposal is released, which shape exposes it, and whether it carries a time | Decisions for the owner, asked on 2026-12-22. The bound test in [#46](https://github.com/flyingrobots/warp-drive/issues/46) waits on the first. |
+| A port for kept proposals in `warp-drive-core`, with an in-memory adapter | [#46](https://github.com/flyingrobots/warp-drive/issues/46), whose scope already names the port |
+| A real-mount test of a directory whose entries appear while the mount runs | Needed only for Shape A. It belongs with the changing tree, in [#22](https://github.com/flyingrobots/warp-drive/issues/22). |
+| A state directory for the mount, shared by the Echo log and a durable store of kept proposals | [#30](https://github.com/flyingrobots/warp-drive/issues/30) |
+| Echo: return an invocation's replacement bytes through a typed call | Not asked for. The mount would need it only if it leaned on Echo's log, and [Durability](#durability) says why it should not. |
 
 ## Not checked
 
