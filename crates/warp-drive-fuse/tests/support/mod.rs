@@ -43,6 +43,13 @@ const UNMOUNT_ATTEMPTS: usize = 20;
 /// How long a guard waits between unmount attempts.
 const UNMOUNT_RETRY_DELAY: Duration = Duration::from_millis(50);
 
+/// How long a guard waits for a mount's process to exit after its unmount
+/// succeeded, before it kills the process and fails the test.
+const EXIT_AFTER_UNMOUNT_LIMIT: Duration = Duration::from_secs(10);
+
+/// How often a guard asks whether a mount's process has exited.
+const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
 /// Why a mount attempt did not produce a live mount.
 #[derive(Debug)]
 pub(crate) enum MountAttemptError {
@@ -218,13 +225,65 @@ impl Drop for MountGuard {
         if !unmounted {
             // Every unmount attempt failed. The child may still be blocked
             // inside fuser::mount2() waiting for the kernel to report an
-            // unmount that never happened — an unconditional wait() below
-            // could then hang forever. Kill it directly rather than trust
-            // that unmounting worked.
+            // unmount that never happened. Kill it directly rather than
+            // trust that unmounting worked.
             let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir(&self.mount_point);
+            return;
         }
-        let _ = self.child.wait();
+
+        // A successful unmount does not prove the process will exit. On
+        // 2026-12-21 ten mounts were unmounted and their processes stayed
+        // blocked reading `/dev/fuse`, and an unconditional wait() here held
+        // the test run for hours. So the wait has a limit, and a process
+        // that outlives it is killed and reported.
+        let pid = self.child.id();
+        let reaped = reap_within(&mut self.child, EXIT_AFTER_UNMOUNT_LIMIT);
         let _ = std::fs::remove_dir(&self.mount_point);
+        if reaped == Reaped::Killed {
+            let report = format!(
+                "the mount at {} was unmounted, but its process {pid} had not exited after \
+                 {EXIT_AFTER_UNMOUNT_LIMIT:?} and was killed",
+                self.mount_point.display()
+            );
+            // A second panic while a test is already unwinding aborts the
+            // whole test binary, so there the report is only printed.
+            if std::thread::panicking() {
+                println!("{report}");
+            } else {
+                assert_eq!(reaped, Reaped::Exited, "{report}");
+            }
+        }
+    }
+}
+
+/// How a mount's process ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Reaped {
+    /// It exited by itself within the limit.
+    Exited,
+    /// It was still running at the limit, or could not be asked, and was
+    /// killed.
+    Killed,
+}
+
+/// Wait up to `limit` for `child` to exit. A child that is still running
+/// then is killed. Either way the child has been reaped on return.
+fn reap_within(child: &mut Child, limit: Duration) -> Reaped {
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Reaped::Exited,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(EXIT_POLL_INTERVAL);
+            }
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Reaped::Killed;
+            }
+        }
     }
 }
 
@@ -246,9 +305,40 @@ fn succeeds_within(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
 
-    use super::succeeds_within;
+    use super::{Reaped, reap_within, succeeds_within};
+
+    #[test]
+    fn a_process_that_exits_within_the_limit_is_reaped_and_not_killed() -> std::io::Result<()> {
+        let mut child = Command::new("true").spawn()?;
+
+        let reaped = reap_within(&mut child, Duration::from_secs(10));
+
+        assert_eq!(reaped, Reaped::Exited);
+        assert!(child.try_wait()?.is_some_and(|status| status.success()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_process_that_outlives_the_limit_is_killed_and_the_wait_ends() -> std::io::Result<()> {
+        let mut child = Command::new("sleep").arg("600").spawn()?;
+        let started = Instant::now();
+
+        let reaped = reap_within(&mut child, Duration::from_millis(200));
+
+        assert_eq!(reaped, Reaped::Killed);
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the wait is bounded by the limit, not by the process"
+        );
+        assert!(
+            child.try_wait()?.is_some_and(|status| !status.success()),
+            "the killed process was reaped"
+        );
+        Ok(())
+    }
 
     #[test]
     fn an_attempt_that_succeeds_later_is_retried_until_it_does() {

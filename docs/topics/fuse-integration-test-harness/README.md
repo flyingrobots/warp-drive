@@ -32,9 +32,8 @@ mount lifecycle helper:
   returns once it appears (or times out at 5s).
 - `mount_args` are passed to the binary after `--gate` and `--mount`. `&[]` is the read-only mount, and `&["--writable"]` turns the write path on.
 - Each mount gets its own directory, named from the process ID and a per-process sequence number. Tests in one binary run on parallel threads of one process, so two of them can mount the same gate at once.
-- `Drop` unmounts (`fusermount3 -u`, falling back to `fusermount -u`), trying up to twenty times 50 ms apart. It kills
-  the child if every attempt failed (so a stuck child can't make
-  `wait()` hang forever), reaps it, and removes the temp directory.
+- `Drop` unmounts (`fusermount3 -u`, falling back to `fusermount -u`), trying up to twenty times 50 ms apart. If every attempt failed it kills the child, reaps it, and removes the temp directory.
+- After a successful unmount, `Drop` waits up to ten seconds for the child to exit and removes the temp directory. A child still running at the limit is killed and the test fails, naming the mount point and the process. If the test is already panicking the report is only printed, because a second panic would abort the whole test binary. See [why the wait has a limit](#why-the-wait-for-the-process-has-a-limit).
 - `guard.path()` gives the live mount point for opening files under it.
 
 Two test files use it:
@@ -49,6 +48,22 @@ The kernel can answer an unmount "Device or resource busy" for a moment after a 
 The likeliest cause is that another test thread spawned a process while the file was open. The child gets a copy of every descriptor its parent holds and keeps each until it reaches `exec`, and a mount with an open file is busy. That the copies exist is shown: `a_spawned_process_sends_a_flush_for_a_file_its_parent_still_holds_open` in `write_refusals.rs` asserts the `flush` the child's copy produces. That a copy was what kept that one mount busy was not observed. The busy unmount has not come back in 40 further runs of the suite. Without the retry, a mount that stayed busy through both commands would have had its process killed and its mount point left behind.
 
 The same copies are why no test asserts an exact `flush_count`. See the [method surface test plan](../fuse-method-surface/test-plan.md), FUSEM-19.
+
+### Why the wait for the process has a limit
+
+A successful unmount does not prove the mount's process will exit. A run of the suite repeated sixty times in the acceptance image, started on 2026-12-21 under OrbStack on macOS, stopped in its third repeat and stayed stopped for hours. `Drop` then waited for the child with no limit.
+
+What was observed in that container:
+
+- the test binary had ten threads waiting on ten mount processes;
+- each process had a thread blocked reading `/dev/fuse`;
+- `/proc/mounts` listed none of the ten mounts, so every `fusermount3 -u` had succeeded;
+- the kernel's FUSE control filesystem still listed the ten connections;
+- no process examined in the Docker virtual machine had any of the ten mounts in its mount table.
+
+A mount process exits when the kernel ends its connection, and the kernel had not ended these. What kept them alive is not established. One hypothesis is that OrbStack's view of a container's filesystem from the Mac copies the container's mounts when the view is built, and holds them after the container unmounts. Two things fit it. From the Mac, one of those mount points answered "Permission denied" where the container saw an empty directory. And in a later probe, a view built while a FUSE mount was live still answered "Permission denied" at the mount point after the unmount, where a view built before the mount showed a plain directory. Whether a process exits once such a copy is gone was not measured.
+
+It has not been seen on a GitHub runner. The limit is there so that the next time it happens, wherever it happens, a test fails in ten seconds and says which mount, in place of a run that never ends. The CI jobs have a time limit of their own for the same reason.
 
 ## The `Unavailable` / `Failed` distinction
 
@@ -115,6 +130,7 @@ The two harnesses serve different needs; neither replaces the other.
   counter and for checking that nothing changed. They move here when a
   third test file needs them.
 - The cause of the one busy unmount is a hypothesis with its mechanism shown and the event itself not reproduced. The retry is what guards against it.
+- What kept ten unmounted mounts' processes alive on 2026-12-21 is a hypothesis, and the event has not been reproduced. The limit on the wait is what guards against it. No test makes a real mount's process outlive its unmount, so the branch of `Drop` that fails the test is covered only through the helper it calls.
 - Tests in one binary share one process, so any test's spawn copies every other test's open descriptors for a moment. A test must not assert an exact count of a call the kernel sends once for each copy of a descriptor, which today means `flush`.
 - `MountGuard` only knows how to mount the in-memory (`warp-drive-fuse`)
   binary. Nothing here covers the Echo-backed (`warp-drive-fuse-echo`)
