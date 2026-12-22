@@ -7,7 +7,9 @@
 **Established by:** [`docs/gates/G0.md`](../../gates/G0.md) (rlib embedding), [`docs/gates/G2a.md`](../../gates/G2a.md) (coordinate metadata), [`docs/gates/G2b.md`](../../gates/G2b.md) (projected file bytes), and [`docs/gates/G3.md`](../../gates/G3.md) (observation accounting). Those records are frozen at the Echo commit each one validated; this page tracks the Echo commit the seam is validated against now.
 **Test plan:** [`test-plan.md`](test-plan.md).
 
-The seam is the whole of what WARP DRIVE asks of Echo: two crates, six calls, and one build arrangement. Everything a mount shows under the `echo-rlib` runtime comes through it. It is read-only. No write reaches Echo through this seam today.
+The seam is the whole of what WARP DRIVE asks of Echo: two crates, six calls, and one build arrangement. It is read-only. No write reaches Echo through this seam today.
+
+Most of an `echo-rlib` mount does not come through it. The backend keeps the G1 fixture tree, so `README.md`, `package.json`, `src/`, `empty/`, and `links/` are the same hardcoded fixture bytes the in-memory runtime serves. Three files carry Echo data: `/.warp/coordinate` and `/.warp/runtime` hold coordinate metadata from a head observation, and `/echo/head.json` holds bytes Echo projected. `/.warp/stats` is synthesized by the FUSE adapter; only its two `runtime_observe_*` counters come from the backend.
 
 ## Currently validated against
 
