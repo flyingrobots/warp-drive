@@ -28,6 +28,7 @@ use echo_file_aperture::{
 };
 use warp_drive_core::{ContentFile, FixtureTree, Ino};
 
+use crate::receipt::{Attempt, Unanswered};
 use crate::staging::Propose;
 
 /// Prefix of the platform identity the mount assigns a content file.
@@ -92,14 +93,19 @@ fn causal_site(index: u64) -> CausalSiteId {
 impl Propose for ContentSites {
     fn propose(
         &self,
+        _attempt: Attempt,
         proposal: FileContentProposal,
-    ) -> Result<FileContentIntentReceipt, FileProposalError> {
+    ) -> Result<FileContentIntentReceipt, Unanswered> {
         self.aperture
             .lock()
-            .map_err(|_| FileProposalError::InfrastructureFailure {
-                detail: ProjectionError::Poisoned.to_string(),
+            .map_err(|_| Unanswered {
+                error: FileProposalError::InfrastructureFailure {
+                    detail: ProjectionError::Poisoned.to_string(),
+                },
+                sent: false,
             })?
             .propose_content(proposal)
+            .map_err(|error| Unanswered { error, sent: true })
     }
 }
 

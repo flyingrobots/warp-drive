@@ -25,6 +25,7 @@ mod adapter;
 mod locks;
 mod nodes;
 mod operations;
+mod receipt;
 mod sites;
 mod staging;
 mod stats;

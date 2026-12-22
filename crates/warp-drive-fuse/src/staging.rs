@@ -36,6 +36,7 @@ use echo_file_aperture::{
 };
 
 use crate::operations::OperationIds;
+use crate::receipt::{Attempt, Unanswered};
 
 /// The most bytes one write session holds: 16 MiB.
 ///
@@ -102,7 +103,7 @@ pub(crate) enum SaveError {
 /// Where a session sends a proposal: Echo's file aperture, or a stand-in
 /// that a test controls.
 pub(crate) trait Propose {
-    /// Ask for a decision on `proposal`.
+    /// Ask for a decision on `proposal`, which is `attempt` at its operation.
     ///
     /// # Errors
     ///
@@ -110,8 +111,9 @@ pub(crate) trait Propose {
     /// decision, and arrives in the receipt.
     fn propose(
         &self,
+        attempt: Attempt,
         proposal: FileContentProposal,
-    ) -> Result<FileContentIntentReceipt, FileProposalError>;
+    ) -> Result<FileContentIntentReceipt, Unanswered>;
 }
 
 /// How far what a session holds is from being saved.
@@ -335,7 +337,7 @@ impl WriteSession {
         match self.state {
             State::Staged => {
                 let operation = ids.issue().ok_or(SaveError::Undecided)?;
-                let decision = self.submit(operation, aperture)?;
+                let decision = self.submit(operation, Attempt::First, aperture)?;
                 match decision {
                     FileContentDecision::Committed { projection }
                     | FileContentDecision::Unchanged { projection } => self.settle(projection),
@@ -348,7 +350,7 @@ impl WriteSession {
                 }
             }
             State::Uncertain(operation) => {
-                let decision = self.submit(operation, aperture)?;
+                let decision = self.submit(operation, Attempt::Retry, aperture)?;
                 match decision {
                     FileContentDecision::Committed { projection }
                     | FileContentDecision::Unchanged { projection } => self.settle(projection),
@@ -377,6 +379,7 @@ impl WriteSession {
     fn submit(
         &mut self,
         operation: FileOperationId,
+        attempt: Attempt,
         aperture: &impl Propose,
     ) -> Result<FileContentDecision, SaveError> {
         self.state = State::Uncertain(operation);
@@ -387,11 +390,14 @@ impl WriteSession {
             self.basis(),
             self.bytes.clone(),
         )
-        .map_err(FileProposalError::MalformedRequest)
-        .and_then(|proposal| aperture.propose(proposal))
+        .map_err(|error| Unanswered {
+            error: FileProposalError::MalformedRequest(error),
+            sent: false,
+        })
+        .and_then(|proposal| aperture.propose(attempt, proposal))
         .map(|receipt| receipt.decision)
-        .map_err(|error| {
-            tracing::error!(%operation, %error, "a proposal got no decision");
+        .map_err(|Unanswered { error, sent }| {
+            tracing::error!(%operation, %error, sent, "a proposal got no decision");
             SaveError::Undecided
         })
     }

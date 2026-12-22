@@ -126,4 +126,4 @@ jobs:
       # Cargo.toml, and `cargo test -p xtask` fails when the two differ.
       # Moving it is a deliberate change: see
       # docs/topics/echo-observation-seam/README.md.
-      echo_ref: 94e49c8c5b4cd4f4ec89748a3a6f5cff21445f03
+      echo_ref: c9e54e578189cf8419bfcf826c56ae3358624735
