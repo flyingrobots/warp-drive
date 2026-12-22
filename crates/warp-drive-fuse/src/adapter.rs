@@ -33,6 +33,13 @@
 //! `EIO`, and `release` discards what it held. Every other mount, and every
 //! handle with no session, answers as the paragraph above says.
 //!
+//! On that mount the kernel knows a regular file by a different node number
+//! each time it is looked up (see [`Nodes`]), so that one open's unsaved
+//! length is not another's. The callbacks turn the number back into the
+//! file's inode first, and everything below them works on the file. Advisory
+//! locks are kept for the file here (see [`Locks`]), because the kernel would
+//! keep them for the node.
+//!
 //! **Layer:** platform (FUSE glue; depends on `warp-drive-core` and, through
 //! [`ContentSites`], on Echo's `echo-file-aperture` contract).
 
@@ -47,11 +54,13 @@ use echo_file_aperture::{FileApertureError, FileContentProjection};
 use fuser::{
     BsdFileFlags, CopyFileRangeFlags, Errno, FileAttr, FileHandle, FileType, FopenFlags,
     Generation, INodeNo, InitFlags, KernelConfig, LockOwner, OpenAccMode, OpenFlags, RenameFlags,
-    ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen,
-    ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
+    ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyLock,
+    ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 use warp_drive_core::{FixtureTree, Ino, NodeContent, NodeKind, VirtualNode, WARP_STATS_INO};
 
+use crate::locks::{HeldLock, LockKind, Locks};
+use crate::nodes::{Nodes, OpenRefusal};
 use crate::sites::ContentSites;
 use crate::staging::{Placement, Sessions, StageError, Unavailable, WriteSession};
 use crate::stats::{MountStats, WriteCall};
@@ -181,9 +190,19 @@ pub(crate) struct FuseAdapter {
     stats: MountStats,
     sites: ContentSites,
     presentation: Presentation,
-    /// The write sessions of a mount started with the staging capability,
-    /// and `None` on every other mount.
-    staging: Option<Sessions>,
+    /// What a mount started with the staging capability keeps, and `None` on
+    /// every other mount.
+    staging: Option<Staging>,
+}
+
+/// What a mount with the staging capability keeps.
+struct Staging {
+    /// What each `open()` for writing holds.
+    sessions: Sessions,
+    /// Which file each node number the kernel was given is for.
+    nodes: Nodes,
+    /// The advisory locks held on each file.
+    locks: Locks,
 }
 
 impl FuseAdapter {
@@ -221,7 +240,11 @@ impl FuseAdapter {
     /// `open()` for writing is granted, and writes and truncations are
     /// staged on a write session for that `open()`. Nothing is saved.
     pub(crate) fn staging(mut self) -> Self {
-        self.staging = Some(Sessions::new());
+        self.staging = Some(Staging {
+            sessions: Sessions::new(),
+            nodes: Nodes::new(),
+            locks: Locks::new(),
+        });
         self
     }
 
@@ -369,11 +392,12 @@ impl FuseAdapter {
         handle: FileHandle,
         apply: impl FnOnce(&mut WriteSession) -> R,
     ) -> Result<Option<R>, Errno> {
-        let Some(sessions) = &self.staging else {
+        let Some(staging) = &self.staging else {
             return Ok(None);
         };
         let site = self.sites.site(ino);
-        sessions
+        staging
+            .sessions
             .with(handle.0, |session| {
                 (Some(session.site()) == site).then(|| apply(session))
             })
@@ -402,14 +426,14 @@ impl FuseAdapter {
     /// projection or the session table cannot be used.
     fn open_file(&self, ino: Ino, flags: OpenFlags) -> Result<(FileHandle, FopenFlags), Errno> {
         let for_writing = flags.acc_mode() != OpenAccMode::O_RDONLY;
-        let Some(sessions) = &self.staging else {
+        let Some(Staging { sessions, .. }) = &self.staging else {
             if for_writing {
                 return Err(Errno::EROFS);
             }
             let is_live_stats = self.live_stats_node(ino).is_some();
             return Ok((NO_SESSION, open_reply_flags(is_live_stats)));
         };
-        let truncating = flags.0 & libc::O_TRUNC != 0;
+        let truncating = truncates(flags);
         if !for_writing {
             return if truncating {
                 Err(UNSUPPORTED)
@@ -589,8 +613,9 @@ impl FuseAdapter {
     /// What the session staged is discarded with it. Nothing keeps bytes past
     /// `release` yet.
     fn release_session(&self, ino: Ino, handle: FileHandle) -> Option<WriteSession> {
-        let sessions = self.staging.as_ref()?;
-        let session = sessions
+        let staging = self.staging.as_ref()?;
+        let session = staging
+            .sessions
             .close(handle.0)
             .map_err(sessions_unavailable)
             .ok()??;
@@ -605,6 +630,334 @@ impl FuseAdapter {
         }
         Some(session)
     }
+}
+
+/// What the adapter does with the node number the kernel names a file by.
+///
+/// On a mount without the staging capability a node number is the file's
+/// inode number, and each of these gives the answer the mount gave before.
+impl FuseAdapter {
+    /// The inode of the file the kernel knows by `number`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EIO` when the node table cannot be used.
+    fn file_of(&self, number: INodeNo) -> Result<Ino, Errno> {
+        let named = match &self.staging {
+            Some(staging) => staging.nodes.file(number.0).map_err(table_unavailable)?,
+            None => None,
+        };
+        Ok(named.unwrap_or(Ino(number.0)))
+    }
+
+    /// The attributes `lookup` replies for `node`, given as `attr`. With the
+    /// staging capability a regular file gets a node number of its own for
+    /// this lookup. Everything else keeps its inode number.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EIO` when the node table cannot be used.
+    fn looked_up(&self, node: &VirtualNode, attr: FileAttr) -> Result<FileAttr, Errno> {
+        match (&self.staging, node.kind) {
+            (Some(staging), NodeKind::RegularFile) => {
+                let number = staging.nodes.look_up(node.ino).map_err(table_unavailable)?;
+                Ok(FileAttr {
+                    ino: INodeNo(number),
+                    ..attr
+                })
+            }
+            _ => Ok(attr),
+        }
+    }
+
+    /// `attr`, which describes `node`, as the kernel is told it for
+    /// `number`.
+    ///
+    /// The inode number in it stays the file's own. `fuser` takes a node
+    /// number only from the reply to `lookup`, and the kernel shows a program
+    /// the inode number of the last attributes it was told. Those of a
+    /// `lookup` have no lifetime on this mount, so a `stat` always asks again
+    /// and every open of a file reports one inode number.
+    ///
+    /// The kernel keeps one length for a node. While a node is open more
+    /// than once it is never told one shorter than the saved length, because
+    /// that would take the file's pages from the other opens' mappings. An
+    /// open that truncated such a node is told the saved length and not its
+    /// own.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EIO` when the node table cannot be used or the file has no
+    /// projection.
+    fn told_for(
+        &self,
+        number: INodeNo,
+        node: &VirtualNode,
+        attr: FileAttr,
+    ) -> Result<FileAttr, Errno> {
+        let shared = match &self.staging {
+            Some(staging) => staging
+                .nodes
+                .is_shared(number.0)
+                .map_err(table_unavailable)?,
+            None => false,
+        };
+        let size = if shared {
+            attr.size.max(self.attr(node)?.size)
+        } else {
+            attr.size
+        };
+        Ok(FileAttr { size, ..attr })
+    }
+
+    /// The attributes `getattr` replies for `node`, which the kernel named
+    /// by `number` and, when it did, by `handle`.
+    ///
+    /// Some kernels name no handle for an `fstat`. When the node has one
+    /// open and that open has a write session, the question can only be about
+    /// it, and is answered with the length it holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EIO` when a table cannot be used or the file has no
+    /// projection.
+    fn attr_of_node(
+        &self,
+        number: INodeNo,
+        node: &VirtualNode,
+        handle: Option<FileHandle>,
+    ) -> Result<FileAttr, Errno> {
+        let asking = match (&self.staging, handle) {
+            (Some(staging), None) => staging
+                .nodes
+                .sole_writer(number.0)
+                .map_err(table_unavailable)?
+                .map(FileHandle),
+            _ => handle,
+        };
+        let attr = self.attr_for(node, asking)?;
+        self.told_for(number, node, attr)
+    }
+
+    /// What `open()` replies for the node `number` opened with `flags`, as
+    /// [`Self::open_file`] says, with the open counted for the node.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ESTALE` for an open with `O_TRUNC` of a node that is open
+    /// already. The kernel cuts the file short for every open of the node
+    /// when such an open succeeds, whatever it is replied. It answers
+    /// `ESTALE` for a path by looking the name up again, which gives the open
+    /// a node of its own. An open of `/proc/PID/fd/N` looks nothing up, and
+    /// fails.
+    fn open_node(
+        &self,
+        number: INodeNo,
+        flags: OpenFlags,
+    ) -> Result<(FileHandle, FopenFlags), Errno> {
+        let ino = self.file_of(number)?;
+        let Some(staging) = &self.staging else {
+            return self.open_file(ino, flags);
+        };
+        staging
+            .nodes
+            .open(number.0, truncates(flags))
+            .map_err(|refusal| match refusal {
+                OpenRefusal::WouldTruncateShared => Errno::ESTALE,
+                OpenRefusal::Unavailable => table_unavailable(Unavailable),
+            })?;
+        let opened = self.open_file(ino, flags);
+        match opened {
+            Ok((NO_SESSION, _)) => {}
+            Ok((handle, _)) => staging
+                .nodes
+                .writes_through(number.0, handle.0)
+                .map_err(table_unavailable)?,
+            Err(_) => {
+                staging
+                    .nodes
+                    .release(number.0, NO_SESSION.0)
+                    .map_err(table_unavailable)?;
+            }
+        }
+        opened
+    }
+
+    /// Forget an open of the node `number`: its write session, its place in
+    /// the node's count, the `flock()` lock `owner` held through it and,
+    /// when it was the node's last open, every lock taken through the node.
+    ///
+    /// The kernel names no owner for an open file description lock when its
+    /// open goes away. Releasing by node is what keeps one from outliving
+    /// everything that could release it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EIO` when a table cannot be used.
+    fn release_node(
+        &self,
+        number: INodeNo,
+        handle: FileHandle,
+        owner: Option<LockOwner>,
+    ) -> Result<(), Errno> {
+        let ino = self.file_of(number)?;
+        drop(self.release_session(ino, handle));
+        let Some(staging) = &self.staging else {
+            return Ok(());
+        };
+        if let Some(owner) = owner {
+            staging
+                .locks
+                .release(ino, owner.0, 0, u64::MAX)
+                .map_err(table_unavailable)?;
+        }
+        let still_open = staging
+            .nodes
+            .release(number.0, handle.0)
+            .map_err(table_unavailable)?;
+        if !still_open {
+            staging
+                .locks
+                .release_through(ino, number.0)
+                .map_err(table_unavailable)?;
+        }
+        Ok(())
+    }
+
+    /// Take or give up a lock on the file of the node `number`, as a
+    /// `setlk` asks.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EAGAIN` when another owner's lock excludes this one and the
+    /// caller asked not to wait.
+    ///
+    /// Returns `ENOLCK` when the caller asked to wait. Waiting is not
+    /// supported. The kernel cannot be told to give up a wait it has handed
+    /// over, because `fuser` refuses its interrupt, so a waiting process
+    /// could not be killed until the lock came free. A refusal says plainly
+    /// that the caller holds nothing.
+    ///
+    /// Returns `EINVAL` for a lock type that does not exist, and an
+    /// unsupported operation on a mount without the staging capability,
+    /// where the kernel keeps locks itself and asks for none.
+    fn set_lock(&self, number: INodeNo, asked: AskedLock, waits: bool) -> Result<(), Errno> {
+        let ino = self.file_of(number)?;
+        let Some(staging) = &self.staging else {
+            return Err(UNSUPPORTED);
+        };
+        let Some(wanted) = asked.wanted(number)? else {
+            return staging
+                .locks
+                .release(ino, asked.owner, asked.start, asked.end)
+                .map_err(table_unavailable);
+        };
+        match staging.locks.take(ino, wanted).map_err(table_unavailable)? {
+            Ok(()) => Ok(()),
+            Err(_) if waits => {
+                tracing::warn!(
+                    ino = ino.0,
+                    pid = asked.pid,
+                    "refused to wait for a lock another open holds: waiting is not supported"
+                );
+                Err(Errno::ENOLCK)
+            }
+            Err(_) => Err(Errno::EAGAIN),
+        }
+    }
+
+    /// The lock on the file of the node `number` that keeps `asked` from
+    /// being taken, as a `getlk` asks.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::set_lock`], for a type that does not exist and for a mount
+    /// without the staging capability.
+    fn conflicting_lock(
+        &self,
+        number: INodeNo,
+        asked: AskedLock,
+    ) -> Result<Option<HeldLock>, Errno> {
+        let ino = self.file_of(number)?;
+        let Some(staging) = &self.staging else {
+            return Err(UNSUPPORTED);
+        };
+        let Some(wanted) = asked.wanted(number)? else {
+            return Ok(None);
+        };
+        staging
+            .locks
+            .conflict(ino, &wanted)
+            .map_err(table_unavailable)
+    }
+
+    /// The bytes of `/.warp/stats` now. A mount with the staging capability
+    /// adds how many nodes the kernel still knows, so that a run can show the
+    /// number is bounded.
+    fn snapshot(&self) -> Vec<u8> {
+        let mut json = self.stats.snapshot_json();
+        if let Some(staging) = &self.staging {
+            let known = staging.nodes.count().unwrap_or(usize::MAX);
+            json.truncate(json.len().saturating_sub("}\n".len()));
+            json.extend_from_slice(format!(",\"kernel_node_count\":{known:>20}}}\n").as_bytes());
+        }
+        json
+    }
+}
+
+/// A lock request as the kernel sends it.
+#[derive(Debug, Clone, Copy)]
+struct AskedLock {
+    owner: u64,
+    pid: u32,
+    start: u64,
+    end: u64,
+    /// `F_RDLCK`, `F_WRLCK` or `F_UNLCK`.
+    raw_type: i32,
+}
+
+impl AskedLock {
+    /// The lock asked for through the node `number`, or `None` when the
+    /// request gives one up.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EINVAL` for a type that does not exist.
+    fn wanted(self, number: INodeNo) -> Result<Option<HeldLock>, Errno> {
+        let kind = if self.raw_type == lock_type(libc::F_UNLCK) {
+            return Ok(None);
+        } else if self.raw_type == lock_type(libc::F_RDLCK) {
+            LockKind::Shared
+        } else if self.raw_type == lock_type(libc::F_WRLCK) {
+            LockKind::Exclusive
+        } else {
+            return Err(Errno::EINVAL);
+        };
+        Ok(Some(HeldLock {
+            start: self.start,
+            end: self.end,
+            kind,
+            pid: self.pid,
+            owner: self.owner,
+            node: number.0,
+        }))
+    }
+}
+
+/// A `libc` lock type as FUSE sends it. Its width differs by platform.
+fn lock_type(raw: impl Into<i32>) -> i32 {
+    raw.into()
+}
+
+/// Whether an `open()` with `flags` truncates the file.
+const fn truncates(flags: OpenFlags) -> bool {
+    flags.0 & libc::O_TRUNC != 0
+}
+
+/// The errno for a node or lock table that cannot be used.
+fn table_unavailable(Unavailable: Unavailable) -> Errno {
+    tracing::error!("the node or lock table cannot be used");
+    Errno::EIO
 }
 
 /// The errno that refuses `call` when no write session answers it.
@@ -709,11 +1062,21 @@ impl fuser::Filesystem for FuseAdapter {
     /// By default the kernel strips `O_TRUNC` from an `open` and afterwards
     /// sends a `setattr` that names no handle, which a mount that keeps bytes
     /// for each handle cannot place. With atomic `O_TRUNC` the `open` carries
-    /// the flag. A kernel that does not offer it fails the mount.
+    /// the flag.
+    ///
+    /// By default the kernel keeps `flock()` and `fcntl()` locks itself, for
+    /// the node, and two opens of one file have two nodes here. Both kinds
+    /// are asked for, so that the mount can keep them for the file.
+    ///
+    /// A kernel that does not offer all three fails the mount.
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
         if self.staging.is_some() {
             config
-                .add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC)
+                .add_capabilities(
+                    InitFlags::FUSE_ATOMIC_O_TRUNC
+                        | InitFlags::FUSE_FLOCK_LOCKS
+                        | InitFlags::FUSE_POSIX_LOCKS,
+                )
                 .map_err(|missing| {
                     io::Error::other(format!(
                         "the kernel does not offer {missing:?}, which the staging capability needs"
@@ -725,19 +1088,30 @@ impl fuser::Filesystem for FuseAdapter {
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         self.stats.record_lookup();
-        if let Some(node) = self.tree.lookup(Ino(parent.0), name.as_bytes()) {
-            if let Some(stats_node) = self.live_stats_node(node.ino) {
-                let size = self.stats.snapshot_json().len() as u64;
-                reply.entry(&STATS_TTL, &self.node_attr(stats_node, size), Generation(0));
-            } else {
-                match self.attr(node) {
-                    Ok(attr) => reply.entry(&self.ttl(node.kind), &attr, Generation(0)),
-                    Err(errno) => reply.error(errno),
-                }
-            }
-        } else {
+        let Some(node) = self.tree.lookup(Ino(parent.0), name.as_bytes()) else {
             tracing::debug!(parent = parent.0, name = ?name, "lookup miss");
             reply.error(Errno::ENOENT);
+            return;
+        };
+        let (ttl, attr) = if let Some(stats_node) = self.live_stats_node(node.ino) {
+            let size = self.snapshot().len() as u64;
+            (STATS_TTL, Ok(self.node_attr(stats_node, size)))
+        } else {
+            (self.ttl(node.kind), self.attr(node))
+        };
+        match attr.and_then(|attr| self.looked_up(node, attr)) {
+            Ok(attr) => reply.entry(&ttl, &attr, Generation(0)),
+            Err(errno) => reply.error(errno),
+        }
+    }
+
+    /// The kernel dropped a node it had looked up. With the staging
+    /// capability the mount then drops it too, once no open of it is left.
+    fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
+        if let Some(staging) = &self.staging
+            && let Err(unavailable) = staging.nodes.forget(ino.0, nlookup)
+        {
+            table_unavailable(unavailable);
         }
     }
 
@@ -747,17 +1121,24 @@ impl fuser::Filesystem for FuseAdapter {
     /// that session holds, and every other call the saved length.
     fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
         self.stats.record_getattr();
-        let ino = Ino(ino.0);
+        let number = ino;
+        let ino = match self.file_of(number) {
+            Ok(ino) => ino,
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        };
         if let Some(stats_node) = self.live_stats_node(ino) {
-            let size = self.stats.snapshot_json().len() as u64;
-            reply.attr(&STATS_TTL, &self.node_attr(stats_node, size));
+            let attr = self.node_attr(stats_node, self.snapshot().len() as u64);
+            reply.attr(&STATS_TTL, &attr);
             return;
         }
         let Some(node) = self.tree.get(ino) else {
             reply.error(Errno::ENOENT);
             return;
         };
-        match self.attr_for(node, fh) {
+        match self.attr_of_node(number, node, fh) {
             Ok(attr) => reply.attr(&self.ttl(node.kind), &attr),
             Err(errno) => reply.error(errno),
         }
@@ -784,10 +1165,11 @@ impl fuser::Filesystem for FuseAdapter {
     /// for writing, so every handle is clean.
     ///
     /// With the capability an open for writing of a content file is granted
-    /// and gets a write session. [`FuseAdapter::open_file`] has the rules.
+    /// and gets a write session. [`FuseAdapter::open_file`] has the rules,
+    /// and [`FuseAdapter::open_node`] the one about a node opened twice.
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         self.stats.record_open();
-        match self.open_file(Ino(ino.0), flags) {
+        match self.open_node(ino, flags) {
             Ok((handle, reply_flags)) => reply.opened(handle, reply_flags),
             Err(errno) => {
                 tracing::debug!(ino = ino.0, errno = errno.code(), "open refused");
@@ -812,12 +1194,18 @@ impl fuser::Filesystem for FuseAdapter {
         lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let ino = Ino(ino.0);
+        let ino = match self.file_of(ino) {
+            Ok(ino) => ino,
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        };
         if self.live_stats_node(ino).is_some() {
             // Diagnostic self-read: intentionally does not bump read_count —
             // otherwise acceptance could pass by observing the counter
             // instead of proving that ordinary file reads are counted.
-            let snapshot = self.stats.snapshot_json();
+            let snapshot = self.snapshot();
             reply.data(slice_bytes(&snapshot, offset, size));
             return;
         }
@@ -922,19 +1310,82 @@ impl fuser::Filesystem for FuseAdapter {
     /// A handle with a write session gives it up here, and whatever the
     /// session staged is discarded: nothing keeps bytes past `release` yet.
     /// Every other handle is `FileHandle(0)` and holds nothing to release.
-    /// The kernel ignores the reply, so it is always success.
+    /// The kernel ignores the reply, so it is always success. A failure to
+    /// release was logged.
     fn release(
         &self,
         _req: &Request,
         ino: INodeNo,
         fh: FileHandle,
         _flags: OpenFlags,
-        _lock_owner: Option<LockOwner>,
+        lock_owner: Option<LockOwner>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        drop(self.release_session(Ino(ino.0), fh));
+        if let Err(errno) = self.release_node(ino, fh, lock_owner) {
+            tracing::error!(node = ino.0, errno = errno.code(), "release failed");
+        }
         reply.ok();
+    }
+
+    /// Say which lock, if any, keeps a lock from being taken. The kernel
+    /// asks only a mount with the staging capability.
+    fn getlk(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        lock_owner: LockOwner,
+        start: u64,
+        end: u64,
+        typ: i32,
+        pid: u32,
+        reply: ReplyLock,
+    ) {
+        let asked = AskedLock {
+            owner: lock_owner.0,
+            pid,
+            start,
+            end,
+            raw_type: typ,
+        };
+        match self.conflicting_lock(ino, asked) {
+            Ok(Some(held)) => {
+                let raw_type = match held.kind {
+                    LockKind::Shared => lock_type(libc::F_RDLCK),
+                    LockKind::Exclusive => lock_type(libc::F_WRLCK),
+                };
+                reply.locked(held.start, held.end, raw_type, held.pid);
+            }
+            Ok(None) => reply.locked(start, end, lock_type(libc::F_UNLCK), 0),
+            Err(errno) => reply.error(errno),
+        }
+    }
+
+    /// Take, change or give up a lock: `flock()` and `fcntl()` both arrive
+    /// here. The kernel asks only a mount with the staging capability.
+    /// [`FuseAdapter::set_lock`] has the rules.
+    fn setlk(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        lock_owner: LockOwner,
+        start: u64,
+        end: u64,
+        typ: i32,
+        pid: u32,
+        sleep: bool,
+        reply: ReplyEmpty,
+    ) {
+        let asked = AskedLock {
+            owner: lock_owner.0,
+            pid,
+            start,
+            end,
+            raw_type: typ,
+        };
+        send_empty(self.set_lock(ino, asked, sleep), reply);
     }
 
     /// Open a directory.
@@ -1100,7 +1551,11 @@ impl fuser::Filesystem for FuseAdapter {
         reply: ReplyAttr,
     ) {
         let changes_more = mode.is_some() || uid.is_some() || gid.is_some();
-        let staged = self.stage_truncation(Ino(ino.0), fh, size, changes_more);
+        let staged = self.file_of(ino).and_then(|file| {
+            let attr = self.stage_truncation(file, fh, size, changes_more)?;
+            let node = self.tree.get(file).ok_or(Errno::ENOENT)?;
+            self.told_for(ino, node, attr)
+        });
         match logged(WriteCall::Setattr, staged) {
             Ok(attr) => reply.attr(&STAGING_TTL, &attr),
             Err(errno) => reply.error(errno),
@@ -1124,7 +1579,9 @@ impl fuser::Filesystem for FuseAdapter {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let staged = self.stage_write(Ino(ino.0), fh, offset, data, flags);
+        let staged = self
+            .file_of(ino)
+            .and_then(|file| self.stage_write(file, fh, offset, data, flags));
         match logged(WriteCall::Write, staged) {
             Ok(written) => reply.written(written),
             Err(errno) => reply.error(errno),
@@ -1141,15 +1598,26 @@ impl fuser::Filesystem for FuseAdapter {
     ///
     /// A handle that staged a change is answered `EIO`, because nothing
     /// saves it. See [`FuseAdapter::sync`].
+    ///
+    /// Closing any descriptor of a file gives up every `fcntl()` lock the
+    /// process holds on it, and this is where the mount hears of it.
     fn flush(
         &self,
         _req: &Request,
         ino: INodeNo,
         fh: FileHandle,
-        _lock_owner: LockOwner,
+        lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
-        let synced = self.sync(WriteCall::Flush, Ino(ino.0), fh);
+        let synced = self.file_of(ino).and_then(|file| {
+            if let Some(staging) = &self.staging {
+                staging
+                    .locks
+                    .release(file, lock_owner.0, 0, u64::MAX)
+                    .map_err(table_unavailable)?;
+            }
+            self.sync(WriteCall::Flush, file, fh)
+        });
         send_empty(logged(WriteCall::Flush, synced), reply);
     }
 
@@ -1166,7 +1634,9 @@ impl fuser::Filesystem for FuseAdapter {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        let synced = self.sync(WriteCall::Fsync, Ino(ino.0), fh);
+        let synced = self
+            .file_of(ino)
+            .and_then(|file| self.sync(WriteCall::Fsync, file, fh));
         send_empty(logged(WriteCall::Fsync, synced), reply);
     }
 

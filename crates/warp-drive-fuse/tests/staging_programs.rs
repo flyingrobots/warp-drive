@@ -1,0 +1,675 @@
+// SPDX-License-Identifier: Apache-2.0
+// © James Ross Ω FLYING•ROBOTS <https://github.com/flyingrobots>
+
+//! What programs meet on a mount started with the experimental staging
+//! capability, where the kernel knows one file by a different node for each
+//! open.
+//!
+//! `staging.rs` asserts that one open's unsaved change stays its own. This
+//! file asserts what keeping it so does to the things a program expects of
+//! one file: one inode number, locks that exclude, descriptors that can be
+//! duplicated, inherited and reopened, and a mount that does not grow. It
+//! runs `cp`, Git, Vim and `flock` and looks at what they report.
+//!
+//! Nothing is saved on these mounts, so a program that writes is told `EIO`.
+//! Some programs also need calls the mount refuses for reasons that have
+//! nothing to do with nodes, such as creating a file. Each such test says
+//! which of the two it shows.
+//!
+//! Linux only. It requires a real FUSE mount, and skips or fails without one
+//! exactly as `mount_smoke.rs` does. A program that is not installed is
+//! treated the same way.
+
+#![cfg(target_os = "linux")]
+#![allow(
+    clippy::print_stdout,
+    reason = "printing what a program reported, or why a test skipped, so a skip is never mistaken for a pass"
+)]
+
+mod support;
+
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Seek, SeekFrom};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use nix::fcntl::{FcntlArg, fcntl};
+use rustix::fs::{FlockOperation, fcntl_lock, flock};
+use support::{MountGuard, MountOutcome};
+use warp_drive_core::FixtureTree;
+
+/// The arguments that start a mount with the staging capability.
+const STAGING: [&str; 2] = ["--writable", "--experimental-staging-saves-nothing"];
+
+/// The content file most tests use.
+const README: &str = "README.md";
+
+/// More nodes than a mount with nothing open is ever seen to keep, and far
+/// fewer than the lookups the tests make.
+const FEW_NODES: u64 = 40;
+
+/// A mount with the staging capability, or `None` after printing why this
+/// environment skips it.
+fn staging() -> Result<Option<MountGuard>, String> {
+    match support::mount_or_decide("g1", &STAGING) {
+        Ok(guard) => Ok(Some(guard)),
+        Err(MountOutcome::Skip(reason)) => {
+            println!("skipping: {reason}");
+            Ok(None)
+        }
+        Err(MountOutcome::Fail(reason)) => Err(reason),
+    }
+}
+
+/// Where `name` is under the mount.
+fn path_of(guard: &MountGuard, name: &str) -> PathBuf {
+    guard.path().join(name)
+}
+
+/// The bytes the fixture defines for the content file `name`, which are its
+/// saved bytes for a whole test.
+fn saved(name: &str) -> Result<Vec<u8>, String> {
+    let path = format!("/{name}");
+    FixtureTree::new()
+        .content_files()
+        .into_iter()
+        .find(|file| file.path == path.as_bytes())
+        .map(|file| file.bytes.to_vec())
+        .ok_or_else(|| format!("the fixture has no content file {path}"))
+}
+
+/// Open `path` for reading and writing.
+fn open_to_write(path: &PathBuf) -> Result<File, String> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("open of {} for writing failed: {e}", path.display()))
+}
+
+/// The path that names an open descriptor of this process.
+fn descriptor_path(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+/// The first `length` bytes `file` reads, by one `read()` that leaves its
+/// position alone.
+fn first_bytes(file: &File, length: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = vec![0; length];
+    let read = file
+        .read_at(&mut bytes, 0)
+        .map_err(|e| format!("read failed: {e}"))?;
+    bytes.truncate(read);
+    Ok(bytes)
+}
+
+/// Run `command` to its end and print what it said. `None` means the program
+/// is not installed and this environment may skip it.
+fn run(command: &mut Command) -> Result<Option<Output>, String> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    match command.stdin(Stdio::null()).output() {
+        Ok(output) => {
+            println!(
+                "{program}: {}\n  out: {}\n  err: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout).trim_end(),
+                String::from_utf8_lossy(&output.stderr).trim_end()
+            );
+            Ok(Some(output))
+        }
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && env::var_os("WARP_DRIVE_REQUIRE_FUSE").is_none() =>
+        {
+            println!("skipping: {program} is not installed");
+            Ok(None)
+        }
+        Err(error) => Err(format!("{program} did not start: {error}")),
+    }
+}
+
+/// A new directory outside the mount, for what a program keeps beside the
+/// file it works on. It is left for the system to clear with its temporary
+/// files.
+fn outside_the_mount(name: &str) -> Result<PathBuf, String> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let directory = env::temp_dir().join(format!(
+        "warp-drive-outside-{}-{sequence}-{name}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&directory)
+        .map_err(|e| format!("could not create {}: {e}", directory.display()))?;
+    Ok(directory)
+}
+
+/// The value of counter `key` in `/.warp/stats` now.
+fn counted(guard: &MountGuard, key: &str) -> Result<u64, String> {
+    let snapshot = fs::read_to_string(guard.path().join(".warp/stats"))
+        .map_err(|e| format!("reading the stats failed: {e}"))?;
+    let (_, rest) = snapshot
+        .split_once(&format!("\"{key}\":"))
+        .ok_or_else(|| format!("no {key} in {snapshot}"))?;
+    rest.trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .map_err(|e| format!("{key} is not a number in {snapshot}: {e}"))
+}
+
+// ── Identity ────────────────────────────────────────────────────────────
+
+/// Every way of asking gives one file one inode number, although the kernel
+/// has a node for each open, and another file has another number.
+#[test]
+fn every_open_and_every_stat_of_one_file_report_one_inode_number() -> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let path = path_of(&guard, README);
+    let number = |file: &File| file.metadata().map(|m| m.ino()).map_err(|e| e.to_string());
+    let of_path = || {
+        fs::metadata(&path)
+            .map(|m| m.ino())
+            .map_err(|e| e.to_string())
+    };
+
+    let first = open_to_write(&path)?;
+    let second = open_to_write(&path)?;
+    first.set_len(3).map_err(|e| format!("ftruncate: {e}"))?;
+    let numbers = [number(&first)?, number(&second)?, of_path()?, of_path()?];
+    let other = fs::metadata(path_of(&guard, "package.json")).map_err(|e| e.to_string())?;
+
+    println!(
+        "INODE NUMBERS: {numbers:?}, and another file {}",
+        other.ino()
+    );
+    assert_eq!(numbers, [numbers[0]; 4]);
+    assert_ne!(other.ino(), numbers[0]);
+    Ok(())
+}
+
+/// `cp` compares inode numbers to see that its source is its target. It says
+/// so and writes nothing.
+#[test]
+fn cp_sees_that_a_file_is_being_copied_onto_itself() -> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let path = path_of(&guard, README);
+
+    let Some(copy) = run(Command::new("cp").arg(&path).arg(&path))? else {
+        return Ok(());
+    };
+
+    assert!(!copy.status.success());
+    assert!(String::from_utf8_lossy(&copy.stderr).contains("are the same file"));
+    assert_eq!(counted(&guard, "write_count")?, 0);
+    Ok(())
+}
+
+/// `cp` also compares the file it looked up with the one it opened, and
+/// skips a file that seems to have been replaced in between. It copies a file
+/// out of the mount whole. A copy onto a file of the mount is written and
+/// then reported as failed, because nothing is saved.
+#[test]
+fn cp_copies_a_file_out_and_reports_that_a_copy_in_was_not_saved() -> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let outside = outside_the_mount("cp")?;
+    let copied = outside.join("copy");
+
+    let Some(out) = run(Command::new("cp").arg(path_of(&guard, README)).arg(&copied))? else {
+        return Ok(());
+    };
+    let arrived = fs::read(&copied).map_err(|e| format!("the copy is not there: {e}"))?;
+    let Some(back) = run(Command::new("cp")
+        .arg(&copied)
+        .arg(path_of(&guard, "package.json")))?
+    else {
+        return Ok(());
+    };
+
+    assert!(out.status.success());
+    assert_eq!(arrived, saved(README)?);
+    assert!(!back.status.success());
+    assert!(String::from_utf8_lossy(&back.stderr).contains("failed to close"));
+    assert_eq!(
+        fs::read(path_of(&guard, "package.json")).ok(),
+        Some(saved("package.json")?)
+    );
+    Ok(())
+}
+
+/// Git keeps the inode number of each file it added, and takes a different
+/// one as a sign that the file changed. `diff-files` reports that sign
+/// without reading the file, so it shows a phantom change where `status`
+/// would hide one. Neither reports any, also while another open holds an
+/// unsaved change. The repository itself is outside the mount, because a
+/// file cannot be created on it.
+#[test]
+fn git_reports_no_change_to_files_nobody_saved() -> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let outside = outside_the_mount("git")?;
+    let git = |arguments: &[&str]| {
+        run(Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &outside)
+            .current_dir(guard.path())
+            .arg("--git-dir")
+            .arg(outside.join("repository"))
+            .arg("--work-tree")
+            .arg(guard.path())
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(arguments))
+    };
+    for arguments in [
+        &["init", "-q"][..],
+        &["add", README, "package.json", "src"],
+        &["commit", "-q", "-m", "fixture"],
+    ] {
+        let Some(done) = git(arguments)? else {
+            return Ok(());
+        };
+        assert!(done.status.success(), "git {arguments:?}");
+    }
+
+    let writer = open_to_write(&path_of(&guard, README))?;
+    for staged in [false, true] {
+        if staged {
+            writer
+                .write_all_at(b"an unsaved change", 0)
+                .and_then(|()| writer.set_len(17))
+                .map_err(|e| format!("staging failed: {e}"))?;
+        }
+        for arguments in [
+            &["diff-files", "--name-only"][..],
+            &["diff", "--stat"],
+            &["status", "--porcelain", "--untracked-files=no"],
+        ] {
+            let Some(asked) = git(arguments)? else {
+                return Ok(());
+            };
+            assert!(asked.status.success(), "git {arguments:?}");
+            assert!(
+                asked.stdout.is_empty(),
+                "git {arguments:?}, staged: {staged}"
+            );
+        }
+    }
+    Ok(())
+}
+
+// ── An editor ───────────────────────────────────────────────────────────
+
+/// Vim, reading no configuration, run on `README` with `commands`.
+fn vim(guard: &MountGuard, commands: &[&str]) -> Result<Option<Output>, String> {
+    let mut command = Command::new("vim");
+    command.args(["-n", "-V1", "-es", "-u", "NONE", "-i", "NONE", "-N"]);
+    for one in commands {
+        command.args(["-c", one]);
+    }
+    run(command.arg(path_of(guard, README)))
+}
+
+/// Vim checks after writing that the file is still the one it opened. It
+/// finds that it is, and then learns from `close()` that its save failed,
+/// says so and exits with an error. The file is unchanged. That is so
+/// whether or not Vim is set to make a backup first.
+#[test]
+fn vim_is_told_that_its_save_failed_and_not_that_the_file_was_replaced() -> Result<(), String> {
+    for backup in ["set writebackup", "set nobackup nowritebackup"] {
+        let Some(guard) = staging()? else {
+            return Ok(());
+        };
+
+        let Some(edited) = vim(&guard, &[backup, "%s/WARP/WOOP/", "w", "q!"])? else {
+            return Ok(());
+        };
+
+        let said = String::from_utf8_lossy(&edited.stderr);
+        assert!(!edited.status.success(), "{backup}");
+        assert!(
+            said.contains("Close failed") || said.contains("Fsync failed"),
+            "{backup}: {said}"
+        );
+        assert!(
+            !said.contains("File changed while writing"),
+            "{backup}: {said}"
+        );
+        assert_eq!(fs::read(path_of(&guard, README)).ok(), Some(saved(README)?));
+    }
+    Ok(())
+}
+
+/// Vim watches for changes made outside it. An unsaved change in another
+/// open is not one, and Vim does not report it.
+#[test]
+fn vim_does_not_take_another_opens_unsaved_change_for_an_outside_one() -> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let writer = open_to_write(&path_of(&guard, README))?;
+    writer.set_len(3).map_err(|e| format!("ftruncate: {e}"))?;
+
+    let Some(watched) = vim(&guard, &["checktime", "sleep 100m", "checktime", "q"])? else {
+        return Ok(());
+    };
+
+    let said = String::from_utf8_lossy(&watched.stderr);
+    assert!(watched.status.success());
+    assert!(!said.contains("changed since editing started"), "{said}");
+    assert!(!said.contains("W11") && !said.contains("W12"), "{said}");
+    Ok(())
+}
+
+// ── Locks ───────────────────────────────────────────────────────────────
+
+/// Two opens of one file cannot both hold an exclusive `flock()`, although
+/// each has a node of its own. The second gets it when the first is closed.
+#[test]
+fn an_exclusive_flock_excludes_another_open_until_it_is_closed() -> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let path = path_of(&guard, README);
+    let (first, second) = (open_to_write(&path)?, open_to_write(&path)?);
+    let other_file = open_to_write(&path_of(&guard, "package.json"))?;
+    let exclusive = FlockOperation::NonBlockingLockExclusive;
+
+    assert_eq!(flock(&first, exclusive), Ok(()));
+    assert_eq!(flock(&second, exclusive), Err(rustix::io::Errno::AGAIN));
+    assert_eq!(
+        flock(&second, FlockOperation::NonBlockingLockShared),
+        Err(rustix::io::Errno::AGAIN)
+    );
+    assert_eq!(flock(&other_file, exclusive), Ok(()));
+    drop(first);
+
+    assert_eq!(flock(&second, exclusive), Ok(()));
+    Ok(())
+}
+
+/// The same between processes, with the `flock` program.
+#[test]
+fn the_flock_program_keeps_a_second_process_out() -> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let path = path_of(&guard, README);
+    let holder = open_to_write(&path)?;
+    let try_lock = || run(Command::new("flock").arg("-n").arg(&path).arg("true"));
+
+    flock(&holder, FlockOperation::LockExclusive).map_err(|e| format!("flock: {e}"))?;
+    let Some(beside) = try_lock()? else {
+        return Ok(());
+    };
+    flock(&holder, FlockOperation::Unlock).map_err(|e| format!("unlock: {e}"))?;
+    let Some(after) = try_lock()? else {
+        return Ok(());
+    };
+
+    assert_eq!(beside.status.code(), Some(1));
+    assert!(after.status.success());
+    Ok(())
+}
+
+/// A lock belongs to the open and not to a descriptor of it. A duplicate can
+/// ask for the lock the original holds, and it is held until both are
+/// closed.
+#[test]
+fn a_duplicate_shares_its_originals_lock() -> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let path = path_of(&guard, README);
+    let (original, other) = (open_to_write(&path)?, open_to_write(&path)?);
+    let duplicate = original.try_clone().map_err(|e| format!("dup: {e}"))?;
+    let exclusive = FlockOperation::NonBlockingLockExclusive;
+
+    assert_eq!(flock(&original, exclusive), Ok(()));
+    assert_eq!(flock(&duplicate, exclusive), Ok(()));
+    drop(original);
+    assert_eq!(flock(&other, exclusive), Err(rustix::io::Errno::AGAIN));
+    drop(duplicate);
+    assert_eq!(flock(&other, exclusive), Ok(()));
+    Ok(())
+}
+
+/// A lock that is free is given to a caller willing to wait. One that is
+/// held is refused with `ENOLCK`: the mount cannot let a caller wait, because
+/// nothing could then interrupt the wait. It never says the lock was given.
+#[test]
+fn a_caller_that_would_have_to_wait_for_a_lock_is_refused() -> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let path = path_of(&guard, README);
+    let (first, second) = (open_to_write(&path)?, open_to_write(&path)?);
+
+    assert_eq!(flock(&first, FlockOperation::LockExclusive), Ok(()));
+    assert_eq!(
+        flock(&second, FlockOperation::LockExclusive),
+        Err(rustix::io::Errno::NOLCK)
+    );
+    assert_eq!(
+        flock(&first, FlockOperation::NonBlockingLockExclusive),
+        Ok(()),
+        "the holder still holds it"
+    );
+    Ok(())
+}
+
+/// A process gives up its `fcntl()` locks on a file when it closes any
+/// descriptor of the file, here one from another open with another node.
+///
+/// Before that the lock keeps out a `flock()` of the same process. On an
+/// ordinary Linux filesystem the two kinds ignore each other. `fuser` does
+/// not say which kind a request is, so the mount makes them exclude.
+#[test]
+fn an_fcntl_lock_excludes_a_flock_and_ends_when_the_process_closes_the_file() -> Result<(), String>
+{
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let path = path_of(&guard, README);
+    let (holder, asking) = (open_to_write(&path)?, open_to_write(&path)?);
+    let another = open_to_write(&path)?;
+    let exclusive = FlockOperation::NonBlockingLockExclusive;
+
+    assert_eq!(fcntl_lock(&holder, exclusive), Ok(()));
+    assert_eq!(flock(&asking, exclusive), Err(rustix::io::Errno::AGAIN));
+    drop(another);
+
+    assert_eq!(flock(&asking, exclusive), Ok(()));
+    Ok(())
+}
+
+/// A lock of an open file description covers the bytes it names, is
+/// reported to a caller that asks, and ends with its open.
+#[test]
+fn a_range_lock_of_an_open_excludes_only_its_range_and_ends_with_the_open() -> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let path = path_of(&guard, README);
+    let (holder, asking) = (open_to_write(&path)?, open_to_write(&path)?);
+    let range = |start, length| libc::flock {
+        l_type: libc::F_WRLCK as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+        l_start: start,
+        l_len: length,
+        l_pid: 0,
+    };
+    let take = |file: &File, start, length| {
+        fcntl(file, FcntlArg::F_OFD_SETLK(&range(start, length))).map(drop)
+    };
+
+    assert_eq!(take(&holder, 10, 10), Ok(()));
+    assert_eq!(take(&asking, 0, 10), Ok(()));
+    assert_eq!(take(&asking, 19, 1), Err(nix::errno::Errno::EAGAIN));
+    let mut asked = range(0, 100);
+    fcntl(&asking, FcntlArg::F_OFD_GETLK(&mut asked)).map_err(|e| format!("getlk: {e}"))?;
+    assert_eq!((asked.l_start, asked.l_len), (10, 10));
+    drop(holder);
+
+    assert_eq!(take(&asking, 0, 100), Ok(()));
+    Ok(())
+}
+
+// ── Descriptors that are inherited or reopened ──────────────────────────
+
+/// A child writes through a descriptor it inherited. It is the same open, so
+/// the bytes are staged on the parent's session and nobody else reads them.
+#[test]
+fn a_child_stages_on_the_session_of_the_descriptor_it_inherited() -> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let path = path_of(&guard, README);
+    let writer = open_to_write(&path)?;
+    let inherited = writer.try_clone().map_err(|e| format!("dup: {e}"))?;
+
+    let status = Command::new("sh")
+        .args(["-c", "printf CHILD"])
+        .stdout(Stdio::from(inherited))
+        .status()
+        .map_err(|e| format!("sh did not start: {e}"))?;
+
+    println!("CHILD: {status}");
+    assert_eq!(first_bytes(&writer, 5)?, b"CHILD");
+    assert_eq!(fs::read(&path).ok(), Some(saved(README)?));
+    Ok(())
+}
+
+/// Opening `/proc/self/fd/N` is a new open of the same node. It starts from
+/// the saved bytes and has a session of its own, in both directions.
+#[test]
+fn a_descriptor_reopened_through_proc_has_a_session_of_its_own() -> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let saved = saved(README)?;
+    let writer = open_to_write(&path_of(&guard, README))?;
+    writer
+        .write_all_at(b"FIRST", 0)
+        .map_err(|e| format!("write: {e}"))?;
+
+    let reopened = open_to_write(&descriptor_path(&writer))?;
+    let at_first = first_bytes(&reopened, saved.len())?;
+    reopened
+        .write_all_at(b"AGAIN", 0)
+        .map_err(|e| format!("write: {e}"))?;
+
+    assert_eq!(at_first, saved);
+    assert_eq!(first_bytes(&reopened, 5)?, b"AGAIN");
+    assert_eq!(first_bytes(&writer, 5)?, b"FIRST");
+    Ok(())
+}
+
+/// What a node with two opens costs. The kernel keeps one length for it, and
+/// the mount never lets that be shorter than the saved one. So a truncated
+/// open reads nothing, and is told that its end is the saved end. An open
+/// that would truncate is refused, which is what `> /dev/stdout` meets when
+/// standard output is a file of the mount.
+#[test]
+fn a_node_opened_twice_reports_the_saved_end_and_refuses_o_trunc() -> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let saved = saved(README)?;
+    let mut writer = open_to_write(&path_of(&guard, README))?;
+    let own_path = descriptor_path(&writer);
+    let reopened = File::open(&own_path).map_err(|e| format!("reopen: {e}"))?;
+
+    writer.set_len(0).map_err(|e| format!("ftruncate: {e}"))?;
+    let end = writer.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    let truncating = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&own_path);
+
+    assert_eq!(first_bytes(&writer, 10)?, b"");
+    assert_eq!(end, saved.len() as u64);
+    assert_eq!(first_bytes(&reopened, saved.len())?, saved);
+    assert_eq!(
+        truncating.err().and_then(|e| e.raw_os_error()),
+        Some(libc::ESTALE)
+    );
+    drop(reopened);
+    let end = writer.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    assert_eq!(end, 0, "the writer is told its own end once it is alone");
+    Ok(())
+}
+
+/// Once anything looks the name up again, the kernel shows the path of an
+/// open descriptor as deleted. The file is there and the descriptor works.
+#[test]
+fn the_path_of_an_open_descriptor_reads_as_deleted_after_another_lookup() -> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let path = path_of(&guard, README);
+    let file = open_to_write(&path)?;
+    fs::metadata(&path).map_err(|e| format!("stat: {e}"))?;
+
+    let shown = fs::read_link(descriptor_path(&file)).map_err(|e| format!("readlink: {e}"))?;
+
+    println!("PATH: {}", shown.display());
+    assert!(shown.to_string_lossy().ends_with("README.md (deleted)"));
+    assert_eq!(first_bytes(&file, 4096)?, saved(README)?);
+    Ok(())
+}
+
+// ── How many nodes a mount keeps ────────────────────────────────────────
+
+/// Each lookup makes a node and the kernel forgets the one before it. After
+/// thousands of lookups and opens the mount keeps a handful, and nodes that
+/// are open are kept until they are closed.
+#[test]
+fn a_mount_keeps_few_nodes_however_often_a_file_is_opened() -> Result<(), String> {
+    const HELD: u64 = 100;
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let path = path_of(&guard, README);
+    let nodes = || counted(&guard, "kernel_node_count");
+
+    let at_first = nodes()?;
+    for _ in 0..2_000 {
+        drop(open_to_write(&path)?);
+        fs::metadata(&path).map_err(|e| format!("stat: {e}"))?;
+    }
+    let lookups = counted(&guard, "lookup_count")?;
+    let after_cycles = nodes()?;
+    let mut open = Vec::new();
+    for _ in 0..HELD {
+        open.push(open_to_write(&path)?);
+    }
+    let while_open = nodes()?;
+    drop(open);
+    let after_close = nodes()?;
+
+    println!(
+        "NODES: {at_first} at first, {after_cycles} after {lookups} lookups, {while_open} with \
+         {HELD} files open, {after_close} after they closed"
+    );
+    assert!(lookups > 2_000);
+    assert!(after_cycles <= FEW_NODES);
+    assert!(while_open >= HELD);
+    assert!(after_close <= FEW_NODES);
+    Ok(())
+}

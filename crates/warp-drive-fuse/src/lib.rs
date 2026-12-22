@@ -19,6 +19,8 @@
 //! way to admitting writes. It stages writes in memory and saves none.
 
 mod adapter;
+mod locks;
+mod nodes;
 mod sites;
 mod staging;
 mod stats;
@@ -56,10 +58,13 @@ pub enum MountAccess {
     /// The cost falls on every file of the mount: no `read()` is served from
     /// the page cache, and no open can be mapped shared.
     ///
-    /// It is not safe to work in. A truncation to nothing that one handle
-    /// stages ends, with `SIGBUS`, another process that then reads its
-    /// private mapping of the file, until something stats the path.
-    /// `docs/topics/fuse-method-surface/README.md` records the measurement.
+    /// A regular file has no stable inode number. Each lookup of its name
+    /// gives it another, which is what keeps one open's unsaved length from
+    /// every other process. A program that compares inode numbers to learn
+    /// whether two files are one is told they are not. Advisory locks do
+    /// exclude between opens, but a program that asks to wait for one is
+    /// refused with `ENOLCK`.
+    /// `docs/topics/fuse-method-surface/README.md` records what was measured.
     ///
     /// This setting goes away when [`Self::Writable`] saves what it stages.
     ExperimentalStagingSavesNothing,

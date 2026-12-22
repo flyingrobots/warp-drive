@@ -467,10 +467,9 @@ fn a_staged_handle_finds_its_own_end_and_every_other_open_the_saved_length() -> 
     Ok(())
 }
 
-/// The kernel sends the second of two appends to the offset of the first
-/// once a `stat` of the path has been told the saved length. The mount
-/// places each append at the end of what the session holds, so both are
-/// held, in order.
+/// Two appends are both held, in order, with a `stat` of the path between
+/// them that is told the saved length. The mount places each append at the
+/// end of what the session holds, whatever offset the kernel sent.
 #[test]
 fn two_appends_with_a_stat_of_the_path_between_are_both_held_in_order() -> Result<(), String> {
     let Some(guard) = staging()? else {
@@ -495,19 +494,17 @@ fn two_appends_with_a_stat_of_the_path_between_are_both_held_in_order() -> Resul
     Ok(())
 }
 
-/// The bytes of those two appends are held in order, but the descriptor's
-/// own position is not where they end. The kernel moves a descriptor by the
-/// offset it sent plus the bytes written, and it sent the second append to
-/// the offset of the first. So after both appends the position is four bytes
-/// short of the end of what the handle holds, and a `read()` from there
-/// returns the second append where it should find the end of the file.
+/// After those two appends the descriptor's own position is where they end,
+/// and a `read()` from there finds the end of the file. The kernel moves a
+/// descriptor by the offset it sent plus the bytes written, so this shows it
+/// sent the second append to the end of the first. The `stat` told the
+/// kernel the saved length, but of another node.
 ///
-/// The mount cannot set a descriptor's position. Refusing the second append
-/// would fail every appending program whenever anything made a `stat` of the
-/// path, so the append is held and this is what it costs.
+/// When a file had one node for every open, the position was four bytes short
+/// and that read returned the second append. `kernel_probe.rs` still shows it.
 #[test]
-fn after_an_append_that_followed_a_stat_the_descriptors_position_is_short_of_its_end()
--> Result<(), String> {
+fn after_an_append_that_followed_a_stat_the_descriptors_position_is_its_end() -> Result<(), String>
+{
     let Some(guard) = staging()? else {
         return Ok(());
     };
@@ -536,8 +533,8 @@ fn after_an_append_that_followed_a_stat_the_descriptors_position_is_short_of_its
          at {saved_end}; a read from there returned {:?}",
         from_there.escape_ascii().to_string()
     );
-    assert_eq!(position, saved_end + 4);
-    assert_eq!(from_there, b"two\n");
+    assert_eq!(position, saved_end + 8);
+    assert_eq!(from_there, b"");
     assert_eq!(end_of(&file)?, saved_end + 8);
     Ok(())
 }
@@ -644,7 +641,7 @@ const READ_AGAIN: &str = "SECOND PROCESS READ AGAIN ";
 /// The name of the test that is the second process.
 const SECOND_PROCESS: &str = "the_second_process_maps_a_file_and_reads_it_twice";
 
-/// Not a test of its own. It is the second process of the three tests below,
+/// Not a test of its own. It is the second process of the tests below,
 /// which start this test binary again to run it, with the file to map in
 /// `MAPPED_FILE`. It maps the file privately, reads the mapping and prints
 /// it, waits for a line on its input, and reads and prints the mapping
@@ -708,11 +705,21 @@ fn second_process_beside(
     guard: &MountGuard,
     change: impl FnOnce(&File) -> Result<(), String>,
 ) -> Result<SecondProcess, String> {
+    second_process_mapping(guard, |_| path_of(guard, README), change)
+}
+
+/// [`second_process_beside`], with the second process opening the path that
+/// `opens` gives for this process's open of `README`.
+fn second_process_mapping(
+    guard: &MountGuard,
+    opens: impl FnOnce(&File) -> PathBuf,
+    change: impl FnOnce(&File) -> Result<(), String>,
+) -> Result<SecondProcess, String> {
     let writer = open_to_write(guard, README)?;
     let this_binary = env::current_exe().map_err(|e| format!("no path to this binary: {e}"))?;
     let mut child = Command::new(this_binary)
         .args(["--exact", SECOND_PROCESS, "--ignored", "--nocapture"])
-        .env(MAPPED_FILE, path_of(guard, README))
+        .env(MAPPED_FILE, opens(&writer))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -771,16 +778,6 @@ fn truncate_to_nothing(writer: &File) -> Result<(), String> {
         .map_err(|e| format!("ftruncate to nothing failed: {e}"))
 }
 
-/// A second process that was ended by `SIGBUS` when it read its mapping
-/// again, having first read `saved` through it.
-fn ended_by_sigbus(saved: &[u8]) -> SecondProcess {
-    SecondProcess {
-        first: printed(saved),
-        again: None,
-        signal: Some(libc::SIGBUS),
-    }
-}
-
 /// A second process that read `saved` through its mapping both times and
 /// ended normally.
 fn left_the_saved_bytes(saved: &[u8]) -> SecondProcess {
@@ -791,18 +788,16 @@ fn left_the_saved_bytes(saved: &[u8]) -> SecondProcess {
     }
 }
 
-/// A staged truncation is not kept from another process's mapping. When one
-/// open stages a truncation to nothing, with `ftruncate()` or by opening
-/// with `O_TRUNC`, a second process that then reads its private mapping of
-/// the file is ended by `SIGBUS`. Nothing was saved, and the file it mapped
-/// is unchanged.
+/// A staged truncation does not reach another process's mapping. One open
+/// stages a truncation to nothing, with `ftruncate()` or by opening with
+/// `O_TRUNC`, and a second process still reads every saved byte through its
+/// private mapping of the file and ends normally.
 ///
-/// The mount replies the truncating handle's own length to the call that
-/// names that handle, which is what keeps one open's length from another's
-/// `read()`. Nothing in that reply says which mappings it is for.
+/// When a file had one node for every open, both ended the second process
+/// with `SIGBUS`. `kernel_probe.rs` keeps that measurement. This is the
+/// regression test for it.
 #[test]
-fn a_staged_truncation_to_nothing_ends_another_process_that_reads_its_mapping() -> Result<(), String>
-{
+fn a_staged_truncation_to_nothing_leaves_another_process_its_mapping() -> Result<(), String> {
     let Some(guard) = staging()? else {
         return Ok(());
     };
@@ -818,17 +813,16 @@ fn a_staged_truncation_to_nothing_ends_another_process_that_reads_its_mapping() 
             .map_err(|e| format!("open with O_TRUNC failed: {e}"))
     })?;
 
-    assert_eq!(beside_ftruncate, ended_by_sigbus(&saved));
-    assert_eq!(beside_o_trunc, ended_by_sigbus(&saved));
+    assert_eq!(beside_ftruncate, left_the_saved_bytes(&saved));
+    assert_eq!(beside_o_trunc, left_the_saved_bytes(&saved));
     Ok(())
 }
 
-/// The harm lasts until something asks the mount for the length of the path
-/// again. After the same staged truncation to nothing, a `stat` of the path
-/// is answered with the saved length, and the second process then reads the
-/// saved bytes through its mapping and ends normally.
+/// A `stat` of the path after the same staged truncation changes nothing for
+/// the second process. When a file had one node for every open, that `stat`
+/// is what gave it its mapping back.
 #[test]
-fn a_stat_of_the_path_after_a_staged_truncation_gives_another_process_its_mapping_back()
+fn a_stat_of_the_path_after_a_staged_truncation_leaves_another_process_its_mapping()
 -> Result<(), String> {
     let Some(guard) = staging()? else {
         return Ok(());
@@ -841,6 +835,37 @@ fn a_stat_of_the_path_after_a_staged_truncation_gives_another_process_its_mappin
             .map(drop)
             .map_err(|e| format!("stat of the path failed: {e}"))
     })?;
+
+    assert_eq!(second, left_the_saved_bytes(&saved));
+    Ok(())
+}
+
+/// The same for a second process that opened the writer's own descriptor
+/// through `/proc/PID/fd/N`. That looks no name up, so the two opens share a
+/// node and the kernel keeps one length for both. The mount tells it none
+/// shorter than the saved one while the node is shared.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_staged_truncation_leaves_a_process_that_reopened_the_descriptor_its_mapping()
+-> Result<(), String> {
+    use std::os::fd::AsRawFd;
+
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let saved = saved(README)?;
+
+    let second = second_process_mapping(
+        &guard,
+        |writer| {
+            PathBuf::from(format!(
+                "/proc/{}/fd/{}",
+                std::process::id(),
+                writer.as_raw_fd()
+            ))
+        },
+        truncate_to_nothing,
+    )?;
 
     assert_eq!(second, left_the_saved_bytes(&saved));
     Ok(())

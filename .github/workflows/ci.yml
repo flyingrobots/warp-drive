@@ -35,6 +35,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
+      # `tests/staging_programs.rs` runs these against a mount. The runner has
+      # the rest of what it runs, and a missing one fails the suite here.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends vim git util-linux
       - run: cargo test --workspace -- --show-output
         env:
           # This runner has been confirmed (2026-07-23) to mount FUSE for
