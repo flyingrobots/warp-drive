@@ -3,7 +3,7 @@
 
 # Recovering a kept proposal
 
-**Status:** findings of an investigation ([#40](https://github.com/flyingrobots/warp-drive/issues/40)), 2026-12-22. Nothing on this page is built. It says what was found, what is still open, and what would settle each open question.
+**Status:** findings of an investigation ([#40](https://github.com/flyingrobots/warp-drive/issues/40)), 2026-12-22, and the owner's rulings of the same day on the four questions it left open. Nothing on this page is built. Each section says what was found, and then what was ruled.
 **Read against:** WARP DRIVE `main` at `d2becef`, Echo's witness package with the test named under [Can Echo return the bytes](#can-echo-return-the-bytes), and Keep at `56db0407`.
 **Design:** [Recovery](../../design/echo-file-aperture-write-path.md#recovery) in the write-path design says what a kept proposal is and why recovery blocks G4b.
 
@@ -13,11 +13,11 @@ A save that the aperture refuses is not thrown away. The mount keeps a record of
 
 | Question | Answer |
 | --- | --- |
-| How does a kept proposal appear under `/.warp/`? | Open. Two shapes are possible and one of them needs something the mount cannot do today. See [Exposure](#exposure). |
-| How long is it kept? | Open, and it is a policy question for the owner. See [Retention and space](#retention-and-space). |
-| What bounds the space? | Nothing today. A bound forces a choice between refusing new saves and dropping old records. See [Retention and space](#retention-and-space). |
+| How does a kept proposal appear under `/.warp/`? | In fixed numbered slots, for G4b. A directory named by operation ID is the eventual target and needs something the mount cannot do today. See [Exposure](#exposure). |
+| How long is it kept? | Until the mount is unmounted, while records are volatile. Unmounting destroys them. See [Retention and space](#retention-and-space). |
+| What bounds the space? | Nothing today. Ruled: capacity for a record is reserved before a change is accepted, and a change that cannot be reserved for is refused with `ENOSPC`. See [Retention and space](#retention-and-space). |
 | Does it survive a remount? | Not with the in-memory runtime. With the Echo runtime it can, and only if the mount keeps its own durable store. See [Durability](#durability). |
-| Does it record a time? | Recommended: a wall-clock time kept as host evidence and never used for ordering. See [Time](#time). |
+| Does it record a time? | Yes: an optional wall-clock time kept as host evidence and never used for ordering. See [Time](#time). |
 | Can Echo return the bytes of a submission it obstructed? | Yes, as a whole invocation, before and after a restart. It cannot return the proposed bytes on their own. See [Can Echo return the bytes](#can-echo-return-the-bytes). |
 | What would Keep have to provide? | Durable ingestion, which it lists as a gap, and a way to reclaim space. See [Keep](#keep). |
 | What does the mount own? | A port for kept proposals, with an in-memory adapter first. See [The port](#the-port). |
@@ -50,7 +50,25 @@ What the kernel does with a directory whose listing changes is not measured here
 
 Shape B needs nothing the mount cannot already do, and the number of slots is a bound on the number of records. It costs something too. A record's path is a slot number and not its operation ID. A slot that is reused changes size and content under a name that stays the same, so every slot file needs the zero lifetime and direct I/O that `/.warp/stats` has. And an empty slot has to read as something: an empty file, or a refusal.
 
-**Recommendation.** Shape B for G4b, because it does not put [#22](https://github.com/flyingrobots/warp-drive/issues/22) in front of a G4b blocker. Shape A is the better surface and can replace it when the tree can change. The choice is not made here: it depends on the retention decision below, because Shape B is only honest if a full set of slots refuses new saves and does not overwrite an old record.
+**Recommendation.** Shape B for G4b, because it does not put [#22](https://github.com/flyingrobots/warp-drive/issues/22) in front of a G4b blocker. Shape A is the better surface and can replace it when the tree can change. Shape B is only honest if a full set of slots refuses new saves and does not overwrite an old record, so the choice depended on the retention ruling below.
+
+**Ruled, 2026-12-22.** Shape B is approved for G4b:
+
+```text
+/.warp/intents/
+  index
+  last
+  000/
+    original
+    proposed
+    receipt
+  001/
+    original
+    proposed
+    receipt
+```
+
+The owner set one constraint on it: "a slot is an address, never an identity." The operation ID stays the record's identity. The three files of a slot describe the same operation consistently. If slots ever become reusable, a descriptor that is already open never silently moves to another operation's record. Directories named by operation ID remain the eventual target.
 
 ## Retention and space
 
@@ -68,7 +86,29 @@ The owner ruled that silent loss of written bytes is unacceptable and that recov
 
 Refusing needs a way to release a record, and there is none. The mount refuses every entry change, `unlink` included ([write-adjacent calls](../fuse-method-surface/README.md#write-adjacent-calls)), so a person cannot delete a record through it. The candidates are an `unlink` that is allowed under `/.warp/intents/` and nowhere else, a command outside the mount, or releasing only at unmount. With the in-memory runtime the last one is what happens anyway.
 
-**Open, for the owner:** the rule at the bound, and how a record is released. A size for the bound follows from those and from the largest content one save can stage: a record holds the original and the proposed bytes, so it is at most twice that size and a receipt.
+A size for the bound follows from the rule and from the largest content one save can stage: a record holds the original and the proposed bytes, so it is at most twice that size and a receipt.
+
+**Ruled, 2026-12-22: refuse, and reserve first.** New speculative changes are refused with `ENOSPC` when recovery capacity is exhausted. The owner added that checking free space is not enough. Ten writers could each stage a change while one slot is left, and all ten could then be obstructed, with room to keep one of them. So the mount reserves capacity before it accepts a change, and the invariant is the owner's: "Every accepted speculative change has sufficient reserved capacity to preserve its recovery record."
+
+- The reservation is taken atomically before the first staging mutation on a handle, and an open with `O_TRUNC` counts as one.
+- It accounts for the original bytes, the proposed bytes and metadata.
+- It is released when the save definitively succeeds.
+- It becomes the record's storage when the save is obstructed.
+- It is kept while a settlement is indeterminate.
+- A change that cannot be reserved for is refused with `ENOSPC` before any of it is accepted.
+
+Concurrent exhaustion has to be tested. The owner called this resource admission: a change is accepted only when the space to keep its record is already set aside.
+
+**Ruled, 2026-12-22: release only at unmount, for now.** That is approved for the volatile experimental implementation. It makes an unmount a destructive operation whenever records exist, and the owner asked that this be painfully obvious in the documentation, in the statistics and in the shutdown diagnostics. Once records are durable, the owner prefers an explicit management command to any deletion through ordinary filesystem cleanup:
+
+```sh
+warp-drive recovery list
+warp-drive recovery inspect <operation-id>
+warp-drive recovery export <operation-id>
+warp-drive recovery release <operation-id>
+```
+
+So `unlink` under `/.warp/intents/` stays refused.
 
 ## Durability
 
@@ -152,10 +192,10 @@ What the port promises, whatever stands behind it:
 
 1. **Whole records.** A record is kept whole or not at all. A reader never sees a record with one of its parts missing.
 2. **Exact bytes or a refusal.** A read returns the bytes that were kept, or a typed refusal. It never returns other bytes or fewer bytes.
-3. **A bound that refuses first.** A record that would pass the bound is refused before any of it is kept, and the refusal says which bound.
+3. **Capacity reserved first.** The port grants a reservation for a record before the mount accepts the change the record would be for, or refuses and says which bound. A granted reservation is released, turned into the record or held, and it is never lost. This was "a bound that refuses first" before the owner's ruling under [Retention and space](#retention-and-space).
 4. **A stated durability.** Each adapter says whether its records survive a remount. The mount reports that, and never implies more.
 5. **Deterministic listing.** Records are listed in the order they were kept, by a sequence number the store issues.
-6. **Explicit release.** A record leaves the store only when something asks for that record to be released. Nothing ages out.
+6. **Explicit release.** A record leaves the store only when something asks for that record to be released. Nothing ages out. For the in-memory adapter the only release is the unmount, which releases all of them.
 
 Three adapters are in view:
 
@@ -171,13 +211,23 @@ The mount reads no clock for anything it reports: every file's times are the Uni
 
 Recommendation: a record carries the wall-clock time the mount kept it, labelled as something the host observed. It is never used to order records, which the store's sequence number does, and never sent to Echo. A person looking for the save they lost an hour ago needs it, and nothing else in the record tells them. The cost is that the record is not reproducible from the mount's inputs alone.
 
+**Ruled, 2026-12-22.** Yes, and a record keeps three things apart:
+
+| Field | Meaning |
+| --- | --- |
+| `observed_at` | The wall-clock time the host reported |
+| `tick` | Echo's settlement position, when there is one |
+| `operation_id` | The identity of the logical operation |
+
+`observed_at` is optional and is attributed to the host. It is excluded from causal ordering, admission, operation identity and any decision of a deterministic replay.
+
 ## Findings that need work
 
-None of these needs a new issue. Each is a decision for the owner or belongs to an issue that exists.
+None of these needs a new issue. Each was a decision for the owner or belongs to an issue that exists.
 
 | Finding | Where it goes |
 | --- | --- |
-| The rule at the space bound, how a kept proposal is released, which shape exposes it, and whether it carries a time | Decisions for the owner, asked on 2026-12-22. The bound test in [#46](https://github.com/flyingrobots/warp-drive/issues/46) waits on the first. |
+| The rule at the space bound, how a kept proposal is released, which shape exposes it, and whether it carries a time | Ruled by the owner on 2026-12-22, as each section above records. The reservation, the slots, the release at unmount and its diagnostics are scope and acceptance of [#46](https://github.com/flyingrobots/warp-drive/issues/46). The three fields of time are in [#43](https://github.com/flyingrobots/warp-drive/issues/43) as well. |
 | A port for kept proposals in `warp-drive-core`, with an in-memory adapter | [#46](https://github.com/flyingrobots/warp-drive/issues/46), whose scope already names the port |
 | A real-mount test of a directory whose entries appear while the mount runs | Needed only for Shape A. It belongs with the changing tree, in [#22](https://github.com/flyingrobots/warp-drive/issues/22). |
 | A state directory for the mount, shared by the Echo log and a durable store of kept proposals | [#30](https://github.com/flyingrobots/warp-drive/issues/30) |
