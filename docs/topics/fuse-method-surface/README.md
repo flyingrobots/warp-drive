@@ -311,9 +311,10 @@ The in-memory aperture as the mount uses it is expected to give only the first t
 | --- | --- | --- | --- | --- |
 | No | builtin or `cat` | 0 | the command's output | 2, both committed |
 | Yes | builtin | **0** | the other writer's bytes | the shell's second is refused as stale |
-| Yes | `cat` | 1 | the other writer's bytes | the same |
+| Yes | GNU `cat` (Debian 12) | 1 | the other writer's bytes | the same |
+| Yes | uutils `cat` 0.10.0 (Ubuntu 26.04) | **0** | the other writer's bytes | the same |
 
-The second row is a silent failure, and the mount cannot prevent it. The shell closes the file inside `dup2()`, which does not pass on what that close returned. The refused bytes are lost today. Keeping them is [#46](https://github.com/flyingrobots/warp-drive/issues/46).
+The second and fourth rows are silent failures, and the mount cannot prevent them. The shell closes the file inside `dup2()`, which does not pass on what that close returned. An external command learns of the refusal only if it checks what closing its own output returned. GNU `cat` does. The uutils `cat` does not, and it is the default on Ubuntu 26.04. The refused bytes are lost today. Keeping them is [#46](https://github.com/flyingrobots/warp-drive/issues/46).
 
 `/.warp/stats` counts proposals and each kind of decision, on this kind of mount only. See [the diagnostics topic](../dotwarp-diagnostics/README.md#warpstats).
 
@@ -331,7 +332,7 @@ A save through the only open of a node moves the node on, so the writer's later 
 
 G4a's gate record has to carry these. Each differs from what a program may expect of an ordinary Linux filesystem.
 
-- **A shell builtin's `>` can lose its output and exit with success,** when another writer saves in the middle of it. See [What a shell's `>` does](#what-a-shells--does).
+- **A shell's `>` can lose its output and exit with success,** when another writer saves in the middle of it. It happens with every builtin, and with every command that does not check what `close()` returns. See [What a shell's `>` does](#what-a-shells--does).
 - **A save lasts until the unmount.** `fsync()` says that the change was decided and that others can read it. It does not say that it is on a disk.
 - **A file lease excludes nobody.** `fcntl(F_SETLEASE)` succeeds, a competing open is granted, and the holder is not told. Here the file under the lease can change. The owner accepted that for the two experimental capabilities and for no other mount.
 - **The modification time never changes.** A program that looks for changes by time, or by time and length, misses a save that keeps the length. Git and build tools do that.
