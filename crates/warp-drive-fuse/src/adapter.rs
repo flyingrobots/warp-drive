@@ -654,10 +654,11 @@ impl FuseAdapter {
     /// A clean session and a handle with no session have nothing to submit,
     /// and succeed as [`write_call_reply`] says.
     ///
-    /// On a mount that saves, `fsync` of a staged session proposes it and
-    /// returns the decision. `flush` proposes nothing yet, which is
-    /// flyingrobots/warp-drive#42. It answers with what is known already, so
-    /// a `close()` never reports success for bytes that were not saved.
+    /// On a mount that saves, either call proposes a staged session and
+    /// returns the decision. The kernel sends a `flush` for every close of
+    /// every copy of a descriptor, so one can arrive while the writer is still
+    /// writing. It saves what is staged then, and what the writer stages next
+    /// is another save. A session with nothing new staged proposes nothing.
     ///
     /// # Errors
     ///
@@ -670,8 +671,8 @@ impl FuseAdapter {
     fn sync(&self, call: WriteCall, ino: Ino, handle: FileHandle) -> Result<(), Errno> {
         self.stats.record_write_call(call);
         let saved = self.session(ino, handle, |session| match self.saves() {
-            Some(ids) if call == WriteCall::Fsync => session.save(ids, &self.counted_aperture()),
-            _ => session.saved(),
+            Some(ids) => session.save(ids, &self.counted_aperture()),
+            None => session.saved(),
         })?;
         saved.map_or_else(|| write_call_reply(call), |saved| saved.map_err(not_saved))
     }
@@ -1842,9 +1843,9 @@ impl fuser::Filesystem for FuseAdapter {
     /// but it then stops sending `flush` at all. The write path needs every
     /// one of them.
     ///
-    /// A handle that staged a change is answered `EIO`, because nothing has
-    /// saved it, or as its last save was answered. See
-    /// [`FuseAdapter::sync`].
+    /// On a mount that saves, this saves a handle that staged a change, and
+    /// `close()` returns the decision. On one that only stages, such a handle
+    /// is answered `EIO`. See [`FuseAdapter::sync`].
     ///
     /// Closing any descriptor of a file gives up every `fcntl()` lock the
     /// process holds on it, and this is where the mount hears of it.
@@ -1863,7 +1864,8 @@ impl fuser::Filesystem for FuseAdapter {
                     .release(file, lock_owner.0, 0, u64::MAX)
                     .map_err(table_unavailable)?;
             }
-            self.sync(WriteCall::Flush, file, fh)
+            self.sync(WriteCall::Flush, file, fh)?;
+            self.show_saved(ino, file, fh)
         });
         send_empty(logged(WriteCall::Flush, synced), reply);
     }
