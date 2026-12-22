@@ -10,6 +10,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Proposed write-path design, `docs/design/echo-file-aperture-write-path.md`: the write path consumes Echo's file-aperture contract, Echo decides staleness for each file, and a second writer replaces the test-only basis control. It supersedes three decisions of the unmerged G4a design and rests on twelve tests in flyingrobots/echo#1741.
 - G3 passed: `/.warp/stats` and `/.warp/runtime` are live for both the
   in-memory and echo-rlib runtimes. `MountStats` counts every FUSE callback
   the adapter handles (constant-width JSON, `FOPEN_DIRECT_IO` and a zero
