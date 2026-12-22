@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    # Every base branch, so that a stacked pull request is checked too.
 
 permissions:
   contents: read
