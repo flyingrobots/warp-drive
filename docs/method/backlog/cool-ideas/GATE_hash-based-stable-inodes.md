@@ -43,6 +43,7 @@ within the same mount. Sequential assignment breaks even within-mount
 stability if the tree is rebuilt from a changed Echo state.
 
 Hash-based assignment gives:
+
 - Same path → same inode, always, within a coordinate
 - Rename → new inode (correct — rename is a new logical file)
 - Refresh with same paths → same inodes (correct)

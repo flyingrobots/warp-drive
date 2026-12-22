@@ -20,7 +20,7 @@ For each gate, record the expected FUSE operation sequence for real tools:
 Not a strict byte-for-byte syscall trace — too brittle — but an
 operation-class transcript:
 
-```
+```text
 LOOKUP /
 READDIR /
 LOOKUP README.md

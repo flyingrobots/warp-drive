@@ -11,18 +11,13 @@ requested by the maintainer.
 
 ## Process
 
-WARP DRIVE uses [METHOD](https://github.com/flyingrobots/method).
-Work flows through gate branches (`gate/gN`) with PRs to `main`.
-Each gate has a design doc, a passing acceptance run, and a gate record
-before it merges.
+WARP DRIVE plans its work with [Taskalisk](https://github.com/flyingrobots/taskalisk). GitHub issues are the plan, and each task issue is one pull request to `main`. [`docs/PROCESS.md`](docs/PROCESS.md) has the rules.
 
-## Gate conditions
+Work is grouped into gates. A gate has a design record, a passing acceptance run and a gate record before it closes.
 
-| Gate | Condition |
-|------|-----------|
-| G0 | `warp-wasm` embeds as native rlib; `observe_cbor` round-trips |
-| G1 | In-memory FUSE mount; `ls`, `cat`, `rg`, `stat`, `readlink`, EROFS all pass |
-| G2 | Real Echo coordinate; real `observe`; live projection via rlib |
+## Gates
+
+Each passed gate has a record in [`docs/gates/`](docs/gates/) with its condition and its acceptance transcript. [`docs/BEARING.md`](docs/BEARING.md) names the gate in progress.
 
 ## Running tests
 

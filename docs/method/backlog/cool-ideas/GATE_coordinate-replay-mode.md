@@ -14,7 +14,7 @@ priority: low
 
 ## The idea
 
-```
+```text
 warp-drive mount --replay @main --from fr:old --to fr:new ~/replay
 ```
 

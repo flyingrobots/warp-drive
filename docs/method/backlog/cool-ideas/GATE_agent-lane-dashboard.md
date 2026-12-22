@@ -17,7 +17,7 @@ priority: low
 A read-only TUI showing all active lanes, their current frontiers, and
 pending intent counts. Makes multi-lane reality visible without a GUI.
 
-```
+```text
 warp lanes
 ┌─────────────┬──────────────┬─────────┐
 │ Lane        │ Frontier     │ Pending │

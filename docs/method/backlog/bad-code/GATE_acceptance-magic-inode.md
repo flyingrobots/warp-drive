@@ -18,7 +18,7 @@ priority: medium
 
 The acceptance test asserts:
 
-```
+```text
 Inode: 5
 ```
 

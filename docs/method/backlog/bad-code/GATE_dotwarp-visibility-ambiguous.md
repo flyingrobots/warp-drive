@@ -36,7 +36,7 @@ the acceptance language and docs need to be equally explicit.
 
 Add a small explicit contract to the `.warp/` surface spec:
 
-```
+```text
 dotwarp=on      # default — hidden POSIX dir exposed at /.warp/
 dotwarp=off     # no synthetic surface
 dotwarp=debug   # extended diagnostics: cache, holograms, witnesses, errors

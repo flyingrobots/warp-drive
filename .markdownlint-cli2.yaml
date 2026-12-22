@@ -1,0 +1,4 @@
+# Skip everything Git ignores. Without this, `markdownlint-cli2 "**/*.md"`
+# also lints build output under `target/` and tool receipts under `.parley/`.
+# The rules themselves are in `.markdownlint.yaml`.
+gitignore: true

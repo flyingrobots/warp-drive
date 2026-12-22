@@ -34,12 +34,14 @@ We already saw that nonsense. The doc is an attack surface for wasted churn.
 Update standards to a tiered policy:
 
 **Required (workspace-deny):**
+
 - correctness lints
 - `unwrap`/`expect`/`panic`/`todo`/`unimplemented`/`dbg`/`print` in production code
 - missing docs for public API
 - `unsafe` forbidden outside explicit adapter exceptions
 
 **Experimental (run manually, never workspace-deny):**
+
 - `pedantic`
 - `nursery`
 - `cargo`

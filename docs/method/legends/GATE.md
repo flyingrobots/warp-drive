@@ -1,5 +1,7 @@
 # Legend: GATE
 
+> **Archived.** METHOD was retired in this repository on 2026-12-21 and this file carries no authority. See [`docs/method/README.md`](../README.md).
+
 Gate-level work: the acceptance tests, projection adapters, FUSE semantics,
 domain design, and inode strategy that advance WARP DRIVE through its gate
 sequence.

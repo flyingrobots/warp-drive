@@ -18,7 +18,7 @@ A CLI wrapper that queries two coordinates and renders a substrate-aware
 diff. Not just text diff — basis, suffixes, witnesses, receipts. Shows
 causal divergence, not just byte divergence.
 
-```
+```text
 warp diff @main @agent-lane
 ```
 

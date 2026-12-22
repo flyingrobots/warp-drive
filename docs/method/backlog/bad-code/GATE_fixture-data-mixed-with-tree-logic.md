@@ -37,6 +37,7 @@ acceptance fixture.
 ## Resolution
 
 Split into:
+
 - `FixtureTreeData` (or a builder) — owns the node definitions and content
 - `FixtureTree::from(data: FixtureTreeData)` — builds the inode map and
   index structures from the data

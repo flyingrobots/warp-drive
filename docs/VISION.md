@@ -68,7 +68,7 @@ it is doing through trustworthy diagnostics and counters?"
 | `README.md` | Hand-authored | Project overview and quick start |
 | `docs/BEARING.md` | Generated | Current priority and recent ships |
 | `docs/VISION.md` | Generated | This document |
-| `docs/PROCESS.md` | Hand-authored | Cycle doctrine, gate lifecycle, workflow |
+| `docs/PROCESS.md` | Hand-authored | How work moves from a GitHub issue to `main`: Taskalisk, gates, workflow |
 | `docs/ENGINEERING_STANDARDS.md` | Hand-authored | Code quality, lint policy, layer rules |
 | `docs/IMPLEMENTATION_PLAN.md` | Hand-authored | Operational plan v0.0.1 → v0.1 |
 | `docs/TECHNICAL_DEEP_DIVE.md` | Hand-authored | Architecture reference |

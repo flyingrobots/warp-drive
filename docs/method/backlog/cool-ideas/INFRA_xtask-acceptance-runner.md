@@ -30,7 +30,7 @@ non-zero = failed.
 
 ## Extend to G2+
 
-```
+```text
 cargo xtask acceptance --gate g2
 cargo xtask acceptance          # runs all gates up to current
 ```

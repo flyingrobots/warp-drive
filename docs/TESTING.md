@@ -121,7 +121,7 @@ Add non-blocking first; protect `main` once it passes twice.
 Split `FixtureTree::new()` per the bad-code card. Two crates, not one —
 see [§5](#5-fixtures-library) for the boundary rationale.
 
-See: [`docs/backlog/bad-code/fixture-data-mixed-with-tree-logic.md`](backlog/bad-code/fixture-data-mixed-with-tree-logic.md)
+See: [#6](https://github.com/flyingrobots/warp-drive/issues/6). The archived card it came from is [`GATE_fixture-data-mixed-with-tree-logic.md`](method/backlog/bad-code/GATE_fixture-data-mixed-with-tree-logic.md).
 
 ### Step 4 — Integration test harness (`warp-drive-test-harness`)
 

@@ -23,7 +23,7 @@ error.
 `cargo xtask install-deps` should detect whether the extension is already
 approved and, if not, print a clear next-step message:
 
-```
+```text
 ✓ macFUSE installed.
   Action required: open System Settings → Privacy & Security and
   allow the kernel extension from "Benjamin Fleischer / macFUSE".

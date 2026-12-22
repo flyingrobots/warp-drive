@@ -6,18 +6,24 @@ provenance_level: artifact_history
 
 # BEARING
 
-This signpost summarizes direction. It does not create commitments or replace backlog items, design docs, gate records, or acceptance runs.
+This signpost summarizes direction. It does not create commitments or replace issues, design records, gate records, or acceptance runs.
 
 ## Where are we going?
 
-**Current gate:** G4a ([#20](https://github.com/flyingrobots/warp-drive/issues/20)), in progress on `gate/g4a`. It proves the write path's contract in memory: a fresh-basis write is admitted, a stale-basis write is obstructed, and `/.warp/intents/last` reports the receipt. The design's decisions are resolved and its failing tests are committed on that branch. No implementation exists yet.
+**Current gate:** G4a ([#20](https://github.com/flyingrobots/warp-drive/issues/20)). It proves the write path at the mount, over an in-memory file aperture: a save on a valid basis commits, a save on a stale basis is obstructed, and `/.warp/intents/last` reports the receipt. No implementation exists yet.
 
-Read the design on `gate/g4a`, not here. `main` carries an earlier draft of `docs/design/g4a-intent-admission-receipts.md` that still lists as open the questions the branch has since resolved.
+The design is [`docs/design/echo-file-aperture-write-path.md`](design/echo-file-aperture-write-path.md), accepted with amendments on 2026-12-21. Echo owns admission and the mount owns the filesystem membrane. The mount proposes a handle's staged bytes on the basis that handle read, and Echo's file aperture answers `Committed`, `Unchanged` or `Obstructed`. The record supersedes decisions 1 to 3 of [`g4a-intent-admission-receipts.md`](design/g4a-intent-admission-receipts.md) and that record's `flush()` and `release()` rules.
 
-**After that:** G4b ([#21](https://github.com/flyingrobots/warp-drive/issues/21)) wires the same contract to Echo. Echo has since gained a compare-and-set edit path that G4b can target; see [`docs/topics/echo-observation-seam/README.md`](topics/echo-observation-seam/README.md).
+Branch `gate/g4a` is kept for reference. Its failing tests were written against the earlier record, and nothing new is built on it.
+
+**Beside it:** Echo revises its `echo-file-aperture` contract to the criteria its owner accepted in flyingrobots/echo#719. Echo records them in its [file aperture topic](https://github.com/flyingrobots/echo/blob/main/docs/topics/FileAperture.md). The parts of G4a that consume a decision wait for that revision, so the mount is not built against types already known to change.
+
+**After that:** G4b ([#21](https://github.com/flyingrobots/warp-drive/issues/21)) puts the Echo runtime behind the same aperture. Recovery blocks it: a proposal that Echo refuses has to stay readable after its handle is released.
 
 ## What just shipped?
 
+- **The write-path design is accepted** (PR #32, 2026-12-21). It was measured against Echo before it was written: nineteen tests drive Echo's runtime through a file-aperture binding, and they now live in Echo (flyingrobots/echo#1741). The record carries fifteen invariants, each with the assertion that checks it or the work that owes one.
+- **METHOD is retired and Taskalisk is the process** (PR #34, 2026-12-21). GitHub issues are the plan. See [`docs/PROCESS.md`](PROCESS.md). `docs/method/` is an archive.
 - **The Echo seam runs in CI** (2026-12-21). Every pull request runs the three `echo-rlib` gates and lints both Echo-backed crates against a pinned Echo commit, and a daily workflow runs the same checks against Echo's `main`. The seam had gone five months without a run. See [How CI runs the seam](topics/echo-observation-seam/README.md#how-ci-runs-the-seam).
 - **Echo seam re-validated, toolchain raised to Rust 1.100.1** (2026-12-21). All three `echo-rlib` gates pass against Echo `845b53191fa4`, 2,788 commits past the commit G3 validated, with no change to the seam's source. The pin moved because Echo's crates now require Rust 1.96.0 and the old 1.90 image could no longer build them. The seam has a living reference at [`docs/topics/echo-observation-seam/`](topics/echo-observation-seam/README.md).
 - **Topic references for the FUSE method surface and the integration test harness** (PRs #25 and #28, 2026-07-23).
@@ -30,6 +36,9 @@ Read the design on `gate/g4a`, not here. `main` carries an earlier draft of `doc
 ## What feels wrong?
 
 - There is no write path. Every write is refused with `EROFS`. This is the project's thesis and it is unbuilt.
+- Echo disagrees with the accepted contract in three measured places. A valid save of identical bytes commits and makes a competing basis stale. An identical proposal on a stale basis is answered with an earlier writer's commit. The contract's types cannot tell an unknown basis from a stale one. See [Where Echo disagrees with the contract today](design/echo-file-aperture-write-path.md#where-echo-disagrees-with-the-contract-today). Echo's contract revision owes the fixes.
+- None of the eleven open issues carries Taskalisk frontmatter, so `taskalisk plan` compiles an empty graph, and G4a is not yet split into task issues. Both wait on the owner's approval of the exact issue text.
+- The repository has no Git hooks. Nothing lints before a commit or runs tests before a push.
 - The new `Echo pinned` checks are not required by branch protection, so a pull request can merge with them red. A failed daily drift run opens no issue; someone has to look at the Actions tab or the failure email.
 - The Echo backend crate has no unit tests. Its refusal branches have never executed under test.
 - `FixtureTree::new()` still mixes fixture data with tree-traversal logic ([#6](https://github.com/flyingrobots/warp-drive/issues/6)), and inode assignment is still sequential and hardcoded ([#22](https://github.com/flyingrobots/warp-drive/issues/22)). G4a defers both on purpose.

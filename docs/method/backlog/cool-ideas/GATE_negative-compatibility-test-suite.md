@@ -40,6 +40,7 @@ cargo xtask acceptance --negative
 ```
 
 Tests:
+
 - Write to read-only G1 mount → `EROFS`
 - `mkdir` on G1 → `EROFS` or `ENOSYS`, whichever is declared
 - Shared writable mmap → `ENODEV` once mmap support is wired
