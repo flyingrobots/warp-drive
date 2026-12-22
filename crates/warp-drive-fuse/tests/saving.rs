@@ -696,10 +696,13 @@ fn a_shell_redirection_saves_the_empty_file_and_then_the_content() -> Result<(),
 /// bytes every time.
 #[test]
 fn a_shell_redirection_can_succeed_although_its_content_was_refused() -> Result<(), String> {
+    // Starting `cat` closes copies of other tests' descriptors too.
+    let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
     let version = Command::new("cat")
         .arg("--version")
         .output()
         .map_err(|e| format!("cat --version: {e}"))?;
+    drop(alone);
     let version = String::from_utf8_lossy(&version.stdout).into_owned();
     let external = i32::from(version.contains("GNU coreutils"));
     println!("cat is {:?}", version.lines().next());
