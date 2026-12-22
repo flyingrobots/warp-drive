@@ -10,6 +10,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `rust-toolchain.toml` pins the toolchain for local builds, so a local build uses the same compiler as CI and the acceptance images.
+- `docs/topics/echo-observation-seam/` is the living reference for what WARP DRIVE calls in Echo, the sibling-checkout build arrangement, and the Echo commit the seam is currently validated against.
+
 - G3 passed: `/.warp/stats` and `/.warp/runtime` are live for both the
   in-memory and echo-rlib runtimes. `MountStats` counts every FUSE callback
   the adapter handles (constant-width JSON, `FOPEN_DIRECT_IO` and a zero
@@ -37,6 +40,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The Rust toolchain is raised from 1.90.0 to 1.100.1: `rust-version` in every manifest, the CI toolchain, and both Docker acceptance images. Echo's crates now require Rust 1.96.0, so the `echo-rlib` gates could no longer build on the old pin.
+- The Echo seam is re-validated against Echo `845b53191fa4` with no change to its source: G2a 38 / 38, G2b 60 / 60, and G3 74 / 74 assertions on `echo-rlib`, plus G1 29 / 29 and G3 44 / 44 in memory.
+- `docs/BEARING.md` now names G4a as the gate in progress and drops the concerns that PRs #25 through #27 resolved.
 - `NodeContent` debug output now uses bounded previews for file bytes, symlink
   targets, and directory child entries.
 - Gate status documentation now records the G2b caveat explicitly: G2b proves

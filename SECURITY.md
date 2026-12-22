@@ -10,9 +10,10 @@ Security fixes target the current `main` branch only.
 Please do **not** open a public GitHub issue for security vulnerabilities.
 
 Report privately via GitHub's Security Advisory feature:
-https://github.com/flyingrobots/warp-drive/security/advisories/new
+<https://github.com/flyingrobots/warp-drive/security/advisories/new>
 
 Include:
+
 - A description of the vulnerability and its potential impact.
 - Steps to reproduce.
 - Any proof-of-concept code (treated as confidential).

@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# © James Ross Ω FLYING•ROBOTS <https://github.com/flyingrobots>
+#
+# One pinned toolchain for local builds, CI, and both Docker acceptance
+# images. Keep this in step with `rust-version` in every manifest, the
+# `FROM rust:` line in `Dockerfile` and `xtask`'s copy-in Dockerfile template,
+# and the `toolchain:` pins in `.github/workflows/ci.yml`.
+#
+# `components` is deliberately omitted. The official `rust:` Docker images ship
+# the minimal profile, so listing `clippy`/`rustfmt` here would make rustup
+# download them inside every acceptance container. CI installs them through
+# its own toolchain step; a local rustup installs them by default.
+[toolchain]
+channel = "1.100.1"
