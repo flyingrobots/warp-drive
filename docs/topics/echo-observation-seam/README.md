@@ -94,7 +94,7 @@ They name one commit. The test `the_contract_pin_and_the_seam_pin_name_one_echo_
 To move the pin, do all of this in one pull request:
 
 1. Change `echo_ref` in `ci.yml` and the `rev` in the root `Cargo.toml` to the new Echo commit's full SHA.
-2. Refresh the two lockfiles that record the contract. `cargo check --workspace` rewrites the root `Cargo.lock`. With the sibling checkout at the new commit, `cargo check --manifest-path crates/warp-drive-fuse-echo/Cargo.toml` rewrites that crate's.
+2. Refresh the two lockfiles that record the contract. `cargo check --workspace` rewrites the root `Cargo.lock`. With the sibling checkout at the new commit, `cargo check --manifest-path crates/warp-drive-fuse-echo/Cargo.toml` rewrites that crate's. Run the same command for `crates/warp-drive-echo-backend/Cargo.toml`, whose lockfile follows the dependencies of Echo's crates: the `Dependency checks` job uses `--locked` and fails when either is out of date.
 3. Update the table under [Currently validated against](#currently-validated-against).
 
 The `Echo pinned` jobs on that pull request validate the seam at the new commit, and the workspace jobs validate the contract's callers.

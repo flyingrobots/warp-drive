@@ -446,6 +446,7 @@ Rules:
 - No duplicate crates performing the same job
 - No async runtime in domain crates unless unavoidable
 - `Cargo.lock` is committed; the lockfile is not optional for a binary workspace
+- CI runs `cargo deny check` against `deny.toml` on every pull request. An exception there needs a written reason
 - Run `cargo deny check`, `cargo audit`, `cargo machete` before each gate
 
 ---
