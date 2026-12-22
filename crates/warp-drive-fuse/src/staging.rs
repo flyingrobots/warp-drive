@@ -430,8 +430,10 @@ pub(crate) struct Unavailable;
 /// was given.
 ///
 /// Each session has a lock of its own, and the table's is held only to find
-/// one. So a call on one handle waits for that handle's save and for no
-/// other's, however long an aperture takes to decide.
+/// one. So this table makes a call on one handle wait for that handle's save
+/// and for no other's. A mount serves one call at a time today, and its
+/// in-memory aperture has one lock, so the calls of a mount still wait for
+/// each other.
 #[derive(Debug)]
 pub(crate) struct Sessions {
     table: Mutex<Table>,

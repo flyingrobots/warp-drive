@@ -13,11 +13,13 @@
 
 use std::time::Duration;
 
+use echo_file_aperture::FileObstructionReason;
 use fuser::{Errno, FileHandle, FopenFlags, INodeNo, OpenFlags};
 use warp_drive_core::{FixtureTree, Ino, NodeKind, WARP_STATS_INO};
 
-use super::{ATTR_TTL, FuseAdapter, NO_SESSION, Presentation};
-use crate::staging::SESSION_BYTE_LIMIT;
+use super::{ATTR_TTL, FuseAdapter, NO_SESSION, Presentation, not_saved};
+use crate::operations::OperationIds;
+use crate::staging::{SESSION_BYTE_LIMIT, SaveError};
 use crate::stats::{GateLabel, MountStats, RuntimeLabel, WriteCall};
 
 /// `/README.md`, a content file.
@@ -690,4 +692,62 @@ fn only_a_regular_file_on_a_staging_mount_is_given_no_lifetime() {
     ] {
         assert_eq!(writable.ttl(kind), ATTR_TTL);
     }
+}
+
+/// Each way a save can end without saving has the errno the method surface
+/// topic gives it. Only a stale basis is `ESTALE`, and only an outcome that
+/// is not known is `EIO`.
+#[test]
+fn every_save_that_is_not_made_has_its_documented_errno() {
+    let refused = |kind| SaveError::Refused(kind);
+    for (reason, errno) in [
+        (SaveError::Stale, libc::ESTALE),
+        (SaveError::Undecided, libc::EIO),
+        (refused(FileObstructionReason::StaleBasis), libc::ESTALE),
+        (refused(FileObstructionReason::PolicyDenied), libc::EACCES),
+        (
+            refused(FileObstructionReason::FootprintConflict),
+            libc::EBUSY,
+        ),
+        (refused(FileObstructionReason::UnresolvedSite), libc::ENXIO),
+        (refused(FileObstructionReason::UnknownBasis), libc::ENODATA),
+        (
+            refused(FileObstructionReason::MissingEvidence),
+            libc::ENODATA,
+        ),
+    ] {
+        assert_eq!(not_saved(reason).code(), errno, "{reason:?}");
+    }
+}
+
+/// A save can come between the lookup and the open of one `open()` call. A
+/// file saved longer then is not opened with the length the lookup gave.
+#[test]
+fn a_file_saved_longer_between_its_lookup_and_its_open_is_refused() {
+    let adapter = OperationIds::for_new_mount()
+        .ok()
+        .and_then(|ids| Some(writable_adapter()?.saving(ids)));
+    assert!(adapter.is_some());
+    let Some(adapter) = adapter else { return };
+    let look_up = || {
+        let node = adapter.tree.get(README)?;
+        let attr = adapter.attr(node).ok()?;
+        adapter.looked_up(node, attr).ok().map(|attr| attr.ino)
+    };
+    let opened = |number: Option<INodeNo>, flags| {
+        adapter
+            .open_node(number.unwrap_or(INodeNo(0)), OpenFlags(flags))
+            .map(|(handle, _)| handle)
+            .map_err(|errno| errno.code())
+    };
+    let (looked_up_before, writer) = (look_up(), look_up());
+    let handle = opened(writer, libc::O_WRONLY);
+    let end = u64::try_from(saved(README).len()).unwrap_or_default();
+    let handle = handle.unwrap_or(NEVER_OPENED);
+    let longer = adapter.stage_write(README, handle, end, b"longer", OpenFlags(libc::O_WRONLY));
+    assert!(longer.is_ok());
+    assert!(adapter.sync(WriteCall::Fsync, README, handle).is_ok());
+
+    assert_eq!(opened(looked_up_before, libc::O_RDONLY), Err(libc::ESTALE));
+    assert!(opened(look_up(), libc::O_RDONLY).is_ok());
 }
