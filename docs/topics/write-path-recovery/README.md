@@ -134,13 +134,14 @@ A record also names the host file site it was made for. For that name to mean th
 
 Yes, with one limit.
 
-The evidence is a test in Echo's witness package, `echo_returns_the_request_of_a_save_it_did_not_commit_before_and_after_a_restart` in `tests/file-aperture-host-consumer/conformance.rs`. It was written for this investigation, in Echo commit [`9f713072b`](https://github.com/flyingrobots/echo/commit/9f713072b) on the branch `echo/obstructed-submission-bytes`. That branch is not on Echo's `main` yet: it waits behind flyingrobots/echo#1759. It submits a save on a basis the site has left, which Echo obstructs as `BasisChanged`, and a save under a capability the host did not grant, which Echo's admission policy refuses. For each it asks the runtime for the envelope it witnessed, with `WorldlineRuntime::witnessed_submission_envelope`. Then it drops the host, opens a fresh one on the same filesystem log, and asks again. It shows that:
+The evidence is a test in Echo's witness package, `echo_returns_the_request_of_a_save_it_did_not_commit_before_and_after_a_restart` in `tests/file-aperture-host-consumer/conformance.rs`. It was written for this investigation and merged in flyingrobots/echo#1761, which is Echo's `main` at [`58b34594c`](https://github.com/flyingrobots/echo/commit/58b34594c). It submits a save on a basis the site has left, which Echo obstructs as `BasisChanged`, and a save under a capability the host did not grant, which Echo's admission policy refuses. For each it asks the runtime for the envelope it witnessed, with `WorldlineRuntime::witnessed_submission_envelope`. Then it drops the host, opens a fresh one on the same filesystem log, and asks again. It shows that:
 
 - the runtime returns the envelope for both, and the canonical bytes of the invocation in it hold the proposed bytes;
-- a fresh host on the same log returns the same bytes for both;
-- the runtime returns nothing for a submission it never saw.
+- a fresh host on the same log returns the same bytes for both, and after a Tick of its own still reports the first save as obstructed and the second as refused;
+- the runtime returns nothing for a submission it never saw;
+- a returned request is no sign of a failed save: the runtime returns the request of a save that committed, and of one still waiting for its Tick.
 
-The limit: what comes back is a whole invocation in Echo's canonical encoding. `EchoOperationInvocation::from_canonical_bytes` decodes it, and the decoded value has accessors for the node, the basis, the grant and the budget, and none for the replacement bytes. The test finds the proposed bytes as a run of bytes inside the encoding. A mount that wanted them back would have to read Echo's encoding itself, which is Echo's representation and not a contract.
+The limit: what comes back is a whole invocation in Echo's canonical encoding. `EchoOperationInvocation::from_canonical_bytes` decodes it, and the decoded value has accessors for the node, the basis, the grant and the budget, and none for the replacement bytes. That is read from Echo's source, and no test would notice an accessor appearing. The test finds the proposed bytes as a run of bytes inside the encoding. A mount that wanted them back would have to read Echo's encoding itself, which is Echo's representation and not a contract.
 
 Two more things bear on using Echo's log for recovery, and neither was tested:
 
