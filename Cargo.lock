@@ -583,6 +583,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "system_error"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b52ada790ecca61aa8e561eba96355deb41b9b1b796dd3c965e74a590e9734a3"
+
+[[package]]
 name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -721,6 +727,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
+name = "vmap"
+version = "0.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "58dc9bf6fc1f05e86dc98f03e3bf89dacfd5098734ee0aad1d8d6a45b38856a2"
+dependencies = [
+ "libc",
+ "system_error",
+ "winapi",
+]
+
+[[package]]
 name = "warp-drive-core"
 version = "0.0.1"
 
@@ -736,6 +753,7 @@ dependencies = [
  "rustix",
  "tracing",
  "tracing-subscriber",
+ "vmap",
  "warp-drive-core",
 ]
 

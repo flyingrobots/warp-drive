@@ -36,3 +36,4 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 rustix             = { workspace = true }
+vmap               = { workspace = true }

@@ -28,10 +28,14 @@
 //!   environment, regardless of `WARP_DRIVE_REQUIRE_FUSE` — these mean
 //!   something is actually broken, not merely absent.
 
+mod environment;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+pub(crate) use environment::MountOutcome;
 
 /// Counts the mounts this test process has started, so each gets its own
 /// mount point.
@@ -68,15 +72,6 @@ impl std::fmt::Display for MountAttemptError {
     }
 }
 
-/// What a caller should do about a [`MountAttemptError`]: skip the test, or
-/// fail it with a message.
-pub(crate) enum MountOutcome {
-    /// A legitimate, visible skip — print the reason and return early.
-    Skip(String),
-    /// A hard failure — the caller should fail the test with this message.
-    Fail(String),
-}
-
 /// Mount the in-memory fixture, or decide whether the caller should skip
 /// or fail based on `WARP_DRIVE_REQUIRE_FUSE`.
 ///
@@ -89,15 +84,7 @@ pub(crate) enum MountOutcome {
 /// on.
 pub(crate) fn mount_or_decide(gate: &str, mount_args: &[&str]) -> Result<MountGuard, MountOutcome> {
     MountGuard::mount_in_memory(gate, mount_args).map_err(|err| match err {
-        MountAttemptError::Unavailable(reason) => {
-            if std::env::var_os("WARP_DRIVE_REQUIRE_FUSE").is_some() {
-                MountOutcome::Fail(format!(
-                    "WARP_DRIVE_REQUIRE_FUSE is set, but FUSE is unavailable: {reason}"
-                ))
-            } else {
-                MountOutcome::Skip(reason)
-            }
-        }
+        MountAttemptError::Unavailable(reason) => environment::outcome_without_fuse(reason),
         MountAttemptError::Failed(reason) => MountOutcome::Fail(reason),
     })
 }
@@ -127,11 +114,7 @@ impl MountGuard {
         gate: &str,
         mount_args: &[&str],
     ) -> Result<Self, MountAttemptError> {
-        if !Path::new("/dev/fuse").exists() {
-            return Err(MountAttemptError::Unavailable(
-                "/dev/fuse not present in this environment".to_owned(),
-            ));
-        }
+        environment::fuse_device().map_err(MountAttemptError::Unavailable)?;
 
         // Tests in one binary run on parallel threads of one process, so the
         // process ID alone would give two mounts of the same gate the same
