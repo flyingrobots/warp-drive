@@ -5,7 +5,7 @@
 
 **Status:** findings of a bounded investigation for [#68](https://github.com/flyingrobots/warp-drive/issues/68), 2026-12-22. It recommends and decides nothing. No behavior of any mount changed.
 **Tests:** `crates/warp-drive-fuse/tests/speculation_scope.rs`, on a filesystem made for them, `tests/support/scope_fs.rs`. It is not WARP DRIVE. Every test named on this page is in that file unless another is given.
-**Measured on:** kernel 7.2.12 (OrbStack, arm64), as root and as an ordinary user. CI runs the same tests on its own kernel. Kernel source is cited at tag `v7.0` unless another is given.
+**Measured on:** kernel 7.2.12 (OrbStack, arm64), as root and as an ordinary user, and kernel 7.0.0-1021-aws (CI), as an ordinary user. Every result was the same on both. The 45-second test ran on the first only. Kernel source is cited at tag `v7.0` unless another is given.
 
 A write on a WARP DRIVE mount is a proposal, private until it is admitted. Private to what? The experimental staging mount answers: to one `open()`. Each open has a kernel node of its own, and the kernel then keeps no lease, lock or mapping for the file as a whole. The owner accepted ineffective leases for that experiment and refused them for a mount that saves. He asked for three alternatives to be measured:
 
@@ -141,7 +141,7 @@ The client cannot ask for a lease before step 3, so no open is ever without its 
 | A file its owner may not write, mode `0444`. Git makes them | An ordinary user's server cannot open it, and the probe then refuses the client. If the server's own thread is told a writable mode, it works, and the client still sees `0444` | The same |
 | Running a program from the mount | Works if opens for running are not guarded. The kernel marks them, and with a node for each open the guard of a reader is on another node. With one node for a file it fails with `ETXTBSY` while anybody has the file open | `a_file_can_be_run_beside_a_guard_only_if_the_guard_is_on_another_node` |
 | The server is killed while it guards an open | It ends, and the mount can be taken away once the client closes | `a_guarding_server_can_be_killed_and_its_mount_taken_away` |
-| Cost | 7 more requests for each open and close, 15 in place of 8. In six pairs of runs an open and close took between 0.8 and 2.2 times as long with the guard, 48 to 181 µs in all, so the time is too noisy to give one figure | `a_guard_adds_a_handful_of_requests_to_each_open` |
+| Cost | 7 more requests for each open and close, 15 in place of 8. In seven pairs of runs an open and close took between 0.8 and 2.2 times as long with the guard, 48 to 181 µs in all, so the time is too noisy to give one figure | `a_guard_adds_a_handful_of_requests_to_each_open` |
 
 `EAGAIN` is what Linux says when a lease conflicts with another open. It is true here: another process does have the file open. A program that retries until it gets a lease would retry for ever, as it would beside any long-lived writer.
 
