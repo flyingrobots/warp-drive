@@ -32,7 +32,7 @@ use warp_drive_core::FixtureTree;
 /// Returns the reason when the mount is broken, or absent while
 /// `WARP_DRIVE_REQUIRE_FUSE` is set.
 fn mounted_g1() -> Result<Option<MountGuard>, String> {
-    match support::mount_or_decide("g1") {
+    match support::mount_or_decide("g1", &[]) {
         Ok(guard) => Ok(Some(guard)),
         Err(MountOutcome::Skip(reason)) => {
             println!(

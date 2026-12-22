@@ -1182,6 +1182,7 @@ dependencies = [
  "echo-file-aperture",
  "fuser",
  "libc",
+ "nix",
  "tracing",
  "tracing-subscriber",
  "warp-drive-core",

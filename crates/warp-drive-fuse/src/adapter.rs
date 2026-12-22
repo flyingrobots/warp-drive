@@ -19,24 +19,32 @@
 //! come from its projection in Echo's file aperture (see [`ContentSites`]),
 //! which the adapter fills from the tree when it is built.
 //!
+//! The adapter also answers every write-adjacent call. On a read-only mount
+//! the kernel refuses a mutation before the adapter sees it. On a writable
+//! one (see [`Presentation`]) each call arrives here, is counted, and gets
+//! the reply [`write_call_reply`] names. Nothing is written by any of them:
+//! `docs/topics/fuse-method-surface/README.md` holds the table.
+//!
 //! **Layer:** platform (FUSE glue; depends on `warp-drive-core` and, through
 //! [`ContentSites`], on Echo's `echo-file-aperture` contract).
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use echo_file_aperture::{FileApertureError, FileContentProjection};
 use fuser::{
-    Errno, FileAttr, FileHandle, FileType, FopenFlags, Generation, INodeNo, LockOwner, OpenAccMode,
-    OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen,
-    ReplyStatfs, Request,
+    BsdFileFlags, CopyFileRangeFlags, Errno, FileAttr, FileHandle, FileType, FopenFlags,
+    Generation, INodeNo, LockOwner, OpenAccMode, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate,
+    ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
+    TimeOrNow, WriteFlags,
 };
 use warp_drive_core::{FixtureTree, Ino, NodeContent, NodeKind, VirtualNode, WARP_STATS_INO};
 
 use crate::sites::ContentSites;
-use crate::stats::MountStats;
+use crate::stats::{MountStats, WriteCall};
 
 /// Kernel attribute cache TTL for ordinary (non-diagnostic) inodes.
 ///
@@ -54,6 +62,87 @@ const ATTR_TTL: Duration = Duration::from_secs(1);
 /// the corresponding content-cache guarantee).
 const STATS_TTL: Duration = Duration::ZERO;
 
+/// The errno of an operation the mount does not support.
+///
+/// On Linux `ENOTSUP` and `EOPNOTSUPP` are one number, 95, so this is the
+/// `EOPNOTSUPP` the G4a record names and the one that makes the kernel fall
+/// back from `copy_file_range` to an ordinary copy. On macOS they are two
+/// numbers, and `ENOTSUP` is the one that reads "Operation not supported".
+const UNSUPPORTED: Errno = Errno::ENOTSUP;
+
+/// Who a mount says owns its nodes, and which of them carry a write bit.
+///
+/// The mount passes `default_permissions`, so the kernel checks these bits
+/// itself and the adapter never sees a call they stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Presentation {
+    /// A read-only mount, as G1 defined it: every node owned by root, and no
+    /// write bit on a file or a directory.
+    ReadOnly,
+    /// A writable mount: every node owned by the user who mounted it. A
+    /// content file and a directory carry the owner's write bit, so the
+    /// kernel hands the adapter the owner's mutating calls. A diagnostic
+    /// file is never writable.
+    Writable {
+        /// The owner's user ID.
+        uid: u32,
+        /// The owner's group ID.
+        gid: u32,
+    },
+}
+
+impl Presentation {
+    /// The permission bits of a node of `kind`. `is_content` says whether a
+    /// regular file is a content file or a diagnostic.
+    const fn mode(self, kind: NodeKind, is_content: bool) -> u16 {
+        match (kind, self) {
+            (NodeKind::Symlink, _) => 0o777,
+            (NodeKind::Directory, Self::ReadOnly) => 0o555,
+            (NodeKind::Directory, Self::Writable { .. }) => 0o755,
+            (NodeKind::RegularFile, Self::Writable { .. }) if is_content => 0o644,
+            (NodeKind::RegularFile, _) => 0o444,
+        }
+    }
+
+    /// The user and group that own every node.
+    const fn owner(self) -> (u32, u32) {
+        match self {
+            Self::ReadOnly => (0, 0),
+            Self::Writable { uid, gid } => (uid, gid),
+        }
+    }
+}
+
+/// What the adapter replies to a write-adjacent call: success, or the errno
+/// that refuses it.
+///
+/// No call is answered `ENOSYS`. The kernel reads that as "never ask again"
+/// and stops sending the call for the life of the mount.
+const fn write_call_reply(call: WriteCall) -> Result<(), Errno> {
+    match call {
+        // The G4a perimeter supports none of these: no namespace change, no
+        // metadata change, no space reservation and no extended attribute.
+        WriteCall::Create
+        | WriteCall::Mknod
+        | WriteCall::Mkdir
+        | WriteCall::Unlink
+        | WriteCall::Rmdir
+        | WriteCall::Rename
+        | WriteCall::Symlink
+        | WriteCall::Link
+        | WriteCall::Setattr
+        | WriteCall::Fallocate
+        | WriteCall::Setxattr
+        | WriteCall::Removexattr
+        | WriteCall::CopyFileRange => Err(UNSUPPORTED),
+        // `open()` refuses every open for writing with `EROFS`, so no handle
+        // can carry a write. One that arrived gets the answer the open got.
+        WriteCall::Write => Err(Errno::EROFS),
+        // Every handle is clean, and a clean handle has nothing to submit.
+        WriteCall::Fsync | WriteCall::Fsyncdir | WriteCall::Flush => Ok(()),
+    }
+}
+
 /// FUSE filesystem adapter over a domain [`FixtureTree`], with live mount
 /// diagnostics.
 ///
@@ -64,6 +153,7 @@ pub(crate) struct FuseAdapter {
     tree: FixtureTree,
     stats: MountStats,
     sites: ContentSites,
+    presentation: Presentation,
 }
 
 impl FuseAdapter {
@@ -79,8 +169,55 @@ impl FuseAdapter {
     }
 
     /// Wrap a tree, its stats and content sites that were observed already.
+    /// The adapter presents a read-only mount until [`Self::presenting`]
+    /// says otherwise.
     const fn with_sites(tree: FixtureTree, stats: MountStats, sites: ContentSites) -> Self {
-        Self { tree, stats, sites }
+        Self {
+            tree,
+            stats,
+            sites,
+            presentation: Presentation::ReadOnly,
+        }
+    }
+
+    /// The same adapter, presenting its nodes as `presentation` says.
+    pub(crate) fn presenting(mut self, presentation: Presentation) -> Self {
+        self.presentation = presentation;
+        self
+    }
+
+    /// Count a write-adjacent call and give its reply: success, or the errno
+    /// that refuses it.
+    fn answer(&self, call: WriteCall) -> Result<(), Errno> {
+        self.stats.record_write_call(call);
+        let reply = write_call_reply(call);
+        if let Err(errno) = reply {
+            tracing::debug!(
+                call = call.key(),
+                errno = errno.code(),
+                "write-adjacent call refused"
+            );
+        }
+        reply
+    }
+
+    /// Count a write-adjacent call and give the errno that refuses it.
+    ///
+    /// For the calls whose reply is a new entry, new attributes, an opened
+    /// file or a byte count. The adapter has none of those to give, so a call
+    /// [`write_call_reply`] does not refuse is answered `EIO` here and never
+    /// with a success it would have to invent.
+    fn refuse(&self, call: WriteCall) -> Errno {
+        self.answer(call).err().unwrap_or(Errno::EIO)
+    }
+
+    /// Count a write-adjacent call whose reply carries no data, and send its
+    /// reply.
+    fn answer_empty(&self, call: WriteCall, reply: ReplyEmpty) {
+        match self.answer(call) {
+            Ok(()) => reply.ok(),
+            Err(errno) => reply.error(errno),
+        }
     }
 
     /// The bytes `read()` serves for `ino`, or the errno it replies.
@@ -108,7 +245,39 @@ impl FuseAdapter {
         let size = self
             .content(node.ino)?
             .map_or_else(|| node.size(), |projection| projection.byte_len);
-        Ok(node_attr_with_size(node, size))
+        Ok(self.node_attr(node, size))
+    }
+
+    /// The attributes of `node` with `size` as its size, owned and permitted
+    /// as the mount's [`Presentation`] says.
+    ///
+    /// The size is passed in because the tree does not always hold it: a
+    /// content file's is its projection's length (see [`Self::attr`]), and
+    /// the live stats inode's is the length of a fresh snapshot.
+    fn node_attr(&self, node: &VirtualNode, size: u64) -> FileAttr {
+        let is_content = self.sites.site(node.ino).is_some();
+        let (uid, gid) = self.presentation.owner();
+        let nlink: u32 = match node.kind {
+            NodeKind::Directory => 2,
+            NodeKind::RegularFile | NodeKind::Symlink => 1,
+        };
+        FileAttr {
+            ino: INodeNo(node.ino.0),
+            size,
+            blocks: 0,
+            atime: SystemTime::UNIX_EPOCH,
+            mtime: SystemTime::UNIX_EPOCH,
+            ctime: SystemTime::UNIX_EPOCH,
+            crtime: SystemTime::UNIX_EPOCH,
+            kind: fuse_kind(node.kind),
+            perm: self.presentation.mode(node.kind, is_content),
+            nlink,
+            uid,
+            gid,
+            rdev: 0,
+            blksize: 4096,
+            flags: 0,
+        }
     }
 
     /// The projection of `ino` if it is a content file, and `None` if it is
@@ -162,42 +331,6 @@ const fn fuse_kind(kind: NodeKind) -> FileType {
     }
 }
 
-/// Build a fuser [`FileAttr`] from a domain [`VirtualNode`] and the size to
-/// report for it.
-///
-/// The size is passed in because the tree does not always hold it: a content
-/// file's is its projection's length (see `FuseAdapter::attr`), and the live
-/// stats inode's is the length of a fresh snapshot.
-fn node_attr_with_size(node: &VirtualNode, size: u64) -> FileAttr {
-    let kind = fuse_kind(node.kind);
-    let perm: u16 = match node.kind {
-        NodeKind::Directory => 0o555,
-        NodeKind::RegularFile => 0o444,
-        NodeKind::Symlink => 0o777,
-    };
-    let nlink: u32 = match node.kind {
-        NodeKind::Directory => 2,
-        NodeKind::RegularFile | NodeKind::Symlink => 1,
-    };
-    FileAttr {
-        ino: INodeNo(node.ino.0),
-        size,
-        blocks: 0,
-        atime: SystemTime::UNIX_EPOCH,
-        mtime: SystemTime::UNIX_EPOCH,
-        ctime: SystemTime::UNIX_EPOCH,
-        crtime: SystemTime::UNIX_EPOCH,
-        kind,
-        perm,
-        nlink,
-        uid: 0,
-        gid: 0,
-        rdev: 0,
-        blksize: 4096,
-        flags: 0,
-    }
-}
-
 /// Open-reply flags for a successfully opened inode.
 ///
 /// The stats inode gets `FOPEN_DIRECT_IO` so the kernel page cache cannot
@@ -242,11 +375,7 @@ impl fuser::Filesystem for FuseAdapter {
         if let Some(node) = self.tree.lookup(Ino(parent.0), name.as_bytes()) {
             if let Some(stats_node) = self.live_stats_node(node.ino) {
                 let size = self.stats.snapshot_json().len() as u64;
-                reply.entry(
-                    &STATS_TTL,
-                    &node_attr_with_size(stats_node, size),
-                    Generation(0),
-                );
+                reply.entry(&STATS_TTL, &self.node_attr(stats_node, size), Generation(0));
             } else {
                 match self.attr(node) {
                     Ok(attr) => reply.entry(&ATTR_TTL, &attr, Generation(0)),
@@ -264,7 +393,7 @@ impl fuser::Filesystem for FuseAdapter {
         let ino = Ino(ino.0);
         if let Some(stats_node) = self.live_stats_node(ino) {
             let size = self.stats.snapshot_json().len() as u64;
-            reply.attr(&STATS_TTL, &node_attr_with_size(stats_node, size));
+            reply.attr(&STATS_TTL, &self.node_attr(stats_node, size));
             return;
         }
         match self.tree.get(ino).map(|node| self.attr(node)) {
@@ -286,10 +415,17 @@ impl fuser::Filesystem for FuseAdapter {
         }
     }
 
+    /// Open a regular file.
+    ///
+    /// An open for writing is refused with `EROFS` on every mount. A
+    /// read-only mount never delivers one, because the kernel refuses it
+    /// first with the same errno. A writable mount does, and the refusal
+    /// stands until content writes are admitted: no handle is ever open for
+    /// writing, so every handle is clean.
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         self.stats.record_open();
         if flags.acc_mode() != OpenAccMode::O_RDONLY {
-            tracing::debug!("write open rejected (read-only mount)");
+            tracing::debug!(ino = ino.0, "open for writing refused");
             reply.error(Errno::EROFS);
             return;
         }
@@ -463,13 +599,276 @@ impl fuser::Filesystem for FuseAdapter {
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
         reply.statfs(0, 0, 0, self.tree.node_count(), 0, 4096, 255, 0);
     }
+
+    // ── Write-adjacent calls ────────────────────────────────────────────
+    //
+    // Each override below counts its call and sends the reply
+    // `write_call_reply` names. None changes anything. On a read-only mount
+    // the kernel answers a mutation with `EROFS` and only `flush`, `fsync`
+    // and `fsyncdir` arrive.
+
+    /// Create and open a regular file. Not supported.
+    fn create(
+        &self,
+        _req: &Request,
+        _parent: INodeNo,
+        _name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        _flags: i32,
+        reply: ReplyCreate,
+    ) {
+        reply.error(self.refuse(WriteCall::Create));
+    }
+
+    /// Create a file node. Not supported.
+    fn mknod(
+        &self,
+        _req: &Request,
+        _parent: INodeNo,
+        _name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        _rdev: u32,
+        reply: ReplyEntry,
+    ) {
+        reply.error(self.refuse(WriteCall::Mknod));
+    }
+
+    /// Create a directory. Not supported.
+    fn mkdir(
+        &self,
+        _req: &Request,
+        _parent: INodeNo,
+        _name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        reply: ReplyEntry,
+    ) {
+        reply.error(self.refuse(WriteCall::Mkdir));
+    }
+
+    /// Remove a file. Not supported.
+    fn unlink(&self, _req: &Request, _parent: INodeNo, _name: &OsStr, reply: ReplyEmpty) {
+        self.answer_empty(WriteCall::Unlink, reply);
+    }
+
+    /// Remove a directory. Not supported.
+    fn rmdir(&self, _req: &Request, _parent: INodeNo, _name: &OsStr, reply: ReplyEmpty) {
+        self.answer_empty(WriteCall::Rmdir, reply);
+    }
+
+    /// Create a symbolic link. Not supported.
+    fn symlink(
+        &self,
+        _req: &Request,
+        _parent: INodeNo,
+        _link_name: &OsStr,
+        _target: &Path,
+        reply: ReplyEntry,
+    ) {
+        reply.error(self.refuse(WriteCall::Symlink));
+    }
+
+    /// Rename or move an entry, onto an existing one or not. Not supported.
+    fn rename(
+        &self,
+        _req: &Request,
+        _parent: INodeNo,
+        _name: &OsStr,
+        _newparent: INodeNo,
+        _newname: &OsStr,
+        _flags: RenameFlags,
+        reply: ReplyEmpty,
+    ) {
+        self.answer_empty(WriteCall::Rename, reply);
+    }
+
+    /// Create a hard link. Not supported.
+    fn link(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _newparent: INodeNo,
+        _newname: &OsStr,
+        reply: ReplyEntry,
+    ) {
+        reply.error(self.refuse(WriteCall::Link));
+    }
+
+    /// Change a node's mode, owner, size or times. Not supported, whichever
+    /// of them the call names: `chmod`, `chown`, `truncate` and `utimens`
+    /// all arrive here.
+    fn setattr(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _mode: Option<u32>,
+        _uid: Option<u32>,
+        _gid: Option<u32>,
+        _size: Option<u64>,
+        _atime: Option<TimeOrNow>,
+        _mtime: Option<TimeOrNow>,
+        _ctime: Option<SystemTime>,
+        _fh: Option<FileHandle>,
+        _crtime: Option<SystemTime>,
+        _chgtime: Option<SystemTime>,
+        _bkuptime: Option<SystemTime>,
+        _flags: Option<BsdFileFlags>,
+        reply: ReplyAttr,
+    ) {
+        reply.error(self.refuse(WriteCall::Setattr));
+    }
+
+    /// Write bytes to an open file. Refused with `EROFS`, as the open for
+    /// writing that would have had to come first is.
+    fn write(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _offset: u64,
+        _data: &[u8],
+        _write_flags: WriteFlags,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        reply.error(self.refuse(WriteCall::Write));
+    }
+
+    /// One `close()` of a descriptor.
+    ///
+    /// Succeeds: every handle is clean, and a clean handle has nothing to
+    /// submit. Refusing it would fail the `close()` of a file that was only
+    /// read. `fuser`'s default answers `ENOSYS`, which the kernel also turns
+    /// into success, but it then stops sending `flush` at all. The write
+    /// path needs every one of them.
+    fn flush(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _lock_owner: LockOwner,
+        reply: ReplyEmpty,
+    ) {
+        self.answer_empty(WriteCall::Flush, reply);
+    }
+
+    /// Synchronize an open file.
+    ///
+    /// Succeeds, for the reason `flush` does: a clean handle holds nothing
+    /// the mount accepted and has not stored.
+    fn fsync(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.answer_empty(WriteCall::Fsync, reply);
+    }
+
+    /// Synchronize an open directory.
+    ///
+    /// Succeeds: no namespace change is ever accepted, so a directory has
+    /// nothing unsynchronized.
+    fn fsyncdir(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.answer_empty(WriteCall::Fsyncdir, reply);
+    }
+
+    /// Set an extended attribute. Not supported.
+    fn setxattr(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _name: &OsStr,
+        _value: &[u8],
+        _flags: i32,
+        _position: u32,
+        reply: ReplyEmpty,
+    ) {
+        self.answer_empty(WriteCall::Setxattr, reply);
+    }
+
+    /// Remove an extended attribute. Not supported.
+    fn removexattr(&self, _req: &Request, _ino: INodeNo, _name: &OsStr, reply: ReplyEmpty) {
+        self.answer_empty(WriteCall::Removexattr, reply);
+    }
+
+    /// Reserve, or punch a hole in, a file's space. Not supported.
+    fn fallocate(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _offset: u64,
+        _length: u64,
+        _mode: i32,
+        reply: ReplyEmpty,
+    ) {
+        self.answer_empty(WriteCall::Fallocate, reply);
+    }
+
+    /// Copy bytes from one open file to another inside the mount.
+    ///
+    /// Not supported. The kernel answers this errno by copying with ordinary
+    /// reads and writes, which reach `read` and `write`.
+    fn copy_file_range(
+        &self,
+        _req: &Request,
+        _ino_in: INodeNo,
+        _fh_in: FileHandle,
+        _offset_in: u64,
+        _ino_out: INodeNo,
+        _fh_out: FileHandle,
+        _offset_out: u64,
+        _len: u64,
+        _flags: CopyFileRangeFlags,
+        reply: ReplyWrite,
+    ) {
+        reply.error(self.refuse(WriteCall::CopyFileRange));
+    }
+
+    /// macOS only: rename the volume. Not supported. No gate runs on macOS,
+    /// so this refusal is not counted in `/.warp/stats`.
+    #[cfg(target_os = "macos")]
+    fn setvolname(&self, _req: &Request, _name: &OsStr, reply: ReplyEmpty) {
+        reply.error(UNSUPPORTED);
+    }
+
+    /// macOS only: exchange the contents of two files. Not supported, and
+    /// not counted, as with `setvolname`.
+    #[cfg(target_os = "macos")]
+    fn exchange(
+        &self,
+        _req: &Request,
+        _parent: INodeNo,
+        _name: &OsStr,
+        _newparent: INodeNo,
+        _newname: &OsStr,
+        _options: u64,
+        reply: ReplyEmpty,
+    ) {
+        reply.error(UNSUPPORTED);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FuseAdapter, is_live_stats, open_reply_flags, slice_bytes};
+    use super::{
+        FuseAdapter, Presentation, is_live_stats, open_reply_flags, slice_bytes, write_call_reply,
+    };
     use crate::sites::ContentSites;
-    use crate::stats::{GateLabel, MountStats, RuntimeLabel};
+    use crate::stats::{GateLabel, MountStats, RuntimeLabel, WriteCall};
     use fuser::{Errno, FopenFlags};
     use warp_drive_core::{ContentFile, FixtureTree, Ino, NodeContent, NodeKind, WARP_STATS_INO};
 
@@ -698,5 +1097,213 @@ mod tests {
         assert_eq!(served(&adapter, Ino(4)), Err(Errno::EISDIR.code()));
         assert_eq!(served(&adapter, Ino(9)), Err(Errno::EISDIR.code()));
         assert_eq!(served(&adapter, Ino(999)), Err(Errno::ENOENT.code()));
+    }
+
+    /// The write-adjacent calls the mount does not support.
+    const UNSUPPORTED_CALLS: [WriteCall; 13] = [
+        WriteCall::Create,
+        WriteCall::Mknod,
+        WriteCall::Mkdir,
+        WriteCall::Unlink,
+        WriteCall::Rmdir,
+        WriteCall::Rename,
+        WriteCall::Symlink,
+        WriteCall::Link,
+        WriteCall::Setattr,
+        WriteCall::Fallocate,
+        WriteCall::Setxattr,
+        WriteCall::Removexattr,
+        WriteCall::CopyFileRange,
+    ];
+
+    /// The write-adjacent calls a clean handle answers with success.
+    const SYNC_CALLS: [WriteCall; 3] = [WriteCall::Fsync, WriteCall::Fsyncdir, WriteCall::Flush];
+
+    /// The errno that refuses `call`, or `None` if the mount lets it succeed.
+    fn refusal_code(call: WriteCall) -> Option<i32> {
+        write_call_reply(call).err().map(Errno::code)
+    }
+
+    /// Golden: each unsupported operation has the one errno the topic names.
+    #[test]
+    fn every_unsupported_write_call_is_refused_as_not_supported() {
+        for call in UNSUPPORTED_CALLS {
+            assert_eq!(refusal_code(call), Some(libc::ENOTSUP), "{}", call.key());
+        }
+    }
+
+    /// No handle is open for writing until content writes are admitted, so a
+    /// `write` that reached the adapter would be refused like the open was.
+    #[test]
+    fn a_write_is_refused_as_a_read_only_file_system() {
+        assert_eq!(refusal_code(WriteCall::Write), Some(libc::EROFS));
+    }
+
+    /// Every handle is clean, and a clean handle has nothing to submit, so
+    /// `close()` and `fsync()` succeed. Refusing `flush` would fail the
+    /// `close()` of every file that was only read.
+    #[test]
+    fn flush_fsync_and_fsyncdir_succeed() {
+        for call in SYNC_CALLS {
+            assert_eq!(refusal_code(call), None, "{}", call.key());
+        }
+    }
+
+    #[test]
+    fn every_write_call_is_unsupported_or_the_write_or_a_sync() {
+        let covered = UNSUPPORTED_CALLS.len() + 1 + SYNC_CALLS.len();
+
+        assert_eq!(covered, WriteCall::ALL.len());
+        for call in WriteCall::ALL {
+            let named = UNSUPPORTED_CALLS.contains(&call)
+                || SYNC_CALLS.contains(&call)
+                || call == WriteCall::Write;
+            assert!(named, "{} has no documented answer", call.key());
+        }
+    }
+
+    /// Deleting an override would compile: `fuser`'s default would take its
+    /// place and answer `ENOSYS`. `write`, `fallocate` and `copy_file_range`
+    /// cannot be reached through a mount yet, so no mount test would notice.
+    /// This one reads the adapter's source and finds every override.
+    #[test]
+    fn every_write_adjacent_method_is_overridden_in_the_adapter() {
+        let source = include_str!("adapter.rs");
+
+        for call in WriteCall::ALL {
+            let method = call.key().trim_end_matches("_count");
+            assert!(
+                source.contains(&format!("\n    fn {method}(")),
+                "the adapter has no override of `{method}`"
+            );
+        }
+    }
+
+    /// `ENOSYS` makes the kernel stop sending a call for the life of the
+    /// mount, which would hide later support for it. No call is answered so.
+    #[test]
+    fn no_write_call_is_answered_with_enosys() {
+        for call in WriteCall::ALL {
+            assert_ne!(refusal_code(call), Some(libc::ENOSYS), "{}", call.key());
+        }
+    }
+
+    #[test]
+    fn answering_a_write_call_counts_it_whether_or_not_it_is_refused() {
+        let adapter = test_adapter();
+        assert!(adapter.is_some());
+        let Some(adapter) = adapter else { return };
+
+        let refused = adapter.answer(WriteCall::Unlink);
+        let allowed = adapter.answer(WriteCall::Flush);
+
+        let snapshot = String::from_utf8_lossy(&adapter.stats.snapshot_json()).into_owned();
+        assert_eq!(refused.map_err(Errno::code), Err(libc::ENOTSUP));
+        assert!(allowed.is_ok());
+        for call in WriteCall::ALL {
+            let expected = u64::from(call == WriteCall::Unlink || call == WriteCall::Flush);
+            assert!(
+                snapshot.contains(&format!("\"{}\":{expected:>20}", call.key())),
+                "{} in {snapshot}",
+                call.key()
+            );
+        }
+    }
+
+    /// Known failure mode: an override that replies success by accident. A
+    /// call whose reply is a new entry, new attributes, an opened file or a
+    /// byte count has no such thing to give, so `refuse` never yields
+    /// success: where the table has no errno it answers `EIO`.
+    #[test]
+    fn refuse_gives_the_tables_errno_and_never_a_success() {
+        let adapter = test_adapter();
+        assert!(adapter.is_some());
+        let Some(adapter) = adapter else { return };
+
+        assert_eq!(adapter.refuse(WriteCall::Mkdir).code(), libc::ENOTSUP);
+        assert_eq!(adapter.refuse(WriteCall::Write).code(), libc::EROFS);
+        assert_eq!(adapter.refuse(WriteCall::Flush).code(), libc::EIO);
+    }
+
+    /// A mount started without the write setting presents what G1 defined:
+    /// every node owned by root, and no write bit on a file or a directory.
+    #[test]
+    fn a_read_only_mount_presents_root_owned_nodes_with_no_write_bit() {
+        let adapter = test_adapter();
+        assert!(adapter.is_some());
+        let Some(adapter) = adapter else { return };
+
+        for ino in (1..=13).map(Ino) {
+            let node = adapter.tree.get(ino);
+            assert!(node.is_some(), "inode {}", ino.0);
+            let Some(node) = node else { return };
+            let attr = adapter.node_attr(node, 0);
+            let expected = match node.kind {
+                NodeKind::Directory => 0o555,
+                NodeKind::RegularFile => 0o444,
+                NodeKind::Symlink => 0o777,
+            };
+            assert_eq!(attr.perm, expected, "mode of inode {}", ino.0);
+            assert_eq!((attr.uid, attr.gid), (0, 0), "owner of inode {}", ino.0);
+        }
+    }
+
+    /// A writable mount belongs to the user who mounted it. Its content
+    /// files and its directories carry the owner's write bit, so the kernel
+    /// hands the adapter the calls it then answers.
+    #[test]
+    fn a_writable_mount_presents_its_owner_and_owner_writable_content() {
+        let adapter = test_adapter().map(|adapter| {
+            adapter.presenting(Presentation::Writable {
+                uid: 1234,
+                gid: 5678,
+            })
+        });
+        assert!(adapter.is_some());
+        let Some(adapter) = adapter else { return };
+        let content: Vec<Ino> = FixtureTree::new()
+            .content_files()
+            .iter()
+            .map(|file| file.ino)
+            .collect();
+        assert_eq!(content.len(), 4);
+
+        for ino in (1..=13).map(Ino) {
+            let node = adapter.tree.get(ino);
+            assert!(node.is_some(), "inode {}", ino.0);
+            let Some(node) = node else { return };
+            let attr = adapter.node_attr(node, 0);
+            let expected = match node.kind {
+                NodeKind::Directory => 0o755,
+                NodeKind::RegularFile if content.contains(&ino) => 0o644,
+                NodeKind::RegularFile => 0o444,
+                NodeKind::Symlink => 0o777,
+            };
+            assert_eq!(attr.perm, expected, "mode of inode {}", ino.0);
+            assert_eq!(
+                (attr.uid, attr.gid),
+                (1234, 5678),
+                "owner of inode {}",
+                ino.0
+            );
+        }
+    }
+
+    /// Edge: the diagnostics under `/.warp/` are never writable, whoever
+    /// owns the mount.
+    #[test]
+    fn a_writable_mount_keeps_every_diagnostic_file_read_only() {
+        let adapter = test_adapter()
+            .map(|adapter| adapter.presenting(Presentation::Writable { uid: 1, gid: 1 }));
+        assert!(adapter.is_some());
+        let Some(adapter) = adapter else { return };
+
+        for ino in [Ino(11), Ino(12), WARP_STATS_INO] {
+            let perm = adapter
+                .tree
+                .get(ino)
+                .map(|node| adapter.node_attr(node, 0).perm);
+            assert_eq!(perm, Some(0o444), "inode {}", ino.0);
+        }
     }
 }

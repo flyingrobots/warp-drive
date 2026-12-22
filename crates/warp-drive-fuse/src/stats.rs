@@ -62,6 +62,95 @@ impl RuntimeLabel {
     }
 }
 
+/// A write-adjacent FUSE callback counted in `/.warp/stats`.
+///
+/// Each is a call the kernel hands the adapter only on a writable mount,
+/// except `Fsync`, `Fsyncdir` and `Flush`, which also arrive on a read-only
+/// one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteCall {
+    /// `create`: make and open a new regular file.
+    Create,
+    /// `mknod`: make a file node.
+    Mknod,
+    /// `mkdir`: make a directory.
+    Mkdir,
+    /// `unlink`: remove a file.
+    Unlink,
+    /// `rmdir`: remove a directory.
+    Rmdir,
+    /// `rename`: move or rename an entry.
+    Rename,
+    /// `symlink`: make a symbolic link.
+    Symlink,
+    /// `link`: make a hard link.
+    Link,
+    /// `setattr`: change mode, owner, size or times.
+    Setattr,
+    /// `fallocate`: reserve or punch file space.
+    Fallocate,
+    /// `setxattr`: set an extended attribute.
+    Setxattr,
+    /// `removexattr`: remove an extended attribute.
+    Removexattr,
+    /// `copy_file_range`: copy bytes between two open files.
+    CopyFileRange,
+    /// `write`: write bytes to an open file.
+    Write,
+    /// `fsync`: synchronize an open file.
+    Fsync,
+    /// `fsyncdir`: synchronize an open directory.
+    Fsyncdir,
+    /// `flush`: one `close()` of a descriptor.
+    Flush,
+}
+
+impl WriteCall {
+    /// Every write-adjacent callback, in the order `/.warp/stats` lists them.
+    pub(crate) const ALL: [Self; 17] = [
+        Self::Create,
+        Self::Mknod,
+        Self::Mkdir,
+        Self::Unlink,
+        Self::Rmdir,
+        Self::Rename,
+        Self::Symlink,
+        Self::Link,
+        Self::Setattr,
+        Self::Fallocate,
+        Self::Setxattr,
+        Self::Removexattr,
+        Self::CopyFileRange,
+        Self::Write,
+        Self::Fsync,
+        Self::Fsyncdir,
+        Self::Flush,
+    ];
+
+    /// The callback's key in `/.warp/stats`.
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Create => "create_count",
+            Self::Mknod => "mknod_count",
+            Self::Mkdir => "mkdir_count",
+            Self::Unlink => "unlink_count",
+            Self::Rmdir => "rmdir_count",
+            Self::Rename => "rename_count",
+            Self::Symlink => "symlink_count",
+            Self::Link => "link_count",
+            Self::Setattr => "setattr_count",
+            Self::Fallocate => "fallocate_count",
+            Self::Setxattr => "setxattr_count",
+            Self::Removexattr => "removexattr_count",
+            Self::CopyFileRange => "copy_file_range_count",
+            Self::Write => "write_count",
+            Self::Fsync => "fsync_count",
+            Self::Fsyncdir => "fsyncdir_count",
+            Self::Flush => "flush_count",
+        }
+    }
+}
+
 /// Live operation counters served by `/.warp/stats`.
 ///
 /// Counters are per mount process; they reset on remount. Each counter is an
@@ -81,6 +170,8 @@ pub struct MountStats {
     readlink_count: AtomicU64,
     runtime_observe_count: AtomicU64,
     runtime_observe_error_count: AtomicU64,
+    /// One counter for each [`WriteCall`], in [`WriteCall::ALL`]'s order.
+    write_calls: [AtomicU64; 17],
 }
 
 impl MountStats {
@@ -105,6 +196,16 @@ impl MountStats {
             readlink_count: AtomicU64::new(0),
             runtime_observe_count: AtomicU64::new(runtime_observe_count),
             runtime_observe_error_count: AtomicU64::new(runtime_observe_error_count),
+            write_calls: [const { AtomicU64::new(0) }; 17],
+        }
+    }
+
+    /// Count one delivery of a write-adjacent callback.
+    pub(crate) fn record_write_call(&self, call: WriteCall) {
+        for (counted, counter) in WriteCall::ALL.iter().zip(&self.write_calls) {
+            if *counted == call {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -140,13 +241,17 @@ impl MountStats {
     /// the document's byte length constant regardless of counter magnitude
     /// (no digit-growth/stale-cached-size race as counters cross decimal
     /// boundaries).
+    ///
+    /// The eight counters G3 defined come first, unchanged. One counter for
+    /// each [`WriteCall`] follows. Adding a counter does not change
+    /// `schema_version`: a reader that knows the G3 keys still finds them.
     pub(crate) fn snapshot_json(&self) -> Vec<u8> {
-        format!(
+        let mut json = format!(
             "{{\"gate\":\"{}\",\"runtime\":\"{}\",\"schema_version\":{},\
               \"lookup_count\":{:>20},\"getattr_count\":{:>20},\
               \"readdir_count\":{:>20},\"open_count\":{:>20},\
               \"read_count\":{:>20},\"readlink_count\":{:>20},\
-              \"runtime_observe_count\":{:>20},\"runtime_observe_error_count\":{:>20}}}\n",
+              \"runtime_observe_count\":{:>20},\"runtime_observe_error_count\":{:>20}",
             self.gate.as_str(),
             self.runtime.as_str(),
             WARP_DIAGNOSTICS_SCHEMA_VERSION,
@@ -158,14 +263,22 @@ impl MountStats {
             self.readlink_count.load(Ordering::Relaxed),
             self.runtime_observe_count.load(Ordering::Relaxed),
             self.runtime_observe_error_count.load(Ordering::Relaxed),
-        )
-        .into_bytes()
+        );
+        for (call, counter) in WriteCall::ALL.iter().zip(&self.write_calls) {
+            json.push_str(&format!(
+                ",\"{}\":{:>20}",
+                call.key(),
+                counter.load(Ordering::Relaxed)
+            ));
+        }
+        json.push_str("}\n");
+        json.into_bytes()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{GateLabel, MountStats, RuntimeLabel};
+    use super::{GateLabel, MountStats, RuntimeLabel, WriteCall};
 
     fn json(stats: &MountStats) -> String {
         // `snapshot_json` only ever interpolates `Display` of integers and
@@ -221,11 +334,11 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_has_all_eleven_keys() {
+    fn snapshot_has_the_eleven_g3_keys_and_one_for_each_write_call() {
         let stats = MountStats::new(GateLabel::G2b, RuntimeLabel::EchoRlib, 2, 0);
         let snapshot = json(&stats);
 
-        for key in [
+        let g3_keys = [
             "gate",
             "runtime",
             "schema_version",
@@ -237,12 +350,15 @@ mod tests {
             "readlink_count",
             "runtime_observe_count",
             "runtime_observe_error_count",
-        ] {
+        ];
+        let write_keys = WriteCall::ALL.map(WriteCall::key);
+        for key in g3_keys.iter().chain(write_keys.iter()) {
             assert!(
                 snapshot.contains(&format!("\"{key}\":")),
                 "missing key {key}"
             );
         }
+        assert_eq!(snapshot.matches("\":").count(), 28);
     }
 
     #[test]
@@ -274,14 +390,68 @@ mod tests {
         );
     }
 
+    /// The eight counters G3 defined keep their names, order and width. The
+    /// write-adjacent counters follow them, so the G3 shape is a prefix of
+    /// this one.
     #[test]
     fn exact_snapshot_string_for_fresh_g1_in_memory() {
         let stats = MountStats::new(GateLabel::G1, RuntimeLabel::InMemory, 0, 0);
-        let expected = "{\"gate\":\"G1\",\"runtime\":\"in-memory\",\"schema_version\":1,\
+        let g3_shape = "{\"gate\":\"G1\",\"runtime\":\"in-memory\",\"schema_version\":1,\
             \"lookup_count\":                   0,\"getattr_count\":                   0,\
             \"readdir_count\":                   0,\"open_count\":                   0,\
             \"read_count\":                   0,\"readlink_count\":                   0,\
-            \"runtime_observe_count\":                   0,\"runtime_observe_error_count\":                   0}\n";
-        assert_eq!(json(&stats), expected);
+            \"runtime_observe_count\":                   0,\"runtime_observe_error_count\":                   0";
+        let write_calls = ",\"create_count\":                   0,\"mknod_count\":                   0,\
+            \"mkdir_count\":                   0,\"unlink_count\":                   0,\
+            \"rmdir_count\":                   0,\"rename_count\":                   0,\
+            \"symlink_count\":                   0,\"link_count\":                   0,\
+            \"setattr_count\":                   0,\"fallocate_count\":                   0,\
+            \"setxattr_count\":                   0,\"removexattr_count\":                   0,\
+            \"copy_file_range_count\":                   0,\"write_count\":                   0,\
+            \"fsync_count\":                   0,\"fsyncdir_count\":                   0,\
+            \"flush_count\":                   0}\n";
+        assert_eq!(json(&stats), format!("{g3_shape}{write_calls}"));
+    }
+
+    #[test]
+    fn a_write_call_bumps_only_its_own_counter() {
+        for counted in WriteCall::ALL {
+            let stats = MountStats::new(GateLabel::G1, RuntimeLabel::InMemory, 0, 0);
+            stats.record_write_call(counted);
+            let snapshot = json(&stats);
+
+            for other in WriteCall::ALL {
+                let expected = u64::from(other == counted);
+                assert!(
+                    snapshot.contains(&format!("\"{}\":{expected:>20}", other.key())),
+                    "{} after one {}: {snapshot}",
+                    other.key(),
+                    counted.key()
+                );
+            }
+            assert!(snapshot.contains(&format!("\"lookup_count\":{:>20}", 0)));
+        }
+    }
+
+    #[test]
+    fn the_seventeen_write_calls_have_seventeen_different_keys() {
+        let keys: std::collections::HashSet<&str> =
+            WriteCall::ALL.iter().map(|call| call.key()).collect();
+
+        assert_eq!(WriteCall::ALL.len(), 17);
+        assert_eq!(keys.len(), 17);
+        assert!(keys.iter().all(|key| key.ends_with("_count")));
+    }
+
+    #[test]
+    fn snapshot_byte_length_is_stable_when_a_write_call_is_counted() {
+        let stats = MountStats::new(GateLabel::G3, RuntimeLabel::InMemory, 0, 0);
+        let len_at_zero = stats.snapshot_json().len();
+
+        for _ in 0..10 {
+            stats.record_write_call(WriteCall::Unlink);
+        }
+
+        assert_eq!(stats.snapshot_json().len(), len_at_zero);
     }
 }

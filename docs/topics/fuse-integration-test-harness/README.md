@@ -25,22 +25,34 @@ diverges from the original plan" below.
 `crates/warp-drive-fuse/tests/support/mod.rs` — `MountGuard`, a subprocess-based
 mount lifecycle helper:
 
-- `MountGuard::mount_in_memory(gate: &str)` spawns the real, compiled
+- `MountGuard::mount_in_memory(gate: &str, mount_args: &[&str])` spawns the real, compiled
   `warp-drive-fuse` binary (via `env!("CARGO_BIN_EXE_warp-drive-fuse")`, not
   `cargo run`) against a fresh temp directory with the given `--gate` value,
   polls `/proc/mounts` for a `fuse`-family entry at that exact path, and
   returns once it appears (or times out at 5s).
+- `mount_args` are passed to the binary after `--gate` and `--mount`. `&[]` is the read-only mount, and `&["--writable"]` turns the write path on.
 - Each mount gets its own directory, named from the process ID and a per-process sequence number. Tests in one binary run on parallel threads of one process, so two of them can mount the same gate at once.
-- `Drop` unmounts (`fusermount3 -u`, falling back to `fusermount -u`), kills
-  the child if both unmount attempts failed (so a stuck child can't make
+- `Drop` unmounts (`fusermount3 -u`, falling back to `fusermount -u`), trying up to twenty times 50 ms apart. It kills
+  the child if every attempt failed (so a stuck child can't make
   `wait()` hang forever), reaps it, and removes the temp directory.
 - `guard.path()` gives the live mount point for opening files under it.
 
-`crates/warp-drive-fuse/tests/mount_smoke.rs` holds the two tests using it today. One is a smoke test proving the harness itself against the existing G1 read-only surface. The other is a golden test: every content file reads the fixture's bytes through a real mount, and `stat` reports that length.
+Two test files use it:
+
+- `crates/warp-drive-fuse/tests/mount_smoke.rs` holds a smoke test proving the harness itself against the existing G1 read-only surface, and a golden test: every content file reads the fixture's bytes through a real mount, and `stat` reports that length.
+- `crates/warp-drive-fuse/tests/write_refusals.rs` holds twenty-one tests of what a writable and a read-only mount answer to write-adjacent calls. See the [method surface topic](../fuse-method-surface/README.md#write-adjacent-calls).
+
+### Why the unmount retries
+
+The kernel can answer an unmount "Device or resource busy" for a moment after a test closed its last file. It showed once, on 2026-12-21, in the first run that mounted eighteen times from parallel threads: `fusermount3 -u` failed and the `fusermount -u` that followed it at once succeeded. The busy state was gone within a process spawn, so it is transient.
+
+The likeliest cause is that another test thread spawned a process while the file was open. The child gets a copy of every descriptor its parent holds and keeps each until it reaches `exec`, and a mount with an open file is busy. That the copies exist is shown: `a_spawned_process_sends_a_flush_for_a_file_its_parent_still_holds_open` in `write_refusals.rs` asserts the `flush` the child's copy produces. That a copy was what kept that one mount busy was not observed. The busy unmount has not come back in 40 further runs of the suite. Without the retry, a mount that stayed busy through both commands would have had its process killed and its mount point left behind.
+
+The same copies are why no test asserts an exact `flush_count`. See the [method surface test plan](../fuse-method-surface/test-plan.md), FUSEM-19.
 
 ## The `Unavailable` / `Failed` distinction
 
-`mount_or_decide(gate: &str) -> Result<MountGuard, MountOutcome>` is the
+`mount_or_decide(gate: &str, mount_args: &[&str]) -> Result<MountGuard, MountOutcome>` is the
 entry point tests should call — not `MountGuard::mount_in_memory` directly.
 It classifies every way a mount attempt can not produce a live mount into
 exactly two buckets, and callers MUST NOT collapse them:
@@ -74,6 +86,8 @@ absence of a skip message. CI runs with `--show-output` (not `--nocapture`)
 specifically so this line — and any skip/fail reason — is always visible
 without interleaving every test's output live.
 
+Each test in `write_refusals.rs` prints `mounted G1 through FUSE with arguments [...]` once its mount is live, for the same reason. Its assertions then read counters out of `/.warp/stats`, which only a real mount serves.
+
 ## Why this diverges from the original `docs/TESTING.md` plan
 
 `TESTING.md`'s `MountGuard::mount(tree: FixtureTree)` assumed the harness
@@ -95,9 +109,13 @@ The two harnesses serve different needs; neither replaces the other.
 ## Known gaps
 
 - No `assert_file`/`assert_dir`/`assert_symlink`/`assert_readonly`/
-  `assert_inode` helpers exist. Tests use `std::fs` directly today. Worth
-  revisiting if a third or fourth integration test starts repeating the
-  same boilerplate — not needed yet for one test.
+  `assert_inode` helpers exist. Tests use `std::fs` directly, and `rustix`
+  for the two calls `std` has no wrapper for (`mknod` and extended
+  attributes). `write_refusals.rs` keeps its own small helpers for reading a
+  counter and for checking that nothing changed. They move here when a
+  third test file needs them.
+- The cause of the one busy unmount is a hypothesis with its mechanism shown and the event itself not reproduced. The retry is what guards against it.
+- Tests in one binary share one process, so any test's spawn copies every other test's open descriptors for a moment. A test must not assert an exact count of a call the kernel sends once for each copy of a descriptor, which today means `flush`.
 - `MountGuard` only knows how to mount the in-memory (`warp-drive-fuse`)
   binary. Nothing here covers the Echo-backed (`warp-drive-fuse-echo`)
   binary; add that if a future gate needs an Echo-backed integration test.
