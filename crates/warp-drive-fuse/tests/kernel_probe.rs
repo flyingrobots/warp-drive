@@ -1005,6 +1005,85 @@ fn with_direct_io_on_the_writer_small_reads_by_a_reader_stop_at_the_saved_end() 
     Ok(())
 }
 
+// ── How a question about a length arrives ───────────────────────────────
+
+/// The handles the `getattr` calls in `seen` named, from call `from` up to
+/// call `to`.
+fn handles_asked_about(seen: &[Seen], from: usize, to: usize) -> Vec<Option<u64>> {
+    seen.iter()
+        .take(to)
+        .skip(from)
+        .filter_map(|call| match call {
+            Seen::Getattr { handle } => Some(*handle),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `lseek(SEEK_END)` reaches a filesystem as a `getattr` that names its
+/// handle. `fstat` reaches it as a `getattr` too, and whether that one names
+/// the handle depends on the kernel: Linux 7.2.12 named it, and Linux
+/// 7.0.0-1024-azure named none. So a filesystem that keeps a length for each
+/// handle can give a seek to the end the handle's own length on both, and can
+/// give it to `fstat` only where the kernel says whose `fstat` it is.
+///
+/// This passes on either kernel. It asserts that the seek names the handle
+/// and lands at the handle's own end, and that `fstat` reports the handle's
+/// own length exactly when its `getattr` named the handle, and the saved
+/// length when it named none.
+#[test]
+fn a_seek_to_the_end_names_its_handle_and_fstat_names_it_only_on_some_kernels() -> Result<(), String>
+{
+    let Some(probe) = Probe::mount(ProbeOptions::uncached())? else {
+        return Ok(());
+    };
+    let mut writer = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(probe.file())
+        .map_err(|error| format!("open for writing failed: {error}"))?;
+    writer
+        .write_all_at(EXTEND.bytes, EXTEND.offset)
+        .map_err(|error| format!("write failed: {error}"))?;
+    let handle = probe.newest_handle();
+    let own_length = staged(EXTEND).len() as u64;
+
+    let before_fstat = probe.seen().len();
+    let fstat_size = size_of(&writer)?;
+    let before_seek = probe.seen().len();
+    let end = writer
+        .seek(SeekFrom::End(0))
+        .map_err(|error| format!("lseek failed: {error}"))?;
+    let seen = probe.seen();
+    let asked_by_fstat = handles_asked_about(&seen, before_fstat, before_seek);
+    let asked_by_seek = handles_asked_about(&seen, before_seek, seen.len());
+    println!(
+        "LENGTH on kernel {}: fstat asked about {asked_by_fstat:?} and reported {fstat_size}; a \
+         seek to the end asked about {asked_by_seek:?} and landed at {end}",
+        kernel_release()
+    );
+
+    assert!(!asked_by_seek.is_empty(), "a seek to the end asks");
+    assert!(asked_by_seek.iter().all(|asked| *asked == Some(handle)));
+    assert_eq!(end, own_length);
+
+    assert!(!asked_by_fstat.is_empty(), "fstat asks");
+    let fstat_named_its_handle = asked_by_fstat.iter().all(|asked| *asked == Some(handle));
+    let fstat_named_none = asked_by_fstat.iter().all(Option::is_none);
+    assert!(
+        fstat_named_its_handle || fstat_named_none,
+        "fstat asked about {asked_by_fstat:?}, which is neither its own handle {handle} every \
+         time nor no handle every time"
+    );
+    let told = if fstat_named_its_handle {
+        own_length
+    } else {
+        SAVED_END
+    };
+    assert_eq!(fstat_size, told);
+    Ok(())
+}
+
 // ── Where an append arrives ─────────────────────────────────────────────
 
 /// The file's saved length, where a first append starts.

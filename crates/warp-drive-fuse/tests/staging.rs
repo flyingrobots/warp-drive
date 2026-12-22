@@ -194,10 +194,27 @@ fn write_at(file: &File, bytes: &[u8], offset: u64) -> Result<(), String> {
 }
 
 /// The length `fstat` reports for `file`.
+///
+/// For a handle that staged a change this is the kernel's doing and not a
+/// way to learn what the handle holds: see [`end_of`].
 fn length_of(file: &File) -> Result<u64, String> {
     file.metadata()
         .map(|metadata| metadata.len())
         .map_err(|e| format!("fstat failed: {e}"))
+}
+
+/// Where a seek to the end of `file` lands: the length the mount holds for
+/// its handle.
+///
+/// A seek to the end reaches the mount as a `getattr` that names the handle,
+/// on both kernels the probe ran on, so the mount answers it for that
+/// handle. `fstat` named its handle on Linux 7.2.12 and named none on Linux
+/// 7.0.0-1024-azure, where the mount cannot tell it from a `stat` of the
+/// path. `kernel_probe.rs` asserts both. Every test here reads and writes at
+/// an offset, so moving the position changes nothing it does.
+fn end_of(mut file: &File) -> Result<u64, String> {
+    file.seek(SeekFrom::End(0))
+        .map_err(|e| format!("seek to the end failed: {e}"))
 }
 
 /// `base` with `bytes` written over it at `offset`, as a write session
@@ -395,28 +412,51 @@ fn two_opens_each_read_back_their_own_bytes_and_neither_reads_the_others() -> Re
     Ok(())
 }
 
-/// A handle that wrote past the saved end is told its own length, by `fstat`
-/// and by a seek to the end, after a `stat` of the path was told the saved
-/// length. Every other open is told the saved length.
+/// A handle that wrote past the saved end finds its own end with a seek to
+/// the end, after a `stat` of the path was told the saved length. A second
+/// handle that staged a different length finds its own. An open that staged
+/// nothing is told the saved length, by `fstat` and by a seek to the end.
+///
+/// What `fstat` tells a staged handle is the kernel's doing. The mount
+/// answers a `getattr` for the handle it names. Linux 7.2.12 names the
+/// handle for `fstat`, and the handle is told its own length. Linux
+/// 7.0.0-1024-azure names none, so the mount cannot tell that `fstat` from a
+/// `stat` of the path, and the handle is told the saved length. The kernel
+/// probe asserts which happens. Here `fstat` of a staged handle is one of
+/// those two lengths, and never the length another open staged.
 #[test]
-fn a_staged_handle_is_told_its_own_length_and_every_other_open_the_saved_length()
--> Result<(), String> {
+fn a_staged_handle_finds_its_own_end_and_every_other_open_the_saved_length() -> Result<(), String> {
     let Some(guard) = staging()? else {
         return Ok(());
     };
     let saved_length = as_u64(saved(README)?.len())?;
     let reader = open_to_read(&guard, README)?;
-    let mut writer = open_to_write(&guard, README)?;
+    let writer = open_to_write(&guard, README)?;
+    let other_writer = open_to_write(&guard, README)?;
 
     write_at(&writer, b"and more\n", saved_length)?;
+    write_at(&other_writer, b"and a good deal more\n", saved_length)?;
     let own_length = saved_length + 9;
+    let other_length = saved_length + 21;
     let path_length = fs::metadata(path_of(&guard, README)).map(|metadata| metadata.len());
 
     assert_eq!(path_length.ok(), Some(saved_length));
-    assert_eq!(length_of(&writer)?, own_length);
-    assert_eq!(writer.seek(SeekFrom::End(0)).ok(), Some(own_length));
+    assert_eq!(end_of(&writer)?, own_length);
+    assert_eq!(end_of(&other_writer)?, other_length);
+    assert_eq!(end_of(&reader)?, saved_length);
     assert_eq!(length_of(&reader)?, saved_length);
-    assert_eq!(length_of(&writer)?, own_length);
+    assert_eq!(end_of(&writer)?, own_length);
+
+    let told_by_fstat = length_of(&writer)?;
+    println!(
+        "FSTAT of a staged handle that holds {own_length} bytes of a file saved with \
+         {saved_length}: {told_by_fstat}"
+    );
+    assert!(
+        told_by_fstat == own_length || told_by_fstat == saved_length,
+        "fstat told a staged handle {told_by_fstat}: not the {own_length} it holds, not the \
+         {saved_length} saved, and another open holds {other_length}"
+    );
     Ok(())
 }
 
@@ -648,7 +688,7 @@ fn a_handle_opened_with_o_trunc_is_staged_and_holds_no_bytes() -> Result<(), Str
         .map_err(|e| format!("open with O_TRUNC failed: {e}"))?;
 
     assert_eq!(read_all(&truncated)?, b"");
-    assert_eq!(length_of(&truncated)?, 0);
+    assert_eq!(end_of(&truncated)?, 0);
     assert_eq!(refused_with(truncated.sync_all())?, libc::EIO);
     assert_eq!(read_all(&open_to_read(&guard, README)?)?, saved);
     assert_eq!(
@@ -675,7 +715,7 @@ fn ftruncate_stages_a_shorter_and_a_longer_length() -> Result<(), String> {
         .set_len(0)
         .map_err(|e| format!("ftruncate to nothing failed: {e}"))?;
     assert_eq!(read_all(&writer)?, b"");
-    assert_eq!(length_of(&writer)?, 0);
+    assert_eq!(end_of(&writer)?, 0);
 
     writer
         .set_len(8)
@@ -687,7 +727,7 @@ fn ftruncate_stages_a_shorter_and_a_longer_length() -> Result<(), String> {
         .set_len(2)
         .map_err(|e| format!("ftruncate to a shorter length failed: {e}"))?;
     assert_eq!(read_all(&writer)?, b"ab");
-    assert_eq!(length_of(&writer)?, 2);
+    assert_eq!(end_of(&writer)?, 2);
 
     assert_eq!(refused_with(writer.sync_all())?, libc::EIO);
     assert_eq!(read_all(&open_to_read(&guard, README)?)?, saved);
@@ -756,7 +796,7 @@ fn a_write_past_the_limit_is_refused_and_changes_nothing() -> Result<(), String>
     assert_eq!(refused_with(past)?, libc::EFBIG);
     assert_eq!(refused_with(across)?, libc::EFBIG);
     assert_eq!(read_all(&writer)?, held);
-    assert_eq!(length_of(&writer)?, as_u64(held.len())?);
+    assert_eq!(end_of(&writer)?, as_u64(held.len())?);
     Ok(())
 }
 
@@ -772,14 +812,14 @@ fn a_write_that_ends_exactly_at_the_limit_is_staged() -> Result<(), String> {
     write_at(&writer, b"x", SESSION_BYTE_LIMIT - 1)?;
     let one_more = writer.write_at(b"y", SESSION_BYTE_LIMIT);
 
-    assert_eq!(length_of(&writer)?, SESSION_BYTE_LIMIT);
+    assert_eq!(end_of(&writer)?, SESSION_BYTE_LIMIT);
     let mut last = [0_u8; 2];
     let read = writer
         .read_at(&mut last, SESSION_BYTE_LIMIT - 2)
         .map_err(|e| format!("read at the end failed: {e}"))?;
     assert_eq!((read, last), (2, [0, b'x']));
     assert_eq!(refused_with(one_more)?, libc::EFBIG);
-    assert_eq!(length_of(&writer)?, SESSION_BYTE_LIMIT);
+    assert_eq!(end_of(&writer)?, SESSION_BYTE_LIMIT);
     Ok(())
 }
 
@@ -800,11 +840,11 @@ fn an_ftruncate_past_the_limit_is_refused_and_changes_nothing() -> Result<(), St
 
     assert_eq!(refused_with(past)?, libc::EFBIG);
     assert_eq!(read_all(&writer)?, held);
-    assert_eq!(length_of(&writer)?, as_u64(held.len())?);
+    assert_eq!(end_of(&writer)?, as_u64(held.len())?);
     writer
         .set_len(SESSION_BYTE_LIMIT)
         .map_err(|e| format!("ftruncate to the limit failed: {e}"))?;
-    assert_eq!(length_of(&writer)?, SESSION_BYTE_LIMIT);
+    assert_eq!(end_of(&writer)?, SESSION_BYTE_LIMIT);
     Ok(())
 }
 

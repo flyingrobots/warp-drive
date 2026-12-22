@@ -140,7 +140,7 @@ A session holds at most 16 MiB, `SESSION_BYTE_LIMIT` in `crates/warp-drive-fuse/
 | `open` for reading with `O_TRUNC` | `EOPNOTSUPP`. A read-only open has no session to stage the truncation on |
 | `read` that names a lock owner, through a handle with a session | What the session holds |
 | Every other `read` | The file's saved bytes |
-| `getattr` that names a handle with a session | The length the session holds |
+| `getattr` that names a handle with a session | The length the session holds. A seek to the end sends one. Whether `fstat` does depends on the kernel: see [What `fstat` tells a staged handle](#what-fstat-tells-a-staged-handle) |
 | Every other `getattr`, and `lookup` | The saved length. A regular file is given no attribute lifetime, so the kernel asks every time |
 | `write` | Staged on the handle's session. On an `O_APPEND` open it goes to the end of what the session holds, whatever offset the kernel sent. A gap past the end is zero bytes. `EFBIG` when it would end past the limit |
 | `setattr` with a size and the handle of a session, which is what `ftruncate()` sends | Staged on that session: cut, or filled with zero bytes. `EFBIG` for a length past the limit. A time sent with it is ignored, because the mount keeps no times |
@@ -167,6 +167,20 @@ The [write-path design](../../design/echo-file-aperture-write-path.md#staging-be
 4. `stage_write` places a write on an `O_APPEND` open at the end of the session.
 5. `staged_read` serves a session only to a read that names a lock owner.
 
+### What `fstat` tells a staged handle
+
+It depends on the kernel, and the mount cannot change that.
+
+The mount answers a `getattr` for the handle it names, which is the third rule. A seek to the end names its handle on both kernels measured, so `lseek(SEEK_END)` on a staged handle lands at the end of what the handle holds. That is the way to ask a staged handle its length.
+
+`fstat` named its handle on Linux 7.2.12, and there a staged handle is told its own length. On Linux 7.0.0-1024-azure, the kernel of CI's hosted runner, `fstat` named no handle. The mount cannot tell that call from a `stat` of the path, and answering a `stat` of the path with one handle's unsaved length would show it to every other open. So there a staged handle is told the saved length. A handle opened with `O_TRUNC` that holds no bytes is told the file's saved length by `fstat`, and a handle that wrote past the end is told a length shorter than what it holds.
+
+A program that sizes a buffer from `fstat` and reads that many bytes will misread its own staged file on such a kernel. A program that reads until `read()` returns nothing is unaffected, because a `read()` call is answered from the session whatever length the kernel was told.
+
+Which of the two another kernel does is not known. The two measured differ in version and in who built them, one being OrbStack's and the other Ubuntu's for Azure, and nothing here shows which difference matters.
+
+On both kernels `fstat` of a staged handle is never told the length another open staged. The mount's tests assert that, and assert each handle's own length through a seek to the end. `kernel_probe.rs` asserts which kernel does which. Whether a mount that saves can live with this is under "Not settled" in the [write-path design](../../design/echo-file-aperture-write-path.md#not-settled).
+
 ### What a staged handle reads that it did not stage
 
 A staged handle reads back what it staged with `read()`. Two other ways of reading through it return the file's saved bytes. Both come from the fifth rule, which keeps staged bytes out of the page cache.
@@ -190,9 +204,11 @@ Measured on 2026-12-22 for [#56](https://github.com/flyingrobots/warp-drive/issu
 
 The probe is `crates/warp-drive-fuse/tests/kernel_probe.rs`. It mounts a filesystem of its own inside the test process, with one file whose saved bytes never change. An open for writing gets a private copy of them. A write, or a truncation that names the handle, changes only that copy. A read or a `getattr` that names a handle with a copy is answered from the copy, and every other one from the saved bytes. So whatever a second open is shown that is not the saved bytes, the kernel gave it.
 
-Each test printed what it saw before any assertion was written, and the assertions were then pinned to that. Guesses were made beforehand from reading the kernel's FUSE source, and four of them were wrong. A writer on the page cache does not read its own bytes back. `fstat` does name its handle. And a reader left on the page cache was not shown a writer's length as zero bytes, in either of two sequences built to show it. So this section records what was observed and does not say why the kernel does it.
+Each test printed what it saw before any assertion was written, and the assertions were then pinned to that. Guesses were made beforehand from reading the kernel's FUSE source, and four of them were wrong. A writer on the page cache does not read its own bytes back. `fstat` named its handle on the kernel the probe was written on. And a reader left on the page cache was not shown a writer's length as zero bytes, in either of two sequences built to show it. So this section records what was observed and does not say why the kernel does it.
 
 It ran on Linux 7.2.12 under OrbStack, as root and as an ordinary user, and then forty more times as an ordinary user with every test in parallel. No run differed. CI's hosted runner then ran it on Linux 7.0.0-1024-azure, and every test passed there unchanged.
+
+**The two kernels differ, and the first fourteen tests did not show it.** They printed what `fstat` of the writing open reported and asserted nothing about it. On Linux 7.2.12 `fstat` reached the probe as a `getattr` that named its handle, and reported the writer's own length. On Linux 7.0.0-1024-azure it reached the probe naming no handle, and reported the saved length. That is the second of the four guesses, which was right for the older kernel. The staging mount's own tests found it on 2026-12-22, when five of them failed in CI and passed locally. A fifteenth probe test now asserts it in a form that holds on both kernels. Every row of the table below was then read against its test's assertions, and each is asserted. What was wrong was that sentence of prose: it recorded a printed line from one kernel as a fact about the kernel.
 
 | Observation | Test |
 | --- | --- |
@@ -204,6 +220,7 @@ It ran on Linux 7.2.12 under OrbStack, as root and as an ordinary user, and then
 | With direct I/O on the writing open alone, every `read()` returns its own open's bytes. While the kernel keeps attributes, the writer's end is the saved length once a reader has read the file | `with_direct_io_on_the_writer_alone_kept_attributes_hide_the_writers_own_length` |
 | With no kept attributes, every `read()` returns its own open's bytes, `stat` of the path and `fstat` of a reader report the saved length, and the writer's end is its own. That holds with direct I/O on the writer alone and on every open | `with_no_kept_attributes_and_direct_io_on_the_writer_each_open_reads_its_own_bytes` |
 | With direct I/O on the writing open, a reader's reads of four bytes stop at the saved end after the writer has written past it and asked for its own length | `with_direct_io_on_the_writer_small_reads_by_a_reader_stop_at_the_saved_end` |
+| A seek to the end arrives as a `getattr` that names its handle, on both kernels. `fstat` arrives as a `getattr` that names its handle on Linux 7.2.12 and names none on Linux 7.0.0-1024-azure. `fstat` reports the handle's own length exactly when its `getattr` named the handle, and the saved length when it named none | `a_seek_to_the_end_names_its_handle_and_fstat_names_it_only_on_some_kernels` |
 | An `O_APPEND` open and each of its writes carry the flag. The kernel chooses each write's offset, and the second append starts where the first ended | `an_append_carries_o_append_and_starts_where_the_kernel_puts_it` |
 | After a `stat` of the path that the filesystem answers with the saved length, the second append arrives at the offset of the first | `after_a_stat_of_the_path_a_second_append_arrives_where_the_first_did` |
 | A shared mapping of a file opened with direct I/O is refused with `ENODEV`, read-only on a reader's open and writable on a writer's | `a_shared_mapping_of_a_direct_io_open_is_refused_as_no_such_device` |
@@ -218,7 +235,7 @@ It ran on Linux 7.2.12 under OrbStack, as root and as an ordinary user, and then
 **What is not shown.**
 
 - Every test makes one call at a time. Nothing here shows what two opens see when their calls race.
-- The probe has run on two kernels, both recent. Nothing older has been tried. CI runs it on whatever kernel the hosted runner has, and a kernel that behaves differently fails the test for the row it differs on.
+- The probe has run on two kernels, both recent. Nothing older has been tried. CI runs it on whatever kernel the hosted runner has, and a kernel that behaves differently fails the test for the row it differs on, if the row is asserted. The `fstat` row was not, and the two kernels differed on it. Other things the probe prints and does not assert may differ too.
 - The lock-owner observation is not a promise the FUSE interface makes. It is the one thing the fifth rule rests on.
 - What a staged truncation does to a mapping another open holds is unmeasured. A test cannot touch a page that was cut away without ending its own process.
 - The probe does not implement `fallocate` or `copy_file_range`. Both were first sent to a filesystem here by the staging mount's own tests, and [The staging capability](#the-staging-capability) records what came back.
@@ -247,7 +264,8 @@ of these were silent no-ops and that assumption was stale. None of them changes 
 - Nothing is saved, on any mount. A mount with the staging capability holds a handle's basis and its staged bytes, and no method proposes them: there is no Intent and no Receipt. A writable mount without the capability refuses everything. See the [write-path design](../../design/echo-file-aperture-write-path.md) for what fills that in, starting with admission in [#41](https://github.com/flyingrobots/warp-drive/issues/41).
 - A session records the basis its `open()` read and nothing compares it with anything yet. Two handles that stage different bytes for one file both keep them until they close, and neither is told the other exists. Telling them is what admission is for.
 - The staging mount's tests make one system call at a time. The session's own lock is tested with two threads writing through one session, in `staging.rs`, without a mount. What two processes see when their calls race through the kernel is untested.
-- The staging mount has run on Linux 7.2.12 under OrbStack, as root and as an ordinary user. CI runs its tests on the hosted runner's kernel as an ordinary user. A kernel that sends a `read()` call with no lock owner would make a staged handle read the saved bytes back, and the tests for a handle reading its own bytes would fail there.
+- The staging mount has run on two kernels: Linux 7.2.12 under OrbStack, as root and as an ordinary user, and Linux 7.0.0-1024-azure in CI, as an ordinary user. They differ in what `fstat` tells a staged handle, and in nothing else the tests assert. A kernel that sends a `read()` call with no lock owner would make a staged handle read the saved bytes back, and the tests for a handle reading its own bytes would fail there.
+- On a kernel that sends `fstat` without the handle, a staged handle's `fstat` reports the saved length. See [What `fstat` tells a staged handle](#what-fstat-tells-a-staged-handle). Nothing was tried against it: no kernel option and no FUSE flag was looked for that makes such a kernel name the handle.
 - `sendfile` and `splice` from a staged handle are untested. `copy_file_range` from one copies the saved bytes, and those two may do the same.
 - What a staged truncation does to a private mapping another open holds is unmeasured, for the reason given under [What is not shown](#what-the-kernel-does-around-a-staged-write).
 - A session's 16 MiB limit is for each handle. Nothing limits how many handles a process opens, so nothing limits the memory a mount can be made to hold. [#46](https://github.com/flyingrobots/warp-drive/issues/46) moves staged bytes out of memory.
