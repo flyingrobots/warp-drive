@@ -86,7 +86,7 @@ absence of a skip message. CI runs with `--show-output` (not `--nocapture`)
 specifically so this line — and any skip/fail reason — is always visible
 without interleaving every test's output live.
 
-Each test in `write_refusals.rs` prints `mounted G1 through FUSE with arguments [...]` once its mount is live, for the same reason. Its assertions then read counters out of `/.warp/stats`, which only a real mount serves.
+Each test in `write_refusals.rs` prints `mounted G1 through FUSE with arguments [...]` once its mount is live, for the same reason. Eighteen of the twenty-one then read a counter out of `/.warp/stats`, which only a real mount serves, and that is what shows the adapter made the reply. Three read no counter: the two ownership tests assert `stat` results, and `opening_a_diagnostic_file_for_writing_is_refused_for_an_ordinary_user_and_for_root` asserts an errno that the kernel gives an ordinary user without asking the adapter.
 
 ## Why this diverges from the original `docs/TESTING.md` plan
 

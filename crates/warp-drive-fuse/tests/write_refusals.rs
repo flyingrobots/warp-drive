@@ -6,10 +6,13 @@
 //!
 //! A mount started with `--writable` admits no write. It lets mutating calls
 //! reach the adapter, which answers each with the errno documented in
-//! `docs/topics/fuse-method-surface/README.md`. Each test here asserts one
-//! specific errno, never just a failure, and then reads `/.warp/stats` to
-//! show the adapter counted the call. A refusal the kernel made on its own
-//! would leave that counter at zero.
+//! `docs/topics/fuse-method-surface/README.md`. A test of a refusal asserts
+//! one specific errno, never just a failure, and then reads `/.warp/stats`
+//! to show the adapter counted the call. A refusal the kernel made on its
+//! own would leave that counter at zero. Three tests read no counter: the
+//! two that assert who owns a mount, and the one that opens a diagnostic
+//! file for writing, which the kernel refuses for an ordinary user without
+//! asking the adapter.
 //!
 //! `write`, `fallocate` and `copy_file_range` need a descriptor open for
 //! writing, and the mount refuses every open for writing, so no system call
