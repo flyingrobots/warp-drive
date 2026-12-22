@@ -23,7 +23,9 @@ mount -t warpdrive @agent-1:/repo /Users/me/agent-lane
 [`docs/TECHNICAL_DEEP_DIVE.md`](docs/TECHNICAL_DEEP_DIVE.md); implementation
 is underway through gated milestones. G1 (POSIX read path), G2a/G2b (Echo
 coordinate metadata and the first Echo-projected file), and G3 (live
-`.warp/` diagnostics and operation counters) have all passed — see
+`.warp/` diagnostics and operation counters) have all passed. So has G4a, on an
+experimental mount that keeps saves in memory: two writers, one admitted save, one
+refused, and a receipt for each — see
 [`docs/gates/`](docs/gates/) for their proof transcripts.
 `warp-drive-core` and `warp-drive-fuse` are active workspace crates. The
 Echo-backend crates (`warp-drive-echo-backend`, `warp-drive-fuse-echo`,

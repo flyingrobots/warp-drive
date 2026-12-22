@@ -61,6 +61,7 @@ Four tiers, from fastest to most complete:
 | **Unit** | `cargo test` | Domain logic only — `FixtureTree`, node types, inode lookups | Any |
 | **Integration** | `cargo test` (with FUSE) | Real FUSE mount, Rust assertions, per-test mount guard | Linux |
 | **Gate acceptance** | `cargo xtask acceptance` | CLI tools against a full mount — `ls`, `cat`, `rg`, `stat`, `readlink`, write rejection | Linux (Docker) |
+| **Gate acceptance, saves** | `cargo xtask acceptance --gate g4a --runtime in-memory` | Two writers of one file on a mount started with `--experimental-in-memory-writes`. `scripts/acceptance-g4a.sh` says what each call must return, and `crates/warp-drive-fuse/examples/write-probe.rs` makes the calls, because a shell cannot hold two descriptors across a save or see what `close()` returned | Linux (Docker) |
 | **Conformance** | `cargo xtask acceptance --backend <name>` | Same gate assertions run against different backends | Linux (Docker) |
 
 Each tier tests a different boundary:
@@ -389,12 +390,13 @@ Runs on every pull request, whatever its base branch, and every push to `main`.
 
 | Check | What it runs |
 | --- | --- |
-| `G1 + G3 gate acceptance (Linux / Docker)` | `cargo xtask acceptance`, then `cargo xtask acceptance --gate g3 --runtime in-memory` |
+| `G1 + G3 gate acceptance (Linux / Docker)` | `cargo xtask acceptance`, then `--gate g3 --runtime in-memory`, then `--gate g4a --runtime in-memory`. The check keeps its first name because branch protection requires it by name |
 | `Unit tests` | `cargo test --workspace -- --show-output` with `WARP_DRIVE_REQUIRE_FUSE=1`, so a runner that cannot mount FUSE fails instead of skipping |
 | `Clippy + fmt` | `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`, so test code is linted as well as library code |
 | `Markdown lint` | `markdownlint-cli2 "**/*.md"` at a pinned version |
 | `Dependency checks` | `scripts/check-dependencies.sh`: `cargo deny check` at a pinned version, against the root `deny.toml`, for the workspace's lockfile and those of the two Echo-backed crates. `crates/warp-drive-g0-spike` has no lockfile and is not checked. `CONTRIBUTING.md` says what to do when it fails |
 | `Echo pinned / …` (four checks) | The Echo seam jobs below, against the pinned Echo commit |
+| `All required checks` | Nothing of its own. It passes when every job above succeeded, and fails when one failed, was cancelled or was skipped |
 
 ### Workflows: `.github/workflows/echo-seam.yml` and `echo-drift.yml`
 
@@ -410,4 +412,4 @@ The pin has to be at least the `rust-version` Echo's crates declare, because the
 
 ### Branch protection
 
-`main` requires `Clippy + fmt`, `Unit tests`, `G1 + G3 gate acceptance (Linux / Docker)` and the four `Echo pinned` checks, and requires a branch to be up to date before it merges. `Markdown lint` and `Dependency checks` are not required: they report on every pull request and do not block a merge.
+`main` requires `Clippy + fmt`, `Unit tests`, `G1 + G3 gate acceptance (Linux / Docker)` and the four `Echo pinned` checks, and requires a branch to be up to date before it merges. It also requires `All required checks`, which makes `Markdown lint` and `Dependency checks` required too. A new job that has to pass before a merge goes into that job's `needs` list, and no repository setting changes.

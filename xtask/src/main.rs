@@ -113,6 +113,10 @@ enum Gate {
     /// Live `/.warp/` diagnostics and operation counters.
     #[value(name = "g3")]
     G3,
+    /// Saves, admitted or obstructed, over the in-memory file aperture. The
+    /// mount is experimental and keeps no save past its unmount.
+    #[value(name = "g4a")]
+    G4a,
 }
 
 impl Gate {
@@ -122,13 +126,14 @@ impl Gate {
             Self::G2a => "g2a",
             Self::G2b => "g2b",
             Self::G3 => "g3",
+            Self::G4a => "g4a",
         }
     }
 }
 
 /// Resolve the effective gate for a `(Runtime, Option<Gate>)` request.
 ///
-/// All ten combinations (2 runtimes × {none, G1, G2a, G2b, G3}) are
+/// All twelve combinations (2 runtimes × {none, G1, G2a, G2b, G3, G4a}) are
 /// enumerated explicitly below — an invalid combination is a matched error,
 /// never a silent wildcard fallback. Shared by `mount` and `acceptance` so
 /// the two commands can never disagree about what's valid.
@@ -137,6 +142,7 @@ const fn resolve_gate(runtime: Runtime, gate: Option<Gate>) -> Result<Gate, Gate
         (Runtime::InMemory, None) => Ok(Gate::G1),
         (Runtime::InMemory, Some(Gate::G1)) => Ok(Gate::G1),
         (Runtime::InMemory, Some(Gate::G3)) => Ok(Gate::G3),
+        (Runtime::InMemory, Some(Gate::G4a)) => Ok(Gate::G4a),
         (Runtime::InMemory, Some(Gate::G2a)) => Err(GateMismatch {
             runtime: Runtime::InMemory,
             gate: Gate::G2a,
@@ -152,6 +158,10 @@ const fn resolve_gate(runtime: Runtime, gate: Option<Gate>) -> Result<Gate, Gate
         (Runtime::EchoRlib, Some(Gate::G1)) => Err(GateMismatch {
             runtime: Runtime::EchoRlib,
             gate: Gate::G1,
+        }),
+        (Runtime::EchoRlib, Some(Gate::G4a)) => Err(GateMismatch {
+            runtime: Runtime::EchoRlib,
+            gate: Gate::G4a,
         }),
     }
 }
@@ -227,19 +237,12 @@ fn mount(path: &Path, runtime: Runtime, gate: Option<Gate>) -> Result<(), String
         resolved_gate.as_str()
     );
     match runtime {
-        Runtime::InMemory => run(
-            "cargo",
-            &[
-                "run",
-                "--package",
-                "warp-drive-fuse",
-                "--",
-                "--gate",
-                resolved_gate.as_str(),
-                "--mount",
-                p,
-            ],
-        ),
+        Runtime::InMemory => {
+            let mut args = vec!["run", "--package", "warp-drive-fuse", "--"];
+            args.extend(in_memory_mount_args(resolved_gate));
+            args.extend(["--mount", p]);
+            run("cargo", &args)
+        }
         Runtime::EchoRlib => run(
             "cargo",
             &[
@@ -257,6 +260,16 @@ fn mount(path: &Path, runtime: Runtime, gate: Option<Gate>) -> Result<(), String
                 p,
             ],
         ),
+    }
+}
+
+/// What `warp-drive-fuse` is started with for `gate`. G4a adds saves to the
+/// tree and the diagnostics of G3, behind the experimental flag.
+const fn in_memory_mount_args(gate: Gate) -> &'static [&'static str] {
+    match gate {
+        Gate::G4a => &["--gate", "g3", "--experimental-in-memory-writes"],
+        Gate::G3 => &["--gate", "g3"],
+        Gate::G1 | Gate::G2a | Gate::G2b => &["--gate", "g1"],
     }
 }
 
@@ -292,7 +305,12 @@ fn acceptance(tag: &str, runtime: Runtime, gate: Option<Gate>) -> Result<(), Str
     let resolved = resolve_gate(runtime, gate).map_err(GateMismatch::into_message)?;
     match (runtime, resolved) {
         (Runtime::InMemory, Gate::G1) => acceptance_in_memory(tag),
-        (Runtime::InMemory, Gate::G3) => acceptance_in_memory_g3(tag),
+        (Runtime::InMemory, Gate::G3) => {
+            acceptance_in_memory_script(tag, "G3", "scripts/acceptance-g3.sh")
+        }
+        (Runtime::InMemory, Gate::G4a) => {
+            acceptance_in_memory_script(tag, "G4a", "scripts/acceptance-g4a.sh")
+        }
         (Runtime::EchoRlib, Gate::G2a | Gate::G2b | Gate::G3) => acceptance_echo_rlib(resolved),
         (runtime, gate) => Err(format!(
             "internal error: resolve_gate produced an unexpected combination runtime={runtime:?} gate={}",
@@ -321,10 +339,10 @@ fn acceptance_in_memory(tag: &str) -> Result<(), String> {
     )
 }
 
-fn acceptance_in_memory_g3(tag: &str) -> Result<(), String> {
+fn acceptance_in_memory_script(tag: &str, gate: &str, script: &str) -> Result<(), String> {
     println!("Building Docker image `{tag}`...");
     run("docker", &["build", "-t", tag, "."])?;
-    println!("Running G3 in-memory acceptance test in Docker...");
+    println!("Running {gate} in-memory acceptance test in Docker...");
     run(
         "docker",
         &[
@@ -338,7 +356,7 @@ fn acceptance_in_memory_g3(tag: &str) -> Result<(), String> {
             "apparmor=unconfined",
             tag,
             "bash",
-            "scripts/acceptance-g3.sh",
+            script,
         ],
     )
 }
@@ -353,6 +371,11 @@ fn acceptance_echo_rlib(gate: Gate) -> Result<(), String> {
         Gate::G2a => "scripts/acceptance-g2.sh",
         Gate::G2b => "scripts/acceptance-g2b.sh",
         Gate::G3 => "scripts/acceptance-g3-echo.sh",
+        Gate::G4a => {
+            return Err(
+                "runtime echo-rlib does not support gate g4a; use --runtime in-memory".to_owned(),
+            );
+        }
     };
 
     if env::var_os("WARP_DRIVE_ACCEPTANCE_IN_CONTAINER").is_none() {
@@ -718,7 +741,8 @@ mod tests {
     use std::process::Command;
 
     use super::{
-        Gate, Runtime, manifest_git_rev, resolve_gate, workflow_echo_ref, workspace_excludes,
+        Gate, Runtime, in_memory_mount_args, manifest_git_rev, resolve_gate, workflow_echo_ref,
+        workspace_excludes,
     };
 
     const ROOT_MANIFEST: &str = include_str!("../../Cargo.toml");
@@ -830,7 +854,17 @@ mod tests {
     }
 
     #[test]
-    fn resolve_gate_covers_all_ten_combinations() {
+    fn g4a_is_mounted_with_the_experimental_flag_and_no_other_gate_is() {
+        let experimental = "--experimental-in-memory-writes";
+        for gate in [Gate::G1, Gate::G3] {
+            let args = in_memory_mount_args(gate);
+            assert_eq!(args, ["--gate", gate.as_str()]);
+        }
+        assert!(in_memory_mount_args(Gate::G4a).contains(&experimental));
+    }
+
+    #[test]
+    fn resolve_gate_covers_all_twelve_combinations() {
         // in-memory
         assert_eq!(resolve_gate(Runtime::InMemory, None), Ok(Gate::G1));
         assert_eq!(
@@ -843,8 +877,13 @@ mod tests {
             resolve_gate(Runtime::InMemory, Some(Gate::G3)),
             Ok(Gate::G3)
         );
+        assert_eq!(
+            resolve_gate(Runtime::InMemory, Some(Gate::G4a)),
+            Ok(Gate::G4a)
+        );
 
         // echo-rlib
+        assert!(resolve_gate(Runtime::EchoRlib, Some(Gate::G4a)).is_err());
         assert_eq!(resolve_gate(Runtime::EchoRlib, None), Ok(Gate::G2a));
         assert!(resolve_gate(Runtime::EchoRlib, Some(Gate::G1)).is_err());
         assert_eq!(
