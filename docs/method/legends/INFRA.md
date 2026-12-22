@@ -1,5 +1,7 @@
 # Legend: INFRA
 
+> **Archived.** METHOD was retired in this repository on 2026-12-21 and this file carries no authority. See [`docs/method/README.md`](../README.md).
+
 Infrastructure: CI, Docker, xtask, tooling, and the process scaffolding
 that makes gate work reproducible and verifiable.
 

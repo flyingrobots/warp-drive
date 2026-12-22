@@ -77,10 +77,9 @@ gate transcript — link the gate record instead of copying it.
 ## 3. Backlog content lives in GitHub Issues
 
 New cool-ideas, known code smells, and deferred work go to GitHub Issues on
-this repo. `docs/method/backlog/` is historical: existing cards stay as
-record, nothing new gets added there. `docs/method/legends/` (the
-`GATE`/`INFRA` doctrine) is unaffected — it still defines what counts as
-gate-level vs. infra-level work.
+this repo, as [`docs/PROCESS.md`](PROCESS.md) describes. `docs/method/` is an
+archive of the retired METHOD process: its cards and its two legends stay as
+record, nothing new gets added there, and nothing in it is a rule.
 
 ## 4. Writing conventions
 
@@ -139,8 +138,8 @@ bullet density stay advisory — useful for editors, not universal gates.
 - One primary reader job per page.
 - Gate/design records untouched after the fact; behavior drift went into a
   topic reference instead.
-- New planning content is a GitHub issue, not a new `docs/method/backlog/`
-  card.
+- New planning content is a GitHub issue, not a file in the archived
+  `docs/method/`.
 - Examples show real output.
 - Release-visible changes updated `CHANGELOG.md`.
 - Markdown and diff checks pass.

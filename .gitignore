@@ -50,6 +50,9 @@ logs/
 # Claude Code
 .claude/
 
+# Taskalisk run receipts and build artifacts
+.parley/
+
 # Misc
 *.orig
 *.rej

@@ -18,6 +18,7 @@ A focused doctor mode for the exact acceptance-infrastructure failures that
 have already bitten us.
 
 Checks:
+
 - Docker installed
 - Docker daemon reachable
 - `/dev/fuse` available in container
@@ -26,7 +27,8 @@ Checks:
 - `cargo xtask acceptance` can launch the image
 
 Output:
-```
+
+```text
 ✓ Docker daemon reachable
 ✓ /dev/fuse passed through
 ✓ SYS_ADMIN accepted
