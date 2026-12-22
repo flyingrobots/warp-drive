@@ -372,7 +372,7 @@ dependencies = [
 [[package]]
 name = "echo-file-aperture"
 version = "0.1.0"
-source = "git+https://github.com/flyingrobots/echo?rev=b2c1cecc6c5fe27fbe86d6cc1e59278ec303217b#b2c1cecc6c5fe27fbe86d6cc1e59278ec303217b"
+source = "git+https://github.com/flyingrobots/echo?rev=c653ba6ca84de89de0a079191a0700b3b82640e1#c653ba6ca84de89de0a079191a0700b3b82640e1"
 dependencies = [
  "blake3",
  "thiserror 2.0.18",
