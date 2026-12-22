@@ -42,6 +42,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The plan is filed as GitHub issues. A ROADMAP (#48) holds two milestones, G4a (#20) and G4b (#21). G4a is split into eight tasks and G4b into five, and the nine older issues carry frontmatter. `docs/BEARING.md` points at them.
 - The process is Taskalisk. GitHub issues with `issue-dag/2` frontmatter are the plan, and `docs/PROCESS.md` is rewritten to say how work moves from an issue to `main`. METHOD is retired: `docs/method/` stays as an archive behind a notice in `docs/method/README.md`, and nothing in it is a rule. `CONTRIBUTING.md` and `docs/DOCUMENTATION_STANDARDS.md` no longer present METHOD or its legends as current.
 - Markdown lints clean across the repository. Sixteen errors in thirteen archived cards are fixed without changing their wording, and `.markdownlint-cli2.yaml` keeps the lint out of directories Git ignores. `.gitignore` now ignores `.parley/`, where Taskalisk writes its run receipts.
 - `docs/TESTING.md` linked a backlog card at a path that never existed. It now links issue #6 and the archived card.
