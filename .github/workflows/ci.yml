@@ -11,7 +11,7 @@ env:
   # `echo-rlib` job checks Echo out at exactly this commit, as the sibling
   # checkout the Echo-backed crates expect. Moving it is a deliberate change:
   # see docs/topics/echo-observation-seam/README.md.
-  ECHO_SEAM_REF: 1ac17e70bb18fd835db4a09fd871a2bb0c4bb7b9
+  ECHO_SEAM_REF: 845b53191fa487233b6e99f51af0c02551cdb06b
 
 jobs:
   acceptance:
