@@ -58,12 +58,12 @@ pub enum MountAccess {
     /// The cost falls on every file of the mount: no `read()` is served from
     /// the page cache, and no open can be mapped shared.
     ///
-    /// A regular file has no stable inode number. Each lookup of its name
-    /// gives it another, which is what keeps one open's unsaved length from
-    /// every other process. A program that compares inode numbers to learn
-    /// whether two files are one is told they are not. Advisory locks do
-    /// exclude between opens, but a program that asks to wait for one is
-    /// refused with `ENOLCK`.
+    /// The kernel is given a node of its own for each lookup of a regular
+    /// file, which keeps one open's unsaved length from every other process.
+    /// Programs still see the file's one inode number. `flock()` and
+    /// `fcntl()` locks exclude between opens, but a program that asks to
+    /// wait for one is refused with `ENOLCK`. The kernel grants a lease
+    /// (`F_SETLEASE`) without asking the mount, and it excludes nobody.
     /// `docs/topics/fuse-method-surface/README.md` records what was measured.
     ///
     /// This setting goes away when [`Self::Writable`] saves what it stages.

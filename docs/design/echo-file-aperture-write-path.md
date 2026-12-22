@@ -475,15 +475,17 @@ The owner named three guarantees that compete. This is how the staging mount sta
 
 | Guarantee | On the staging mount |
 | --- | --- |
-| Isolation: an uncommitted change does not affect an unrelated reader | Kept in every case tested, a shared node included |
+| Isolation: an uncommitted change does not affect an unrelated reader | Kept in every case tested, a shared node included. A node the kernel holds short is not opened again |
 | Local coherence: a writer sees its own changes accurately | Kept for `read()`, `fstat`, seeks and appends. Not kept for a private mapping of its own or for `copy_file_range`, which give the saved bytes, nor for the length of a truncated open whose node is shared |
-| Identity: opens of one file agree that it is one file | Kept for the inode number and for exclusion by locks. Not kept for the path in `/proc`, which reads `(deleted)` |
+| Identity: opens of one file agree that it is one file | Kept for the inode number and for exclusion by `flock()` and `fcntl()` locks. Not kept for leases. Not kept for the path in `/proc`, which reads `(deleted)` |
 
-**Locks belong to the host file site.** The mount asks the kernel for every lock request and keeps the locks for the file, whichever node a request names. So exclusion holds between opens that share no node. Two things are weaker than on an ordinary filesystem, and both are refusals: a caller that would have to wait gets `ENOLCK`, and `flock()` and `fcntl()` locks exclude each other. The mount never says a lock is held when it excludes nobody.
+**Locks belong to the host file site.** The mount asks the kernel for every `flock()` and `fcntl()` lock request and keeps the locks for the file, whichever node a request names. So exclusion holds between opens that share no node. Two things are weaker than on an ordinary filesystem, and both are refusals: a caller that would have to wait gets `ENOLCK`, and `flock()` and `fcntl()` locks exclude each other. The mount never says one of these is held when it excludes nobody.
 
-This fits the three identities of flyingrobots/echo#447. The site is what the inode number and the locks belong to. The open session is what the length, the append position and the unsaved bytes belong to. The kernel's node carries the second, and a program never sees it.
+**Leases are not kept.** The kernel grants `fcntl(F_SETLEASE)` on the node without asking the mount, and an open through another node does not break the lease. A program that relies on a lease is told it has one that protects nothing. Nothing the mount can reply changes that. The [method surface topic](../topics/fuse-method-surface/README.md#locks) has the measurement.
 
-It should not reach `--writable` as it stands. Programs compare inode numbers to decide whether they are about to overwrite their own input, and that check would stop working on a mount that saves. So flyingrobots/warp-drive#41 would first need one inode number for every node of a file, which the FUSE protocol allows and `fuser` does not expose, and a decision about `flock` and about the `(deleted)` path, which one inode number would not mend.
+This fits the three identities of flyingrobots/echo#447. The site is what the inode number and the locks belong to. The open session is what the length, the append position and the unsaved bytes belong to. The kernel's node carries the second. A program sees its number only from a `statx` that asks not to synchronize.
+
+It should not reach `--writable` as it stands. A mount that saves is what programs would trust with their only copy, and here a caller cannot wait for a lock, a lease protects nothing, and the path of an open descriptor can read as deleted. flyingrobots/warp-drive#68 decides that, and flyingrobots/warp-drive#41 waits for it.
 
 The alternative, if the identity cost is refused, is never replying a shorter length and matching `O_TRUNC` by thread. It keeps the reader and the file's identity. A program that truncates its file and then seeks to the end would write after a gap of zeros as long as the saved content, and the match by thread can be wrong: a truncation through `/proc/PID/fd` was given to the thread's newest open instead of the one it named. Refusing a staged truncation altogether keeps the invariant too, and refuses every `>` redirection.
 

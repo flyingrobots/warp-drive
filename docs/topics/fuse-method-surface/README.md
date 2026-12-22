@@ -168,13 +168,17 @@ On a mount with the capability every `lookup` of a regular file is answered with
 
 **A program still sees one inode number.** `fuser` takes the kernel's node number from the inode number in the reply to `lookup`, and from no other reply. The reply to `getattr` carries the file's own inode number. The attributes of a `lookup` have no lifetime here, so a `stat` or an `fstat` always asks again and is told that one. When the mount did not do this, `cp` refused to copy any file out of it: `cp` compares the file it looked up with the file it opened, and reported each one as "replaced while being copied".
 
-**A node can be shared.** An open of `/proc/PID/fd/N` looks no name up and gets the node that descriptor has. While a node has more than one open, the kernel is never told a length shorter than the saved one, and an open of it with `O_TRUNC` is refused with `ESTALE`. A process that maps the file through such a node keeps its mapping. The price is paid by the open that truncated: until it is alone on the node again it reads nothing, which is right, and a seek to its end lands at the saved end, which is not.
+**A node can be shared.** An open of `/proc/PID/fd/N` looks no name up and gets the node that descriptor has. While a node has more than one open, the kernel is never told a length shorter than the saved one, and an open of it with `O_TRUNC` is refused with `ESTALE`. A process that mapped the file through such a node before the truncation keeps its mapping. The price is paid by the open that truncated: until it is alone on the node again it reads nothing, which is right, and a seek to its end lands at the saved end, which is not.
+
+**A node already cut short is not shared.** Once the kernel has been told a length shorter than the saved one, any further open of the node is refused with `ESTALE` until it is told a longer one. No reply to an open can correct the length the kernel holds. A review found that a process which opened `/proc/PID/fd/N` after the truncation and mapped it without asking for the length first was ended by `SIGBUS`. An open by path gets a node of its own and is never refused for this.
 
 **A node goes away.** The mount drops it when the kernel has forgotten every lookup of it and released every open. After 8,003 lookups and 2,000 opens of one file the mount held two nodes. With a hundred files open it held 101, and two again after they closed. `/.warp/stats` reports the number as `kernel_node_count`, on this kind of mount only. Nothing limits how many a process can hold by keeping files open.
 
 ### Locks
 
-The kernel would keep `flock()` and `fcntl()` locks on the node, and two programs would each be told they hold an exclusive lock. So the mount asks to be sent both kinds, and keeps them for the file, in `crates/warp-drive-fuse/src/locks.rs`. An exclusive lock taken through one open excludes every other open of the file, in the same process or another. Nobody is told they hold a lock that excludes nobody.
+The kernel would keep `flock()` and `fcntl()` locks on the node, and two programs would each be told they hold an exclusive lock. So the mount asks to be sent both kinds, and keeps them for the file, in `crates/warp-drive-fuse/src/locks.rs`. An exclusive lock taken through one open excludes every other open of the file, in the same process or another. Nobody is told they hold one of these locks when it excludes nobody.
+
+**A lease is the exception, and the mount cannot prevent it.** `fcntl(F_SETLEASE)` asks the kernel to say when another process opens the file. The kernel keeps leases on the node and sends the mount nothing. So a write lease is granted, and another open of the file neither waits nor breaks it. A read lease is granted beside an open writer. On `/tmp` both are refused or broken as they should be. A review measured this on Linux 7.2.12. No test here pins it, because the workspace forbids unsafe code and neither `nix` nor `rustix` wraps the call.
 
 Two things differ from an ordinary Linux filesystem.
 
@@ -194,7 +198,7 @@ Run on 2026-12-22 against a mount with the capability. The saved bytes were unch
 | `cp` onto a file of the mount | Wrote, then reported "failed to close" and failed |
 | `git diff-files`, `git diff`, `git status`, with the repository outside the mount | Reported no change, also while another open held an unsaved one |
 | `vim`, saving | Found that the file was still the one it opened. Then said "Close failed" and exited with an error |
-| `vim`, watching for outside changes | Reported none while another open held an unsaved truncation |
+| `vim`, watching for outside changes | Found none when another open staged a truncation while Vim had the file open. It found a change to an ordinary file made the same way |
 | `flock -n` in a second process | Kept out while the lock was held, and let in after |
 | `sh`, writing to an inherited descriptor | Staged on the session of the open it inherited |
 
@@ -204,7 +208,7 @@ These refusals come from operations the mount does not support, and say nothing 
 | --- | --- |
 | `sed -i` | Cannot create its temporary file. No mount here creates files |
 | `flock` without `-n` on a held lock, and `flock -w` | "No locks available", as above |
-| `echo > /dev/stdout`, with standard output a file of the mount | "Stale file handle": the `O_TRUNC` of a shared node, as above. `echo >> /dev/stdout` is granted |
+| `echo > /dev/stdout`, with standard output a file of the mount | "Stale file handle": the `O_TRUNC` of a shared node, as above. `echo >> /dev/stdout` is granted, unless what the descriptor staged is shorter than the saved file |
 
 `sed -i` and `/dev/stdout` were run by hand. A test makes the same open as `> /dev/stdout`. The rest are in `staging_programs.rs`. A shell's `echo > FILE` exits with success although nothing is saved, because the shell does not check what `close()` returns.
 
@@ -214,7 +218,7 @@ No fork or change of the dependency has been made. These would remove what is le
 
 1. **Say whether a lock request is `flock()` or `fcntl()`.** The kernel sends `FUSE_LK_FLOCK`. `setlk` and `getlk` do not receive it.
 2. **Deliver `FUSE_INTERRUPT`,** so that a mount can let a caller wait for a lock and still be killed.
-3. **Let a reply to `lookup` carry a node number apart from the inode number.** The mount does without it, by giving entry attributes no lifetime. A program that asks `statx` not to synchronize could be told a node number. That was not tried.
+3. **Let a reply to `lookup` carry a node number apart from the inode number.** The mount does without it, by giving entry attributes no lifetime. A program that asks `statx` not to synchronize (`AT_STATX_DONT_SYNC`) is shown the node number, and a test pins that.
 
 ### The five rules, as built
 

@@ -30,7 +30,7 @@ mod support;
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::PathBuf;
@@ -40,7 +40,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nix::fcntl::{FcntlArg, fcntl};
-use rustix::fs::{FlockOperation, fcntl_lock, flock};
+use rustix::fs::{AtFlags, FlockOperation, StatxFlags, fcntl_lock, flock};
 use support::{MountGuard, MountOutcome};
 use warp_drive_core::FixtureTree;
 
@@ -357,24 +357,73 @@ fn vim_is_told_that_its_save_failed_and_not_that_the_file_was_replaced() -> Resu
     Ok(())
 }
 
-/// Vim watches for changes made outside it. An unsaved change in another
-/// open is not one, and Vim does not report it.
+/// Whether Vim, with `path` open in a buffer, finds the file changed after
+/// `change` ran. `None` without Vim.
+///
+/// Vim says when it has read the file and waits to be told that the change
+/// was made, so the change always falls between its two looks at the file.
+fn vim_notices<T>(
+    path: &PathBuf,
+    change: impl FnOnce() -> Result<T, String>,
+) -> Result<Option<bool>, String> {
+    let beside = outside_the_mount("vim")?;
+    let (ready, go) = (beside.join("ready"), beside.join("go"));
+    let commands = [
+        "let seen = 0".to_owned(),
+        "autocmd FileChangedShell * let seen = 1".to_owned(),
+        format!("call writefile([], '{}')", ready.display()),
+        format!(
+            "while !filereadable('{}') | sleep 10m | endwhile",
+            go.display()
+        ),
+        "checktime".to_owned(),
+        "if seen | cquit | endif".to_owned(),
+        "q!".to_owned(),
+    ];
+    let mut command = Command::new("vim");
+    command.args(["-n", "-es", "-u", "NONE", "-i", "NONE", "-N"]);
+    for one in &commands {
+        command.args(["-c", one]);
+    }
+    command.arg(path);
+    thread::scope(|scope| {
+        let asked = scope.spawn(move || run(&mut command));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() && !asked.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let changed = change();
+        fs::write(&go, b"").map_err(|e| format!("go: {e}"))?;
+        let finished = asked.join().map_err(|_| "the Vim thread panicked")??;
+        drop(changed?);
+        Ok(finished.map(|output| !output.status.success()))
+    })
+}
+
+/// Vim watches for changes made outside it. An unsaved truncation in another
+/// open is not one, and Vim does not find it. It does find a change to an
+/// ordinary file made at the same moment, so it was looking.
 #[test]
 fn vim_does_not_take_another_opens_unsaved_change_for_an_outside_one() -> Result<(), String> {
     let Some(guard) = staging()? else {
         return Ok(());
     };
-    let writer = open_to_write(&path_of(&guard, README))?;
-    writer.set_len(3).map_err(|e| format!("ftruncate: {e}"))?;
+    let ordinary = outside_the_mount("ordinary")?.join("file");
+    fs::write(&ordinary, b"before\n").map_err(|e| format!("write: {e}"))?;
 
-    let Some(watched) = vim(&guard, &["checktime", "sleep 100m", "checktime", "q"])? else {
-        return Ok(());
-    };
+    let outside = vim_notices(&ordinary, || {
+        fs::write(&ordinary, b"after, and longer\n").map_err(|e| format!("write: {e}"))
+    })?;
+    let staged = vim_notices(&path_of(&guard, README), || {
+        let writer = open_to_write(&path_of(&guard, README))?;
+        writer.set_len(3).map_err(|e| format!("ftruncate: {e}"))?;
+        Ok(writer)
+    })?;
 
-    let said = String::from_utf8_lossy(&watched.stderr);
-    assert!(watched.status.success());
-    assert!(!said.contains("changed since editing started"), "{said}");
-    assert!(!said.contains("W11") && !said.contains("W12"), "{said}");
+    println!("VIM noticed: ordinary {outside:?}, staged {staged:?}");
+    if outside.is_some() {
+        assert_eq!((outside, staged), (Some(true), Some(false)));
+    }
     Ok(())
 }
 
@@ -637,6 +686,102 @@ fn a_node_opened_twice_reports_the_saved_end_and_refuses_o_trunc() -> Result<(),
         (&writer).seek(SeekFrom::End(0)).map_err(|e| e.to_string())
     })?;
     assert_eq!(end, 0, "the writer is told its own end once it is alone");
+    Ok(())
+}
+
+/// A descriptor whose open staged a shorter file cannot be opened again
+/// through `/proc`. The kernel holds the short length for the node, and a
+/// process that mapped the file through it would be ended when it read past
+/// that length. Once the kernel has been told a length that is not short,
+/// the node can be opened again. An open by path is never refused.
+#[test]
+fn a_descriptor_that_staged_a_shorter_file_cannot_be_reopened() -> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let path = path_of(&guard, README);
+    let saved = saved(README)?;
+    let by_ftruncate = open_to_write(&path)?;
+    by_ftruncate
+        .set_len(0)
+        .map_err(|e| format!("ftruncate: {e}"))?;
+    let by_open = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .map_err(|e| format!("open with O_TRUNC: {e}"))?;
+
+    for writer in [&by_ftruncate, &by_open] {
+        let reopened = File::open(descriptor_path(writer)).map(drop);
+        assert_eq!(
+            reopened.err().and_then(|e| e.raw_os_error()),
+            Some(libc::ESTALE)
+        );
+        assert_eq!(fs::read(&path).ok(), Some(saved.clone()));
+    }
+
+    let longer = saved.len() as u64 + 1;
+    by_ftruncate
+        .set_len(longer)
+        .map_err(|e| format!("ftruncate: {e}"))?;
+    let reopened =
+        File::open(descriptor_path(&by_ftruncate)).map_err(|e| format!("reopen: {e}"))?;
+    assert_eq!(first_bytes(&reopened, saved.len())?, saved);
+    Ok(())
+}
+
+/// Of two writers on one node, either can be the one left. It is then told
+/// its own length, and an append leaves its descriptor at its end.
+#[test]
+fn the_writer_left_on_a_node_is_told_its_own_length() -> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let first = open_to_write(&path_of(&guard, README))?;
+    let left = OpenOptions::new()
+        .append(true)
+        .open(descriptor_path(&first))
+        .map_err(|e| format!("reopen: {e}"))?;
+    drop(first);
+    let own = saved(README)?.len() as u64 + 10;
+    (&left)
+        .write_all(b"0123456789")
+        .map_err(|e| format!("append: {e}"))?;
+
+    let told = once_closed(&Ok(own), || {
+        fs::metadata(descriptor_path(&left))
+            .map(|told| told.len())
+            .map_err(|e| e.to_string())
+    });
+    (&left)
+        .write_all(b"X")
+        .map_err(|e| format!("append: {e}"))?;
+
+    assert_eq!(told, Ok(own));
+    assert_eq!((&left).stream_position().ok(), Some(own + 1));
+    Ok(())
+}
+
+/// The kernel's own number for a node does show in one place: a `statx` that
+/// asks not to synchronize is answered from the reply to the lookup.
+#[test]
+fn statx_without_synchronizing_shows_the_number_of_the_node() -> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let path = path_of(&guard, README);
+    let number = |flags| {
+        rustix::fs::statx(rustix::fs::CWD, &path, flags, StatxFlags::BASIC_STATS)
+            .map(|told| told.stx_ino)
+            .map_err(|e| format!("statx: {e}"))
+    };
+
+    let (kept, asked) = (number(AtFlags::STATX_DONT_SYNC)?, number(AtFlags::empty())?);
+
+    println!("STATX: not synchronized {kept}, synchronized {asked}");
+    assert!(kept >= 1 << 48);
+    assert_eq!(asked, fs::metadata(&path).map_err(|e| e.to_string())?.ino());
+    assert!(asked < 1 << 48);
     Ok(())
 }
 

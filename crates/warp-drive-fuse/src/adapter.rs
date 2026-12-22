@@ -695,18 +695,14 @@ impl FuseAdapter {
         node: &VirtualNode,
         attr: FileAttr,
     ) -> Result<FileAttr, Errno> {
-        let shared = match &self.staging {
-            Some(staging) => staging
-                .nodes
-                .is_shared(number.0)
-                .map_err(table_unavailable)?,
-            None => false,
+        let Some(staging) = &self.staging else {
+            return Ok(attr);
         };
-        let size = if shared {
-            attr.size.max(self.attr(node)?.size)
-        } else {
-            attr.size
-        };
+        let saved = self.attr(node)?.size;
+        let size = staging
+            .nodes
+            .tell(number.0, attr.size, saved)
+            .map_err(table_unavailable)?;
         Ok(FileAttr { size, ..attr })
     }
 
@@ -746,7 +742,10 @@ impl FuseAdapter {
     ///
     /// Returns `ESTALE` for an open with `O_TRUNC` of a node that is open
     /// already. The kernel cuts the file short for every open of the node
-    /// when such an open succeeds, whatever it is replied. It answers
+    /// when such an open succeeds, whatever it is replied. Returns it too for
+    /// any other open of a node whose length the kernel holds shorter than
+    /// the saved one, because a mapping made through that open would end the
+    /// process that read it. The kernel answers
     /// `ESTALE` for a path by looking the name up again, which gives the open
     /// a node of its own. An open of `/proc/PID/fd/N` looks nothing up, and
     /// fails.
@@ -763,7 +762,7 @@ impl FuseAdapter {
             .nodes
             .open(number.0, truncates(flags))
             .map_err(|refusal| match refusal {
-                OpenRefusal::WouldTruncateShared => Errno::ESTALE,
+                OpenRefusal::WouldTruncateShared | OpenRefusal::CutShort => Errno::ESTALE,
                 OpenRefusal::Unavailable => table_unavailable(Unavailable),
             })?;
         let opened = self.open_file(ino, flags);

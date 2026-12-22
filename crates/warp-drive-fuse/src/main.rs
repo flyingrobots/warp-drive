@@ -83,9 +83,9 @@ struct Cli {
     /// wrote fail with EIO, the bytes are discarded when the handle is
     /// released, and every other open reads the file as it was. On this
     /// mount no read is served from the page cache and no file can be
-    /// mapped shared. It is not safe to work in: emptying a file through
-    /// one open, though nothing is saved, can end another process that has
-    /// the file mapped. The flag goes away when --writable saves.
+    /// mapped shared. A program that would wait for a file lock is refused,
+    /// and a file lease protects nothing. The flag goes away when --writable
+    /// saves.
     #[arg(long, requires = "writable")]
     experimental_staging_saves_nothing: bool,
 }

@@ -39,9 +39,11 @@ struct Node {
     lookups: u64,
     /// Opens that have not been released.
     opens: u64,
-    /// The handle of the node's write session, when an open of it has one.
-    /// Of two, the first.
-    writer: Option<u64>,
+    /// The handles of the node's write sessions, oldest first.
+    writers: Vec<u64>,
+    /// Whether the kernel may hold a length for the node that is shorter
+    /// than the saved one.
+    cut_short: bool,
 }
 
 /// Why an open of a node was not counted.
@@ -50,6 +52,10 @@ pub(crate) enum OpenRefusal {
     /// The open would truncate a node that is open already. The kernel cuts
     /// a file short for every open of its node when such an open succeeds.
     WouldTruncateShared,
+    /// The kernel holds a length for the node shorter than the saved one. A
+    /// process that mapped the file through this open would be ended when it
+    /// read past that length, and no reply to an open can correct it.
+    CutShort,
     /// The table cannot be used.
     Unavailable,
 }
@@ -103,7 +109,8 @@ impl Nodes {
                 file,
                 lookups: 1,
                 opens: 0,
-                writer: None,
+                writers: Vec::new(),
+                cut_short: false,
             },
         );
         Ok(number)
@@ -147,6 +154,10 @@ impl Nodes {
             if truncates && node.opens > 0 {
                 return Err(OpenRefusal::WouldTruncateShared);
             }
+            if node.cut_short && !truncates {
+                return Err(OpenRefusal::CutShort);
+            }
+            node.cut_short = truncates;
             node.opens += 1;
         }
         Ok(())
@@ -159,7 +170,7 @@ impl Nodes {
     /// Returns [`Unavailable`] when the table cannot be used.
     pub(crate) fn writes_through(&self, number: u64, handle: u64) -> Result<(), Unavailable> {
         if let Some(node) = self.lock()?.known.get_mut(&number) {
-            node.writer.get_or_insert(handle);
+            node.writers.push(handle);
         }
         Ok(())
     }
@@ -176,25 +187,37 @@ impl Nodes {
         if let Some(node) = table.known.get_mut(&number) {
             node.opens = node.opens.saturating_sub(1);
             still_open = node.opens > 0;
-            if node.writer == Some(handle) {
-                node.writer = None;
-            }
+            node.writers.retain(|&writer| writer != handle);
         }
         table.drop_if_unused(number);
         Ok(still_open)
     }
 
-    /// Whether more than one open has `number`.
+    /// The length to tell the kernel for `number`, when the open it asks
+    /// about holds `length` bytes and the file is saved with `saved`. A
+    /// number that is not a node gets `length`.
+    ///
+    /// While a node is open more than once this is never less than `saved`.
+    /// The answer and the note that the kernel was given a short length are
+    /// made under one lock, so an open that follows sees the note.
     ///
     /// # Errors
     ///
     /// Returns [`Unavailable`] when the table cannot be used.
-    pub(crate) fn is_shared(&self, number: u64) -> Result<bool, Unavailable> {
-        Ok(self
-            .lock()?
-            .known
-            .get(&number)
-            .is_some_and(|node| node.opens > 1))
+    pub(crate) fn tell(&self, number: u64, length: u64, saved: u64) -> Result<u64, Unavailable> {
+        let mut table = self.lock()?;
+        let Some(node) = table.known.get_mut(&number) else {
+            return Ok(length);
+        };
+        let told = if node.opens > 1 {
+            length.max(saved)
+        } else {
+            length
+        };
+        // Without a writer both lengths are the saved one, asked for twice. A
+        // generated file can have grown in between.
+        node.cut_short = told < saved && !node.writers.is_empty();
+        Ok(told)
     }
 
     /// The write session of `number` when its one open has one. A question
@@ -209,7 +232,7 @@ impl Nodes {
             .known
             .get(&number)
             .filter(|node| node.opens == 1)
-            .and_then(|node| node.writer))
+            .and_then(|node| node.writers.first().copied()))
     }
 
     /// How many nodes the kernel still knows.
@@ -289,9 +312,48 @@ mod tests {
             nodes.open(node, true),
             Err(OpenRefusal::WouldTruncateShared)
         );
-        assert!(!nodes.is_shared(node)?, "the refused open is not counted");
+        assert_eq!(
+            nodes.tell(node, 0, 9)?,
+            0,
+            "the refused open is not counted"
+        );
         nodes.release(node, 1)?;
         assert_eq!(nodes.open(node, true), Ok(()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_node_the_kernel_holds_short_is_not_opened_again() -> Result<(), Unavailable> {
+        let nodes = Nodes::new();
+        let by_reply = nodes.look_up(README)?;
+        assert_eq!(nodes.open(by_reply, false), Ok(()));
+        nodes.writes_through(by_reply, 7)?;
+        assert_eq!(nodes.tell(by_reply, 3, 9)?, 3);
+        let by_open = nodes.look_up(README)?;
+        assert_eq!(nodes.open(by_open, true), Ok(()));
+
+        for node in [by_reply, by_open] {
+            assert_eq!(nodes.open(node, false), Err(OpenRefusal::CutShort));
+            assert_eq!(nodes.tell(node, 9, 9)?, 9);
+            assert_eq!(nodes.open(node, false), Ok(()));
+            assert_eq!(nodes.tell(node, 3, 9)?, 9, "it is shared now");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn whichever_writer_is_left_is_the_sole_writer() -> Result<(), Unavailable> {
+        for (leaves, left) in [(7, 8), (8, 7)] {
+            let nodes = Nodes::new();
+            let node = nodes.look_up(README)?;
+            for writer in [7, 8] {
+                assert_eq!(nodes.open(node, false), Ok(()));
+                nodes.writes_through(node, writer)?;
+            }
+            assert_eq!(nodes.sole_writer(node)?, None);
+            nodes.release(node, leaves)?;
+            assert_eq!(nodes.sole_writer(node)?, Some(left));
+        }
         Ok(())
     }
 
@@ -304,7 +366,7 @@ mod tests {
         assert_eq!(nodes.sole_writer(node)?, Some(7));
 
         assert_eq!(nodes.open(node, false), Ok(()));
-        assert!(nodes.is_shared(node)?);
+        assert_eq!(nodes.tell(node, 0, 9)?, 9, "the node is shared");
         assert_eq!(nodes.sole_writer(node)?, None);
 
         nodes.release(node, 7)?;
