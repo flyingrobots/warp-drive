@@ -17,6 +17,10 @@
 //! alone. Nothing is saved: the staged bytes are discarded when the handle
 //! is released. The same document says what each call is answered with.
 //!
+//! `--experimental-in-memory-writes`, by itself, stages the same way and also
+//! saves: `fsync` proposes what a handle staged to Echo's in-memory file
+//! aperture. What is saved lasts until the mount ends.
+//!
 //! G2a/G2b/G3-echo Echo metadata acceptance uses the excluded
 //! `warp-drive-fuse-echo` binary through `cargo xtask acceptance --runtime
 //! echo-rlib`.
@@ -84,16 +88,35 @@ struct Cli {
     /// released, and every other open reads the file as it was. On this
     /// mount no read is served from the page cache and no file can be
     /// mapped shared. A program that would wait for a file lock is refused,
-    /// and a file lease protects nothing. The flag goes away when --writable
-    /// saves.
+    /// and a file lease protects nothing.
     #[arg(long, requires = "writable")]
     experimental_staging_saves_nothing: bool,
+
+    /// EXPERIMENTAL: save writes in memory. Everything is lost at unmount.
+    ///
+    /// Takes the place of --writable. An open for writing of a content file
+    /// is granted, and fsync saves what was written, if no one else saved
+    /// the file since it was opened. If someone did, fsync fails with ESTALE
+    /// and the file is unchanged. A close without an fsync fails with EIO
+    /// and saves nothing. Nothing is written to disk: every save is gone
+    /// when the mount ends. Files that are open keep showing what they
+    /// showed when they were opened. No read is served from the page cache
+    /// and no file can be mapped shared. A program that would wait for a
+    /// file lock is refused. A file lease protects nothing, so a program
+    /// that relies on one can miss a change.
+    #[arg(
+        long,
+        conflicts_with_all = ["writable", "experimental_staging_saves_nothing"]
+    )]
+    experimental_in_memory_writes: bool,
 }
 
 impl Cli {
     /// The access this command line asks for.
     const fn access(&self) -> MountAccess {
-        if self.experimental_staging_saves_nothing {
+        if self.experimental_in_memory_writes {
+            MountAccess::ExperimentalInMemoryWrites
+        } else if self.experimental_staging_saves_nothing {
             MountAccess::ExperimentalStagingSavesNothing
         } else if self.writable {
             MountAccess::Writable
@@ -244,6 +267,67 @@ mod tests {
             access_of(&["warp-drive-fuse", "--mount", "/mnt/warp", "--writable"]),
             Some(MountAccess::Writable)
         );
+    }
+
+    /// The mount that saves is asked for by its own name. `--writable` stays
+    /// the mount that refuses every write, so the two are never combined.
+    #[test]
+    fn the_in_memory_flag_stands_alone_and_is_the_only_one_that_saves() {
+        let with = |flags: &[&str]| {
+            let mut args = vec!["warp-drive-fuse", "--mount", "/mnt/warp"];
+            args.extend_from_slice(flags);
+            access_of(&args)
+        };
+        let in_memory = "--experimental-in-memory-writes";
+
+        assert_eq!(
+            with(&[in_memory]),
+            Some(MountAccess::ExperimentalInMemoryWrites)
+        );
+        assert_eq!(with(&[in_memory, "--writable"]), None);
+        assert_eq!(
+            with(&[
+                in_memory,
+                "--writable",
+                "--experimental-staging-saves-nothing"
+            ]),
+            None
+        );
+    }
+
+    /// What this flag saves does not outlive the mount, and leases do not
+    /// work. Both forms of its help say what is lost.
+    #[test]
+    fn the_in_memory_flags_help_says_what_is_lost() {
+        let command = Cli::command();
+        let flag = command
+            .get_arguments()
+            .find(|argument| argument.get_id() == "experimental_in_memory_writes");
+        assert!(flag.is_some());
+        let Some(flag) = flag else { return };
+
+        let short_help = flag.get_help().map(ToString::to_string);
+        let long_help = flag.get_long_help().map(ToString::to_string);
+
+        assert!(
+            short_help.as_deref().is_some_and(
+                |help| help.contains("EXPERIMENTAL") && help.contains("lost at unmount")
+            ),
+            "{short_help:?}"
+        );
+        for said in [
+            "gone when the mount ends",
+            "ESTALE",
+            "lease protects nothing",
+        ] {
+            let words = long_help
+                .as_deref()
+                .map(|help| help.split_whitespace().collect::<Vec<_>>().join(" "));
+            assert!(
+                words.as_deref().is_some_and(|help| help.contains(said)),
+                "no {said:?} in {long_help:?}"
+            );
+        }
     }
 
     /// Someone who passes the flag expecting saves loses work. Its name and

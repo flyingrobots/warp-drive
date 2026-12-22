@@ -1,30 +1,41 @@
 // SPDX-License-Identifier: Apache-2.0
 // © James Ross Ω FLYING•ROBOTS <https://github.com/flyingrobots>
 
-//! Write sessions — what a mount with the staging capability holds for each
-//! `open()` for writing.
+//! Write sessions — what a mount that stages writes holds for each `open()`
+//! for writing.
 //!
 //! A session belongs to one open file. The descriptors duplicated from one
 //! `open()` share it, because they share the file handle the mount gave that
 //! `open()`, and every `open()` gets a session of its own. A session keeps
-//! the file site and the basis its `open()` read, the bytes the handle
-//! holds, and whether a change has been staged on it.
+//! the reading its `open()` took, with the file site and the basis in it,
+//! the bytes the handle holds, and how far those bytes are from being saved.
 //!
-//! Nothing here proposes or saves anything. A staged session is discarded
-//! when its handle is released. Proposing is flyingrobots/warp-drive#41.
+//! On a mount that saves, [`WriteSession::save`] proposes what is staged to
+//! a [`Propose`], and the decision moves the session to its next state. On a
+//! mount that only stages, nothing calls it. Either way a session is
+//! discarded when its handle is released, with whatever was not saved.
+//! `docs/design/echo-file-aperture-write-path.md` has the states and what
+//! moves a session between them.
 //!
 //! [`Sessions`] holds every session of a mount behind one lock, so the
-//! callbacks on one session are applied one at a time, and a reader of a
-//! session never sees part of a write.
+//! callbacks on one session are applied one at a time, a proposal never
+//! holds part of a write, and neither does what a reader of a session sees.
 //!
 //! **Layer:** platform (no FUSE types; depends on Echo's `echo-file-aperture`
-//! contract for the site and the basis a session keeps).
+//! contract for the reading a session keeps and the proposal it makes).
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use echo_file_aperture::{FileBasisToken, FileContentProjection, FileSiteId};
+use echo_file_aperture::{
+    FileBasisToken, FileCapabilityRef, FileContentDecision, FileContentIntentReceipt,
+    FileContentProjection, FileContentProposal, FileObstructionReason, FileOperationId,
+    FileProposalError, FileSiteId,
+};
+
+use crate::operations::OperationIds;
 
 /// The most bytes one write session holds: 16 MiB.
 ///
@@ -39,6 +50,15 @@ pub(crate) const SESSION_BYTE_LIMIT: u64 = 16 * 1024 * 1024;
 /// The first file handle a session is given. Zero is the handle of every
 /// open that has no session, so it never names one.
 const FIRST_HANDLE: u64 = 1;
+
+/// The capability every proposal names.
+///
+/// The contract has each request name the authority it is made under. The
+/// in-memory reference holds no policy and enforces nothing by it, and no
+/// one has granted this mount anything, so the mount sends one fixed value
+/// that names no grant. A runtime that enforces capabilities has to be given
+/// a real one.
+const NO_GRANT: FileCapabilityRef = FileCapabilityRef::from_bytes([0; 32]);
 
 /// Where a write goes in what a session holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,15 +77,73 @@ pub(crate) enum StageError {
     /// The change would leave the session holding more than
     /// [`SESSION_BYTE_LIMIT`] bytes.
     PastLimit,
+    /// A save of the session was obstructed for a stale basis, so nothing it
+    /// staged could ever be saved.
+    Stale,
+    /// The outcome of a save of the session is not known. Until it is, the
+    /// session has to hold exactly what it proposed.
+    Undecided,
+}
+
+/// Why a session is not saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SaveError {
+    /// The save was obstructed for a stale basis: the file was changed after
+    /// this session read it. The session is finished.
+    Stale,
+    /// The save was obstructed for another reason. The session keeps what it
+    /// staged.
+    Refused(FileObstructionReason),
+    /// There is no decision to report. Either none was asked for, or what
+    /// was asked got no answer that says whether the save happened.
+    Undecided,
+}
+
+/// Where a session sends a proposal: Echo's file aperture, or a stand-in
+/// that a test controls.
+pub(crate) trait Propose {
+    /// Ask for a decision on `proposal`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the proposal got no decision. A refusal is a
+    /// decision, and arrives in the receipt.
+    fn propose(
+        &self,
+        proposal: FileContentProposal,
+    ) -> Result<FileContentIntentReceipt, FileProposalError>;
+}
+
+/// How far what a session holds is from being saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// Nothing is staged that a decision has not settled.
+    Clean,
+    /// A change is staged and was never proposed.
+    Staged,
+    /// What is staged was obstructed, for a reason that is not a stale
+    /// basis, and nothing was staged since.
+    Refused(FileObstructionReason),
+    /// What is staged was proposed under this ID and got no decision.
+    Uncertain(FileOperationId),
+    /// The retry of an uncertain proposal was obstructed. That does not say
+    /// what became of the first submission, so the outcome stays unknown.
+    Unresolved {
+        operation: FileOperationId,
+        retry_answered: FileObstructionReason,
+    },
+    /// A proposal was obstructed for a stale basis.
+    Stale,
 }
 
 /// What one `open()` for writing holds.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct WriteSession {
-    site: FileSiteId,
-    basis: FileBasisToken,
+    /// What the file held when the session last knew: at its `open()`, or
+    /// at its last save.
+    reading: Arc<FileContentProjection>,
     bytes: Vec<u8>,
-    staged: bool,
+    state: State,
 }
 
 impl WriteSession {
@@ -78,39 +156,47 @@ impl WriteSession {
     /// than [`SESSION_BYTE_LIMIT`] bytes, so that no session ever holds more
     /// than the limit. Such a file can still be opened with `O_TRUNC`, which
     /// starts from [`Self::truncated`].
-    pub(crate) fn clean(projection: FileContentProjection) -> Result<Self, StageError> {
-        let length = u64::try_from(projection.bytes.len()).map_err(|_| StageError::PastLimit)?;
+    pub(crate) fn clean(
+        projection: impl Into<Arc<FileContentProjection>>,
+    ) -> Result<Self, StageError> {
+        let reading = projection.into();
+        let length = u64::try_from(reading.bytes.len()).map_err(|_| StageError::PastLimit)?;
         if length > SESSION_BYTE_LIMIT {
             return Err(StageError::PastLimit);
         }
         Ok(Self {
-            site: projection.site_id,
-            basis: projection.basis,
-            bytes: projection.bytes,
-            staged: false,
+            bytes: reading.bytes.clone(),
+            reading,
+            state: State::Clean,
         })
     }
 
     /// The session of an `open()` with `O_TRUNC` that read `projection`. It
     /// is staged from the start and holds no bytes, on the basis that
     /// `open()` read.
-    pub(crate) const fn truncated(projection: &FileContentProjection) -> Self {
+    pub(crate) fn truncated(projection: impl Into<Arc<FileContentProjection>>) -> Self {
         Self {
-            site: projection.site_id,
-            basis: projection.basis,
+            reading: projection.into(),
             bytes: Vec::new(),
-            staged: true,
+            state: State::Staged,
         }
     }
 
     /// The site of the file this session's `open()` opened.
-    pub(crate) const fn site(&self) -> FileSiteId {
-        self.site
+    pub(crate) fn site(&self) -> FileSiteId {
+        self.reading.site_id
     }
 
-    /// The basis this session's `open()` read. Nothing staged changes it.
-    pub(crate) const fn basis(&self) -> FileBasisToken {
-        self.basis
+    /// The basis this session's next proposal is made on: the one its
+    /// `open()` read, or the one its last save returned. Nothing staged
+    /// changes it, and nothing another writer does.
+    pub(crate) fn basis(&self) -> FileBasisToken {
+        self.reading.basis
+    }
+
+    /// The reading [`Self::basis`] belongs to.
+    pub(crate) const fn reading(&self) -> &Arc<FileContentProjection> {
+        &self.reading
     }
 
     /// The bytes the handle holds.
@@ -123,9 +209,39 @@ impl WriteSession {
         u64::try_from(self.bytes.len()).unwrap_or(u64::MAX)
     }
 
-    /// Whether a `write()` or a truncation has been staged on this session.
+    /// Whether the session holds a change that is not known to be saved.
     pub(crate) const fn is_staged(&self) -> bool {
-        self.staged
+        !matches!(self.state, State::Clean)
+    }
+
+    /// The operation whose outcome is not known, when the session has one,
+    /// and the obstruction its retry was answered with, if it was.
+    pub(crate) const fn unknown_outcome(
+        &self,
+    ) -> Option<(FileOperationId, Option<FileObstructionReason>)> {
+        match self.state {
+            State::Uncertain(operation) => Some((operation, None)),
+            State::Unresolved {
+                operation,
+                retry_answered,
+            } => Some((operation, Some(retry_answered))),
+            State::Clean | State::Staged | State::Refused(_) | State::Stale => None,
+        }
+    }
+
+    /// Whether the session may take a change.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StageError::Stale`] for a finished session, and
+    /// [`StageError::Undecided`] for one whose last save has no known
+    /// outcome.
+    const fn takes_changes(&self) -> Result<(), StageError> {
+        match self.state {
+            State::Clean | State::Staged | State::Refused(_) => Ok(()),
+            State::Stale => Err(StageError::Stale),
+            State::Uncertain(_) | State::Unresolved { .. } => Err(StageError::Undecided),
+        }
     }
 
     /// Stage a `write()` of `data` at `placement`.
@@ -137,8 +253,10 @@ impl WriteSession {
     /// # Errors
     ///
     /// Returns [`StageError::PastLimit`] when the write would end past
-    /// [`SESSION_BYTE_LIMIT`]. The session is then exactly as it was.
+    /// [`SESSION_BYTE_LIMIT`], and the other errors when the session takes
+    /// no change. The session is then exactly as it was.
     pub(crate) fn write(&mut self, placement: Placement, data: &[u8]) -> Result<(), StageError> {
+        self.takes_changes()?;
         if data.is_empty() {
             return Ok(());
         }
@@ -151,7 +269,7 @@ impl WriteSession {
             self.bytes.resize(range.end, 0);
         }
         self.bytes[range].copy_from_slice(data);
-        self.staged = true;
+        self.state = State::Staged;
         Ok(())
     }
 
@@ -162,15 +280,127 @@ impl WriteSession {
     /// # Errors
     ///
     /// Returns [`StageError::PastLimit`] when `length` is more than
-    /// [`SESSION_BYTE_LIMIT`]. The session is then exactly as it was.
+    /// [`SESSION_BYTE_LIMIT`], and the other errors when the session takes
+    /// no change. The session is then exactly as it was.
     pub(crate) fn truncate(&mut self, length: u64) -> Result<(), StageError> {
+        self.takes_changes()?;
         if length > SESSION_BYTE_LIMIT {
             return Err(StageError::PastLimit);
         }
         let length = usize::try_from(length).map_err(|_| StageError::PastLimit)?;
         self.bytes.resize(length, 0);
-        self.staged = true;
+        self.state = State::Staged;
         Ok(())
+    }
+
+    /// Whether everything the session holds is saved, without asking for a
+    /// decision.
+    ///
+    /// # Errors
+    ///
+    /// Returns the answer the last save got when it was not a success, and
+    /// [`SaveError::Undecided`] for a change that was never proposed.
+    pub(crate) const fn saved(&self) -> Result<(), SaveError> {
+        match self.state {
+            State::Clean => Ok(()),
+            State::Stale => Err(SaveError::Stale),
+            State::Refused(reason) => Err(SaveError::Refused(reason)),
+            State::Staged | State::Uncertain(_) | State::Unresolved { .. } => {
+                Err(SaveError::Undecided)
+            }
+        }
+    }
+
+    /// Save what the session holds: propose it to `aperture` when it is
+    /// staged and has no decision, and otherwise give the answer it already
+    /// has.
+    ///
+    /// A first submission takes its ID from `ids`. A submission that got no
+    /// decision is retried under the ID it had, and since the session took
+    /// no change in between, with the same site, basis and bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaveError::Stale`] when the session is finished,
+    /// [`SaveError::Refused`] when a first submission was obstructed for
+    /// another reason, and [`SaveError::Undecided`] when there is no
+    /// decision to report. That includes a retry that was obstructed for any
+    /// reason: the first submission may have been saved and forgotten, and
+    /// an obstruction may be its own work.
+    pub(crate) fn save(
+        &mut self,
+        ids: &OperationIds,
+        aperture: &impl Propose,
+    ) -> Result<(), SaveError> {
+        match self.state {
+            State::Staged => {
+                let operation = ids.issue().ok_or(SaveError::Undecided)?;
+                let decision = self.submit(operation, aperture)?;
+                match decision {
+                    FileContentDecision::Committed { projection }
+                    | FileContentDecision::Unchanged { projection } => self.settle(projection),
+                    FileContentDecision::Obstructed {
+                        reason: FileObstructionReason::StaleBasis,
+                    } => self.state = State::Stale,
+                    FileContentDecision::Obstructed { reason } => {
+                        self.state = State::Refused(reason);
+                    }
+                }
+            }
+            State::Uncertain(operation) => {
+                let decision = self.submit(operation, aperture)?;
+                match decision {
+                    FileContentDecision::Committed { projection }
+                    | FileContentDecision::Unchanged { projection } => self.settle(projection),
+                    FileContentDecision::Obstructed { reason } => {
+                        self.state = State::Unresolved {
+                            operation,
+                            retry_answered: reason,
+                        };
+                    }
+                }
+            }
+            State::Clean | State::Refused(_) | State::Unresolved { .. } | State::Stale => {}
+        }
+        self.saved()
+    }
+
+    /// Send what the session holds to `aperture` as `operation`, and give
+    /// the decision. The session is uncertain until there is one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaveError::Undecided`] when there is no decision. The
+    /// session stays uncertain, whatever the error says: one that claims
+    /// nothing was submitted means the mount broke a rule of the contract,
+    /// and a mount that did that should not take more work on this handle.
+    fn submit(
+        &mut self,
+        operation: FileOperationId,
+        aperture: &impl Propose,
+    ) -> Result<FileContentDecision, SaveError> {
+        self.state = State::Uncertain(operation);
+        FileContentProposal::new(
+            operation,
+            NO_GRANT,
+            self.site(),
+            self.basis(),
+            self.bytes.clone(),
+        )
+        .map_err(FileProposalError::MalformedRequest)
+        .and_then(|proposal| aperture.propose(proposal))
+        .map(|receipt| receipt.decision)
+        .map_err(|error| {
+            tracing::error!(%operation, %error, "a proposal got no decision");
+            SaveError::Undecided
+        })
+    }
+
+    /// Continue from `projection`, which a save returned.
+    fn settle(&mut self, projection: FileContentProjection) {
+        self.bytes.clone_from(&projection.bytes);
+        self.reading = Arc::new(projection);
+        self.state = State::Clean;
     }
 }
 
@@ -198,16 +428,35 @@ pub(crate) struct Unavailable;
 
 /// The write sessions of one mount, each under the file handle its `open()`
 /// was given.
+///
+/// Each session has a lock of its own, and the table's is held only to find
+/// one. So this table makes a call on one handle wait for that handle's save
+/// and for no other's. A mount serves one call at a time today, and its
+/// in-memory aperture has one lock, so the calls of a mount still wait for
+/// each other.
 #[derive(Debug)]
 pub(crate) struct Sessions {
     table: Mutex<Table>,
+    /// Set when a thread panicked inside a session.
+    broken: AtomicBool,
+}
+
+/// Marks the sessions of a mount broken when a thread unwinds through it.
+struct BreaksOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for BreaksOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 /// What the lock of [`Sessions`] guards.
 #[derive(Debug)]
 struct Table {
     next_handle: u64,
-    open: HashMap<u64, WriteSession>,
+    open: HashMap<u64, Arc<Mutex<WriteSession>>>,
 }
 
 impl Sessions {
@@ -223,6 +472,7 @@ impl Sessions {
                 next_handle,
                 open: HashMap::new(),
             }),
+            broken: AtomicBool::new(false),
         }
     }
 
@@ -231,8 +481,12 @@ impl Sessions {
     /// # Errors
     ///
     /// Returns [`Unavailable`] when a thread panicked while it held the
-    /// lock. A session may then hold part of a write, so none is served.
+    /// table or a session. A session may then hold part of a write, so none
+    /// is served.
     fn lock(&self) -> Result<MutexGuard<'_, Table>, Unavailable> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(Unavailable);
+        }
         self.table.lock().map_err(|_| Unavailable)
     }
 
@@ -246,12 +500,12 @@ impl Sessions {
         let mut table = self.lock()?;
         let handle = table.next_handle;
         table.next_handle = handle.checked_add(1).ok_or(Unavailable)?;
-        table.open.insert(handle, session);
+        table.open.insert(handle, Arc::new(Mutex::new(session)));
         Ok(handle)
     }
 
-    /// Apply `apply` to the session `handle` names, with the table locked
-    /// for the whole of it. `None` means `handle` names no session.
+    /// Apply `apply` to the session `handle` names, with that session locked
+    /// for the whole of it and the table not. `None` means `handle` names no session.
     ///
     /// # Errors
     ///
@@ -261,20 +515,42 @@ impl Sessions {
         handle: u64,
         apply: impl FnOnce(&mut WriteSession) -> R,
     ) -> Result<Option<R>, Unavailable> {
-        let mut table = self.lock()?;
-        Ok(table.open.get_mut(&handle).map(apply))
+        // The table's lock is given back at the end of this statement.
+        let found = self.lock()?.open.get(&handle).map(Arc::clone);
+        let Some(session) = found else {
+            return Ok(None);
+        };
+        let _breaks = BreaksOnPanic(&self.broken);
+        let mut session = session.lock().map_err(|_| Unavailable)?;
+        Ok(Some(apply(&mut session)))
     }
 
     /// Forget the session `handle` names and give it back, with whatever it
-    /// held. `None` means `handle` named no session.
+    /// held. `None` means `handle` named no session. This waits for a
+    /// call that is still inside the session. The kernel sends `release` after
+    /// every other call of an open, so there is normally none.
     ///
     /// # Errors
     ///
     /// Returns [`Unavailable`] when the table cannot be used.
     pub(crate) fn close(&self, handle: u64) -> Result<Option<WriteSession>, Unavailable> {
-        Ok(self.lock()?.open.remove(&handle))
+        // The table's lock is given back at the end of this statement.
+        let found = self.lock()?.open.remove(&handle);
+        found
+            .map(|session| match Arc::try_unwrap(session) {
+                Ok(alone) => alone.into_inner().map_err(|_| Unavailable),
+                Err(shared) => shared
+                    .lock()
+                    .map(|session| session.clone())
+                    .map_err(|_| Unavailable),
+            })
+            .transpose()
     }
 }
+
+#[cfg(test)]
+#[path = "staging_save_tests.rs"]
+mod save_tests;
 
 #[cfg(test)]
 mod tests {
@@ -353,7 +629,7 @@ mod tests {
         assert!(projection.is_some());
         let Some(projection) = projection else { return };
 
-        assert_eq!(WriteSession::truncated(&projection).byte_len(), 0);
+        assert_eq!(WriteSession::truncated(projection.clone()).byte_len(), 0);
         let refused = WriteSession::clean(projection).err();
 
         assert_eq!(refused, Some(StageError::PastLimit));
@@ -367,7 +643,7 @@ mod tests {
         assert!(projection.is_some());
         let Some(projection) = projection else { return };
 
-        let session = WriteSession::truncated(&projection);
+        let session = WriteSession::truncated(projection.clone());
 
         assert_eq!(session.bytes(), b"");
         assert_eq!(session.byte_len(), 0);

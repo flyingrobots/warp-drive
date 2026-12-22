@@ -13,6 +13,9 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use echo_file_aperture::{
+    FileContentDecision, FileContentIntentReceipt, FileObstructionReason, FileProposalError,
+};
 use warp_drive_core::WARP_DIAGNOSTICS_SCHEMA_VERSION;
 
 /// Gate identity reported by live mount diagnostics.
@@ -151,6 +154,58 @@ impl WriteCall {
     }
 }
 
+/// What came of one proposal, as `/.warp/stats` counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// The file was changed.
+    Committed,
+    /// The proposal was valid, and the file held its bytes already.
+    Unchanged,
+    /// The file was changed after the proposal's basis was read.
+    ObstructedStale,
+    /// The proposal was refused for another reason.
+    ObstructedOther,
+    /// The proposal got no decision.
+    Undecided,
+}
+
+impl Outcome {
+    /// Every outcome, in the order `/.warp/stats` lists them.
+    const ALL: [Self; 5] = [
+        Self::Committed,
+        Self::Unchanged,
+        Self::ObstructedStale,
+        Self::ObstructedOther,
+        Self::Undecided,
+    ];
+
+    /// The outcome's key in `/.warp/stats`.
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Committed => "proposal_committed_count",
+            Self::Unchanged => "proposal_unchanged_count",
+            Self::ObstructedStale => "proposal_obstructed_stale_count",
+            Self::ObstructedOther => "proposal_obstructed_other_count",
+            Self::Undecided => "proposal_undecided_count",
+        }
+    }
+
+    /// The outcome `answered` reports.
+    const fn of(answered: &Result<FileContentIntentReceipt, FileProposalError>) -> Self {
+        match answered {
+            Ok(receipt) => match &receipt.decision {
+                FileContentDecision::Committed { .. } => Self::Committed,
+                FileContentDecision::Unchanged { .. } => Self::Unchanged,
+                FileContentDecision::Obstructed {
+                    reason: FileObstructionReason::StaleBasis,
+                } => Self::ObstructedStale,
+                FileContentDecision::Obstructed { .. } => Self::ObstructedOther,
+            },
+            Err(_) => Self::Undecided,
+        }
+    }
+}
+
 /// Live operation counters served by `/.warp/stats`.
 ///
 /// Counters are per mount process; they reset on remount. Each counter is an
@@ -172,6 +227,8 @@ pub struct MountStats {
     runtime_observe_error_count: AtomicU64,
     /// One counter for each [`WriteCall`], in [`WriteCall::ALL`]'s order.
     write_calls: [AtomicU64; 17],
+    /// One counter for each [`Outcome`], in [`Outcome::ALL`]'s order.
+    outcomes: [AtomicU64; 5],
 }
 
 impl MountStats {
@@ -197,7 +254,38 @@ impl MountStats {
             runtime_observe_count: AtomicU64::new(runtime_observe_count),
             runtime_observe_error_count: AtomicU64::new(runtime_observe_error_count),
             write_calls: [const { AtomicU64::new(0) }; 17],
+            outcomes: [const { AtomicU64::new(0) }; 5],
         }
+    }
+
+    /// Count one proposal by how it was `answered`. A retry is a proposal
+    /// too, so an operation that was sent twice counts twice.
+    pub(crate) fn record_proposal(
+        &self,
+        answered: &Result<FileContentIntentReceipt, FileProposalError>,
+    ) {
+        let outcome = Outcome::of(answered);
+        for (counted, counter) in Outcome::ALL.iter().zip(&self.outcomes) {
+            if *counted == outcome {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The counts of proposals, as further members of `/.warp/stats`' JSON
+    /// body: how many were sent, and how many got each outcome. Only a mount
+    /// that saves shows them, because no other mount can send one.
+    pub(crate) fn proposal_members(&self) -> String {
+        let counts: Vec<(&str, u64)> = Outcome::ALL
+            .iter()
+            .zip(&self.outcomes)
+            .map(|(outcome, counter)| (outcome.key(), counter.load(Ordering::Relaxed)))
+            .collect();
+        let sent = counts.iter().map(|(_, count)| count).sum();
+        std::iter::once(("proposal_count", sent))
+            .chain(counts.iter().copied())
+            .map(|(key, count)| format!(",\"{key}\":{count:>20}"))
+            .collect()
     }
 
     /// Count one delivery of a write-adjacent callback.

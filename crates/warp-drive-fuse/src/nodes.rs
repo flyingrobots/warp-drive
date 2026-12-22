@@ -15,14 +15,22 @@
 //! looks no name up here. [`Nodes`] counts the opens of each node so that
 //! the adapter can guard a shared one.
 //!
+//! The kernel also keeps one page cache for each node. So while a node is
+//! open it shows one reading of its file, the one its first open took, and
+//! whatever another handle saves changes nothing about it. A save through
+//! the node's only open moves it on. An open that would find the node
+//! showing something other than the file's current content is refused.
+//!
 //! A node lives until the kernel has forgotten every lookup of it and
 //! released every open of it.
 //!
-//! **Layer:** platform (no FUSE types).
+//! **Layer:** platform (no FUSE types; depends on Echo's
+//! `echo-file-aperture` contract for the reading a node shows).
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
+use echo_file_aperture::FileContentProjection;
 use warp_drive_core::Ino;
 
 use crate::staging::Unavailable;
@@ -48,6 +56,12 @@ struct Node {
     /// Whether the kernel may hold a length for the node that is shorter
     /// than the saved one.
     cut_short: bool,
+    /// The length the kernel was last told, if it was told one.
+    told: Option<u64>,
+    /// What the node shows of its file while it is open: what every reader
+    /// of it is served, and all that fills its page cache. A file with no
+    /// projection has none.
+    reading: Option<Arc<FileContentProjection>>,
 }
 
 /// Why an open of a node was not counted.
@@ -60,6 +74,9 @@ pub(crate) enum OpenRefusal {
     /// process that mapped the file through this open would be ended when it
     /// read past that length, and no reply to an open can correct it.
     CutShort,
+    /// The node is open and shows an earlier reading of the file than the
+    /// one this open took. Its page cache can hold only one of them.
+    ShowsAnother,
     /// The table cannot be used.
     Unavailable,
 }
@@ -117,6 +134,8 @@ impl Nodes {
                 opens: 0,
                 writers: Vec::new(),
                 cut_short: false,
+                told: None,
+                reading: None,
             },
         );
         Ok(number)
@@ -169,6 +188,123 @@ impl Nodes {
         Ok(())
     }
 
+    /// The kernel was told `length` for `number` in the reply to its lookup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Unavailable`] when the table cannot be used.
+    pub(crate) fn introduced_as(&self, number: u64, length: u64) -> Result<(), Unavailable> {
+        if let Some(node) = self.lock()?.known.get_mut(&number) {
+            node.told = Some(length);
+        }
+        Ok(())
+    }
+
+    /// The open of `number` just counted took `reading`, and `truncates` the
+    /// file when it says so. The node shows that reading from now on, if it
+    /// was not showing one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OpenRefusal::ShowsAnother`] when the node is open already
+    /// and shows another reading. Returns [`OpenRefusal::CutShort`] when the
+    /// file was saved longer after the kernel looked it up. The caller must
+    /// then release the open it counted.
+    pub(crate) fn show(
+        &self,
+        number: u64,
+        reading: &Arc<FileContentProjection>,
+        truncates: bool,
+    ) -> Result<(), OpenRefusal> {
+        let mut table = self
+            .lock()
+            .map_err(|Unavailable| OpenRefusal::Unavailable)?;
+        let Some(node) = table.known.get_mut(&number) else {
+            return Ok(());
+        };
+        if let Some(shown) = &node.reading {
+            return if shown.basis == reading.basis {
+                Ok(())
+            } else {
+                Err(OpenRefusal::ShowsAnother)
+            };
+        }
+        if !truncates && node.told.is_some_and(|told| told < reading.byte_len) {
+            return Err(OpenRefusal::CutShort);
+        }
+        node.reading = Some(Arc::clone(reading));
+        Ok(())
+    }
+
+    /// What the open node `number` shows of its file, or `None` when it is
+    /// not open or its file has no projection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Unavailable`] when the table cannot be used.
+    pub(crate) fn reading(
+        &self,
+        number: u64,
+    ) -> Result<Option<Arc<FileContentProjection>>, Unavailable> {
+        Ok(self
+            .lock()?
+            .known
+            .get(&number)
+            .and_then(|node| node.reading.clone()))
+    }
+
+    /// The write session of an open of `number` is saved, and `reading` is
+    /// what it read back. The node shows it if that open is its only one.
+    /// Another open of the node goes on seeing what it was shown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Unavailable`] when the table cannot be used.
+    pub(crate) fn saved_through(
+        &self,
+        number: u64,
+        reading: &Arc<FileContentProjection>,
+    ) -> Result<(), Unavailable> {
+        if let Some(node) = self.lock()?.known.get_mut(&number)
+            && node.opens == 1
+        {
+            node.reading = Some(Arc::clone(reading));
+            // The writes and truncations that made the session's bytes gave
+            // the kernel their length.
+            node.told = Some(reading.byte_len);
+            node.cut_short = false;
+        }
+        Ok(())
+    }
+
+    /// Another open of `number` was released and left the write session that
+    /// holds `reading` its only open. The node shows that reading from now
+    /// on. It showed an older one if the session was saved while the node was
+    /// shared.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Unavailable`] when the table cannot be used.
+    pub(crate) fn left_alone(
+        &self,
+        number: u64,
+        reading: &Arc<FileContentProjection>,
+    ) -> Result<(), Unavailable> {
+        if let Some(node) = self.lock()?.known.get_mut(&number)
+            && node.opens == 1
+            && node
+                .reading
+                .as_ref()
+                .is_some_and(|shown| shown.basis != reading.basis)
+        {
+            node.reading = Some(Arc::clone(reading));
+            // While it was shared the kernel may have been told the older
+            // length last. An open waits until it has asked again.
+            node.cut_short = node.told.is_some_and(|told| told < reading.byte_len);
+        }
+        Ok(())
+    }
+
     /// The open of `number` just counted has the write session `handle`.
     ///
     /// # Errors
@@ -204,6 +340,9 @@ impl Nodes {
         if let Some(node) = table.known.get_mut(&number) {
             node.opens = node.opens.saturating_sub(1);
             node.writers.retain(|&writer| writer != handle);
+            if node.opens == 0 {
+                node.reading = None;
+            }
         }
         table.drop_if_unused(number);
         Ok(())
@@ -233,6 +372,7 @@ impl Nodes {
         // Without a writer both lengths are the saved one, asked for twice. A
         // generated file can have grown in between.
         node.cut_short = told < saved && !node.writers.is_empty();
+        node.told = Some(told);
         Ok(told)
     }
 
@@ -276,8 +416,13 @@ impl Table {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use echo_file_aperture::FileContentProjection;
+    use warp_drive_core::{ContentFile, Ino};
+
     use super::{FIRST_NODE, Nodes, OpenRefusal, Unavailable};
-    use warp_drive_core::Ino;
+    use crate::sites::ContentSites;
 
     const README: Ino = Ino(2);
 
@@ -353,6 +498,132 @@ mod tests {
             assert_eq!(nodes.tell(node, 9, 9)?, 9);
             assert_eq!(nodes.open(node, false), Ok(()));
             assert_eq!(nodes.tell(node, 3, 9)?, 9, "it is shared now");
+        }
+        Ok(())
+    }
+
+    /// Three readings of one file, each longer than the one before.
+    fn readings() -> Option<[Arc<FileContentProjection>; 3]> {
+        let of = |bytes: &[u8]| {
+            let sites = ContentSites::observe_files(&[ContentFile {
+                ino: README,
+                path: b"/README.md".to_vec(),
+                bytes,
+            }])
+            .ok()?;
+            sites.projection(README)?.ok().map(Arc::new)
+        };
+        Some([of(b"one")?, of(b"three")?, of(b"eleven")?])
+    }
+
+    /// The length of what `node` shows.
+    fn shown(nodes: &Nodes, node: u64) -> Result<Option<u64>, Unavailable> {
+        Ok(nodes.reading(node)?.map(|reading| reading.byte_len))
+    }
+
+    #[test]
+    fn an_open_node_shows_one_reading_until_every_open_is_released() -> Result<(), Unavailable> {
+        let readings = readings();
+        assert!(readings.is_some());
+        let Some([first, second, _]) = readings else {
+            return Ok(());
+        };
+        let nodes = Nodes::new();
+        let node = nodes.look_up(README)?;
+        assert_eq!(shown(&nodes, node)?, None);
+        assert_eq!(nodes.open(node, false), Ok(()));
+        assert_eq!(nodes.show(node, &first, false), Ok(()));
+
+        assert_eq!(nodes.open(node, false), Ok(()));
+        assert_eq!(nodes.show(node, &first, false), Ok(()));
+        assert_eq!(
+            nodes.show(node, &second, false),
+            Err(OpenRefusal::ShowsAnother)
+        );
+        nodes.release(node, 0)?;
+        assert_eq!(shown(&nodes, node)?, Some(first.byte_len));
+
+        nodes.release(node, 0)?;
+        assert_eq!(shown(&nodes, node)?, None);
+        assert_eq!(nodes.open(node, false), Ok(()));
+        assert_eq!(nodes.show(node, &second, false), Ok(()));
+        Ok(())
+    }
+
+    /// Two opens of a node share its page cache, so a save through one of
+    /// them must not change what the other is shown.
+    #[test]
+    fn a_save_moves_a_node_on_only_when_it_has_one_open() -> Result<(), Unavailable> {
+        let readings = readings();
+        assert!(readings.is_some());
+        let Some([first, second, third]) = readings else {
+            return Ok(());
+        };
+        let nodes = Nodes::new();
+        let node = nodes.look_up(README)?;
+        assert_eq!(nodes.open(node, false), Ok(()));
+        assert_eq!(nodes.show(node, &first, false), Ok(()));
+
+        nodes.saved_through(node, &second)?;
+        assert_eq!(shown(&nodes, node)?, Some(second.byte_len));
+
+        assert_eq!(nodes.open(node, false), Ok(()));
+        nodes.saved_through(node, &third)?;
+        assert_eq!(shown(&nodes, node)?, Some(second.byte_len));
+        Ok(())
+    }
+
+    /// Once a writer is the only open left, its node shows what it saved
+    /// while the node was shared. The kernel may hold the older length, so
+    /// nothing opens the node before the kernel has asked for the new one.
+    #[test]
+    fn a_node_catches_up_with_the_writer_left_alone_on_it() -> Result<(), Unavailable> {
+        let readings = readings();
+        assert!(readings.is_some());
+        let Some([first, second, _]) = readings else {
+            return Ok(());
+        };
+        let nodes = Nodes::new();
+        let node = nodes.look_up(README)?;
+        nodes.introduced_as(node, first.byte_len)?;
+        for _ in 0..2 {
+            assert_eq!(nodes.open(node, false), Ok(()));
+            assert_eq!(nodes.show(node, &first, false), Ok(()));
+        }
+        nodes.saved_through(node, &second)?;
+        nodes.left_alone(node, &second)?;
+        assert_eq!(shown(&nodes, node)?, Some(first.byte_len), "still shared");
+
+        nodes.release(node, 0)?;
+        nodes.left_alone(node, &second)?;
+
+        assert_eq!(shown(&nodes, node)?, Some(second.byte_len));
+        assert_eq!(nodes.open(node, false), Err(OpenRefusal::CutShort));
+        nodes.tell(node, second.byte_len, second.byte_len)?;
+        assert_eq!(nodes.open(node, false), Ok(()));
+        Ok(())
+    }
+
+    /// A file can be saved longer between the lookup and the open of one
+    /// `open()` call. The kernel then holds the shorter length, and a
+    /// mapping would end the process that read past it.
+    #[test]
+    fn a_file_saved_longer_since_its_lookup_is_looked_up_again() -> Result<(), Unavailable> {
+        let readings = readings();
+        assert!(readings.is_some());
+        let Some([first, second, _]) = readings else {
+            return Ok(());
+        };
+        let nodes = Nodes::new();
+        for (told, truncates, expected) in [
+            (first.byte_len, false, Err(OpenRefusal::CutShort)),
+            (first.byte_len, true, Ok(())),
+            (second.byte_len, false, Ok(())),
+        ] {
+            let node = nodes.look_up(README)?;
+            nodes.introduced_as(node, told)?;
+            assert_eq!(nodes.open(node, truncates), Ok(()));
+            assert_eq!(nodes.show(node, &second, truncates), expected);
         }
         Ok(())
     }
