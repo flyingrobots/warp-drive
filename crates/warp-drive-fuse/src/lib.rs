@@ -14,9 +14,15 @@
 //! A mount is read-only unless it is started with [`MountAccess::Writable`].
 //! A writable mount admits no write yet: it lets mutating calls reach the
 //! adapter, which answers each one with a documented errno.
+//!
+//! [`MountAccess::ExperimentalStagingSavesNothing`] is an experiment on the
+//! way to admitting writes. It stages writes in memory and saves none.
 
 mod adapter;
+mod locks;
+mod nodes;
 mod sites;
+mod staging;
 mod stats;
 
 use std::path::Path;
@@ -41,6 +47,45 @@ pub enum MountAccess {
     /// WARP DRIVE. Each one is answered with the errno documented in
     /// `docs/topics/fuse-method-surface/README.md`. No write is admitted yet.
     Writable,
+    /// Experimental, and it saves nothing. The mount is [`Self::Writable`]
+    /// and also grants an `open()` for writing of a content file. Writes and
+    /// truncations through that handle are staged in memory, where only that
+    /// handle reads them back. `fsync()` and `close()` of a handle that
+    /// staged a change fail with `EIO`, and what it staged is discarded when
+    /// the handle is released. Every other open reads the file's saved
+    /// bytes.
+    ///
+    /// The cost falls on every file of the mount: no `read()` is served from
+    /// the page cache, and no open can be mapped shared.
+    ///
+    /// The kernel is given a node of its own for each lookup of a regular
+    /// file, which keeps one open's unsaved length from every other process.
+    /// Programs still see the file's one inode number. `flock()` and
+    /// `fcntl()` locks exclude between opens, but a program that asks to
+    /// wait for one is refused with `ENOLCK`. The kernel grants a lease
+    /// (`F_SETLEASE`) without asking the mount, and it excludes nobody.
+    /// `docs/topics/fuse-method-surface/README.md` records what was measured.
+    ///
+    /// This setting goes away when [`Self::Writable`] saves what it stages.
+    ExperimentalStagingSavesNothing,
+}
+
+impl MountAccess {
+    /// Whether the mount passes `rw` and belongs to the user who mounts it.
+    const fn is_writable(self) -> bool {
+        match self {
+            Self::ReadOnly => false,
+            Self::Writable | Self::ExperimentalStagingSavesNothing => true,
+        }
+    }
+
+    /// Whether the mount keeps a write session for each `open()` for writing.
+    const fn stages(self) -> bool {
+        match self {
+            Self::ReadOnly | Self::Writable => false,
+            Self::ExperimentalStagingSavesNothing => true,
+        }
+    }
 }
 
 /// Mount `tree` as a read-only WARP DRIVE FUSE filesystem, serving live
@@ -75,6 +120,11 @@ pub fn mount_tree_with(
     let adapter = FuseAdapter::new(tree, stats)
         .map_err(std::io::Error::other)?
         .presenting(presentation(access));
+    let adapter = if access.stages() {
+        adapter.staging()
+    } else {
+        adapter
+    };
 
     let mut config = fuser::Config::default();
     config.mount_options = mount_options(access);
@@ -83,12 +133,13 @@ pub fn mount_tree_with(
 }
 
 /// The options a mount passes to the kernel. The access option comes first,
-/// and the rest are the same for both kinds of mount.
+/// and the rest are the same for every kind of mount.
 fn mount_options(access: MountAccess) -> Vec<MountOption> {
     vec![
-        match access {
-            MountAccess::ReadOnly => MountOption::RO,
-            MountAccess::Writable => MountOption::RW,
+        if access.is_writable() {
+            MountOption::RW
+        } else {
+            MountOption::RO
         },
         MountOption::FSName("warp-drive".to_owned()),
         MountOption::Subtype("warp-drive".to_owned()),
@@ -97,14 +148,16 @@ fn mount_options(access: MountAccess) -> Vec<MountOption> {
 }
 
 /// How a mount with `access` presents its nodes. A writable mount belongs to
-/// the effective user and group of the process that mounts it.
+/// the effective user and group of the process that mounts it, and so does
+/// one with the staging capability.
 fn presentation(access: MountAccess) -> Presentation {
-    match access {
-        MountAccess::ReadOnly => Presentation::ReadOnly,
-        MountAccess::Writable => Presentation::Writable {
+    if access.is_writable() {
+        Presentation::Writable {
             uid: Uid::effective().as_raw(),
             gid: Gid::effective().as_raw(),
-        },
+        }
+    } else {
+        Presentation::ReadOnly
     }
 }
 
@@ -170,5 +223,25 @@ mod tests {
             presentation(MountAccess::Writable),
             Presentation::Writable { uid, gid }
         );
+    }
+
+    /// The staging capability is the writable mount with write sessions
+    /// added. The kernel is told the same things, and the nodes are owned
+    /// and permitted the same way.
+    #[test]
+    fn a_staging_mount_is_mounted_and_presented_as_a_writable_one() {
+        let staging = MountAccess::ExperimentalStagingSavesNothing;
+
+        assert_eq!(mount_options(staging), mount_options(MountAccess::Writable));
+        assert_eq!(presentation(staging), presentation(MountAccess::Writable));
+    }
+
+    /// Only the experimental setting keeps write sessions. `Writable` alone
+    /// goes on refusing every open for writing.
+    #[test]
+    fn only_the_experimental_setting_stages() {
+        assert!(MountAccess::ExperimentalStagingSavesNothing.stages());
+        assert!(!MountAccess::Writable.stages());
+        assert!(!MountAccess::ReadOnly.stages());
     }
 }

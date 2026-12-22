@@ -25,11 +25,27 @@
 //! the reply [`write_call_reply`] names. Nothing is written by any of them:
 //! `docs/topics/fuse-method-surface/README.md` holds the table.
 //!
+//! A mount started with the experimental staging capability (see
+//! [`FuseAdapter::staging`]) also grants an `open()` for writing and keeps a
+//! [`WriteSession`] for it. `write`, a truncation that names its handle,
+//! `flush`, `fsync`, `read`, `getattr` and `release` then answer from that
+//! session. Nothing is saved: a staged handle's `flush` and `fsync` return
+//! `EIO`, and `release` discards what it held. Every other mount, and every
+//! handle with no session, answers as the paragraph above says.
+//!
+//! On that mount the kernel knows a regular file by a different node number
+//! each time it is looked up (see [`Nodes`]), so that one open's unsaved
+//! length is not another's. The callbacks turn the number back into the
+//! file's inode first, and everything below them works on the file. Advisory
+//! locks are kept for the file here (see [`Locks`]), because the kernel would
+//! keep them for the node.
+//!
 //! **Layer:** platform (FUSE glue; depends on `warp-drive-core` and, through
 //! [`ContentSites`], on Echo's `echo-file-aperture` contract).
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -37,13 +53,16 @@ use std::time::{Duration, SystemTime};
 use echo_file_aperture::{FileApertureError, FileContentProjection};
 use fuser::{
     BsdFileFlags, CopyFileRangeFlags, Errno, FileAttr, FileHandle, FileType, FopenFlags,
-    Generation, INodeNo, LockOwner, OpenAccMode, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate,
-    ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
-    TimeOrNow, WriteFlags,
+    Generation, INodeNo, InitFlags, KernelConfig, LockOwner, OpenAccMode, OpenFlags, RenameFlags,
+    ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyLock,
+    ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 use warp_drive_core::{FixtureTree, Ino, NodeContent, NodeKind, VirtualNode, WARP_STATS_INO};
 
+use crate::locks::{HeldLock, LockKind, Locks};
+use crate::nodes::{Nodes, OpenRefusal};
 use crate::sites::ContentSites;
+use crate::staging::{Placement, Sessions, StageError, Unavailable, WriteSession};
 use crate::stats::{MountStats, WriteCall};
 
 /// Kernel attribute cache TTL for ordinary (non-diagnostic) inodes.
@@ -61,6 +80,19 @@ const ATTR_TTL: Duration = Duration::from_secs(1);
 /// formatting in [`MountStats`], and with `FOPEN_DIRECT_IO` on `open()` for
 /// the corresponding content-cache guarantee).
 const STATS_TTL: Duration = Duration::ZERO;
+
+/// Attribute-cache TTL for every regular file on a mount with the staging
+/// capability.
+///
+/// Two opens of one file there can hold different lengths, and the kernel
+/// keeps one length for the file. With no lifetime it asks again each time,
+/// and `getattr` answers for the handle the call names. `fuser` gives a name
+/// and its attributes one lifetime, so the name is looked up each time too.
+const STAGING_TTL: Duration = Duration::ZERO;
+
+/// The file handle of every open that has no write session: an open for
+/// reading, and every open on a mount without the staging capability.
+const NO_SESSION: FileHandle = FileHandle(0);
 
 /// The errno of an operation the mount does not support.
 ///
@@ -113,8 +145,12 @@ impl Presentation {
     }
 }
 
-/// What the adapter replies to a write-adjacent call: success, or the errno
-/// that refuses it.
+/// What the adapter replies to a write-adjacent call that no write session
+/// answers: success, or the errno that refuses it.
+///
+/// That is every such call on a mount without the staging capability. On a
+/// mount with it, `write`, `flush`, `fsync` and a truncation that names its
+/// handle are answered from the handle's session instead, when it has one.
 ///
 /// No call is answered `ENOSYS`. The kernel reads that as "never ask again"
 /// and stops sending the call for the life of the mount.
@@ -154,6 +190,19 @@ pub(crate) struct FuseAdapter {
     stats: MountStats,
     sites: ContentSites,
     presentation: Presentation,
+    /// What a mount started with the staging capability keeps, and `None` on
+    /// every other mount.
+    staging: Option<Staging>,
+}
+
+/// What a mount with the staging capability keeps.
+struct Staging {
+    /// What each `open()` for writing holds.
+    sessions: Sessions,
+    /// Which file each node number the kernel was given is for.
+    nodes: Nodes,
+    /// The advisory locks held on each file.
+    locks: Locks,
 }
 
 impl FuseAdapter {
@@ -177,6 +226,7 @@ impl FuseAdapter {
             stats,
             sites,
             presentation: Presentation::ReadOnly,
+            staging: None,
         }
     }
 
@@ -186,19 +236,23 @@ impl FuseAdapter {
         self
     }
 
-    /// Count a write-adjacent call and give its reply: success, or the errno
-    /// that refuses it.
+    /// The same adapter with the experimental staging capability: an
+    /// `open()` for writing is granted, and writes and truncations are
+    /// staged on a write session for that `open()`. Nothing is saved.
+    pub(crate) fn staging(mut self) -> Self {
+        self.staging = Some(Staging {
+            sessions: Sessions::new(),
+            nodes: Nodes::new(),
+            locks: Locks::new(),
+        });
+        self
+    }
+
+    /// Count a write-adjacent call and give the reply [`write_call_reply`]
+    /// names: success, or the errno that refuses it.
     fn answer(&self, call: WriteCall) -> Result<(), Errno> {
         self.stats.record_write_call(call);
-        let reply = write_call_reply(call);
-        if let Err(errno) = reply {
-            tracing::debug!(
-                call = call.key(),
-                errno = errno.code(),
-                "write-adjacent call refused"
-            );
-        }
-        reply
+        logged(call, write_call_reply(call))
     }
 
     /// Count a write-adjacent call and give the errno that refuses it.
@@ -214,10 +268,7 @@ impl FuseAdapter {
     /// Count a write-adjacent call whose reply carries no data, and send its
     /// reply.
     fn answer_empty(&self, call: WriteCall, reply: ReplyEmpty) {
-        match self.answer(call) {
-            Ok(()) => reply.ok(),
-            Err(errno) => reply.error(errno),
-        }
+        send_empty(self.answer(call), reply);
     }
 
     /// The bytes `read()` serves for `ino`, or the errno it replies.
@@ -312,6 +363,632 @@ impl FuseAdapter {
     }
 }
 
+/// What a mount with the staging capability does with a handle's write
+/// session.
+///
+/// No handle has a session on a mount without the capability, so there each
+/// of these gives the answer the mount gave before staging existed.
+impl FuseAdapter {
+    /// How long the kernel may keep the name and the attributes of a node of
+    /// `kind`.
+    const fn ttl(&self, kind: NodeKind) -> Duration {
+        match kind {
+            NodeKind::RegularFile if self.staging.is_some() => STAGING_TTL,
+            NodeKind::RegularFile | NodeKind::Directory | NodeKind::Symlink => ATTR_TTL,
+        }
+    }
+
+    /// Apply `apply` to the write session `handle` names on `ino`.
+    ///
+    /// `None` means there is none: the mount has no staging capability, the
+    /// handle names no session, or it names the session of another file.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EIO` when the session table cannot be used.
+    fn session<R>(
+        &self,
+        ino: Ino,
+        handle: FileHandle,
+        apply: impl FnOnce(&mut WriteSession) -> R,
+    ) -> Result<Option<R>, Errno> {
+        let Some(staging) = &self.staging else {
+            return Ok(None);
+        };
+        let site = self.sites.site(ino);
+        staging
+            .sessions
+            .with(handle.0, |session| {
+                (Some(session.site()) == site).then(|| apply(session))
+            })
+            .map(Option::flatten)
+            .map_err(sessions_unavailable)
+    }
+
+    /// What `open()` replies for `ino` opened with `flags`: the file handle
+    /// and the open flags.
+    ///
+    /// With the staging capability every open is answered with direct I/O,
+    /// and an open for writing of a content file gets a write session on the
+    /// projection it reads. The session is clean, or staged and empty when
+    /// the open carries `O_TRUNC`.
+    ///
+    /// # Errors
+    ///
+    /// Without the capability an open for writing is refused with `EROFS`.
+    ///
+    /// With it, an open for writing of a regular file that is not a content
+    /// file is refused with `EACCES`: it is a diagnostic, and those are never
+    /// writable. An open for reading that carries `O_TRUNC` has no session
+    /// to stage the truncation on and is refused as unsupported. An open for
+    /// writing without `O_TRUNC` of a file saved with more bytes than a
+    /// session may hold is refused with `EFBIG`. `EIO` means the file has no
+    /// projection or the session table cannot be used.
+    fn open_file(&self, ino: Ino, flags: OpenFlags) -> Result<(FileHandle, FopenFlags), Errno> {
+        let for_writing = flags.acc_mode() != OpenAccMode::O_RDONLY;
+        let Some(Staging { sessions, .. }) = &self.staging else {
+            if for_writing {
+                return Err(Errno::EROFS);
+            }
+            let is_live_stats = self.live_stats_node(ino).is_some();
+            return Ok((NO_SESSION, open_reply_flags(is_live_stats)));
+        };
+        let truncating = truncates(flags);
+        if !for_writing {
+            return if truncating {
+                Err(UNSUPPORTED)
+            } else {
+                Ok((NO_SESSION, FopenFlags::FOPEN_DIRECT_IO))
+            };
+        }
+        let Some(projection) = self.content(ino)? else {
+            return Err(Errno::EACCES);
+        };
+        let session = if truncating {
+            WriteSession::truncated(&projection)
+        } else {
+            WriteSession::clean(projection).map_err(|StageError::PastLimit| Errno::EFBIG)?
+        };
+        let handle = sessions.open(session).map_err(sessions_unavailable)?;
+        Ok((FileHandle(handle), FopenFlags::FOPEN_DIRECT_IO))
+    }
+
+    /// The attributes `getattr` replies for `node` when the call names
+    /// `handle`.
+    ///
+    /// A handle with a write session is told the length its session holds.
+    /// Every other call is told the saved length, as [`Self::attr`] gives it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EIO` when the file has no projection or the session table
+    /// cannot be used.
+    fn attr_for(&self, node: &VirtualNode, handle: Option<FileHandle>) -> Result<FileAttr, Errno> {
+        let held = match handle {
+            Some(handle) => self.session(node.ino, handle, |session| session.byte_len())?,
+            None => None,
+        };
+        held.map_or_else(
+            || self.attr(node),
+            |length| Ok(self.node_attr(node, length)),
+        )
+    }
+
+    /// The bytes a `read()` of `handle` is served from its write session, or
+    /// `None` when the read is served the file's saved bytes.
+    ///
+    /// A session answers only a read that names a lock owner, which is what
+    /// a `read()` call on an open with direct I/O does. A read that names
+    /// none is one the kernel makes to fill its page cache, for a private
+    /// mapping. It is served the saved bytes whatever handle it names, so the
+    /// page cache never holds a staged byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EIO` when the session table cannot be used.
+    fn staged_read(
+        &self,
+        ino: Ino,
+        handle: FileHandle,
+        offset: u64,
+        size: u32,
+        names_owner: bool,
+    ) -> Result<Option<Vec<u8>>, Errno> {
+        if !names_owner {
+            return Ok(None);
+        }
+        self.session(ino, handle, |session| {
+            slice_bytes(session.bytes(), offset, size).to_vec()
+        })
+    }
+
+    /// Count a `write` and stage it on the session of `handle`, giving the
+    /// number of bytes staged.
+    ///
+    /// A write on an `O_APPEND` open goes to the end of what the session
+    /// holds, whatever `offset` the kernel sent. The kernel takes that offset
+    /// from the length it last heard for the file, which is not the
+    /// session's.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EFBIG` when the write would pass the session's limit, and
+    /// stages nothing. Returns `EIO`, and stages nothing, for a write of any
+    /// bytes on an open made with `O_SYNC` or `O_DSYNC`: such a write asks
+    /// to be saved before it returns, nothing is saved, and success would
+    /// say that it was. A handle with no session is refused as
+    /// [`write_call_reply`] says, which is every handle on a mount without
+    /// the staging capability.
+    fn stage_write(
+        &self,
+        ino: Ino,
+        handle: FileHandle,
+        offset: u64,
+        data: &[u8],
+        flags: OpenFlags,
+    ) -> Result<u32, Errno> {
+        self.stats.record_write_call(WriteCall::Write);
+        let written = u32::try_from(data.len()).map_err(|_| Errno::EFBIG)?;
+        let placement = if flags.0 & libc::O_APPEND == 0 {
+            Placement::At(offset)
+        } else {
+            Placement::End
+        };
+        let must_be_saved = flags.0 & (libc::O_SYNC | libc::O_DSYNC) != 0 && !data.is_empty();
+        let staged = self.session(ino, handle, |session| {
+            if must_be_saved {
+                return Err(Errno::EIO);
+            }
+            session
+                .write(placement, data)
+                .map_err(|StageError::PastLimit| Errno::EFBIG)
+        })?;
+        staged.map_or_else(
+            || Err(refusal(WriteCall::Write)),
+            |staged| staged.map(|()| written),
+        )
+    }
+
+    /// Count a `setattr` and, when it is a truncation that names the handle
+    /// of a write session, stage it and give the file's attributes with the
+    /// length the session then holds.
+    ///
+    /// `changes_more` says the call also names a mode or an owner. Times are
+    /// not kept by any mount, so a time the kernel sends with a truncation is
+    /// ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EFBIG` for a length past the session's limit, and stages
+    /// nothing. Every other `setattr` is refused as [`write_call_reply`]
+    /// says: one that names no size, one that changes more than the size,
+    /// and a truncation with no session to stage it on. `truncate()` on a
+    /// path sends the last of those, because it names no handle.
+    fn stage_truncation(
+        &self,
+        ino: Ino,
+        handle: Option<FileHandle>,
+        size: Option<u64>,
+        changes_more: bool,
+    ) -> Result<FileAttr, Errno> {
+        self.stats.record_write_call(WriteCall::Setattr);
+        let unsupported = refusal(WriteCall::Setattr);
+        let (Some(node), Some(handle), Some(size), false) =
+            (self.tree.get(ino), handle, size, changes_more)
+        else {
+            return Err(unsupported);
+        };
+        let staged = self.session(ino, handle, |session| {
+            session.truncate(size).map(|()| session.byte_len())
+        })?;
+        match staged {
+            Some(Ok(length)) => Ok(self.node_attr(node, length)),
+            Some(Err(StageError::PastLimit)) => Err(Errno::EFBIG),
+            None => Err(unsupported),
+        }
+    }
+
+    /// Count a `flush` or an `fsync` of `handle` and give its reply.
+    ///
+    /// Nothing is saved on a mount with the staging capability. A handle
+    /// whose session is staged is answered `EIO`, and its session keeps what
+    /// it holds. A clean session and a handle with no session have nothing
+    /// to submit, and succeed as [`write_call_reply`] says.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EIO` for a staged handle, and when the session table cannot
+    /// be used.
+    fn sync(&self, call: WriteCall, ino: Ino, handle: FileHandle) -> Result<(), Errno> {
+        self.stats.record_write_call(call);
+        match self.session(ino, handle, |session| session.is_staged())? {
+            Some(true) => Err(Errno::EIO),
+            Some(false) | None => write_call_reply(call),
+        }
+    }
+
+    /// Forget the write session of `handle` and give it back, or `None` if
+    /// the handle had none.
+    ///
+    /// What the session staged is discarded with it. Nothing keeps bytes past
+    /// `release` yet.
+    fn release_session(&self, ino: Ino, handle: FileHandle) -> Option<WriteSession> {
+        let staging = self.staging.as_ref()?;
+        let session = staging
+            .sessions
+            .close(handle.0)
+            .map_err(sessions_unavailable)
+            .ok()??;
+        if session.is_staged() {
+            tracing::debug!(
+                ino = ino.0,
+                handle = handle.0,
+                basis = %session.basis(),
+                bytes = session.byte_len(),
+                "release discarded staged bytes that were never saved"
+            );
+        }
+        Some(session)
+    }
+}
+
+/// What the adapter does with the node number the kernel names a file by.
+///
+/// On a mount without the staging capability a node number is the file's
+/// inode number, and each of these gives the answer the mount gave before.
+impl FuseAdapter {
+    /// The inode of the file the kernel knows by `number`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EIO` when the node table cannot be used.
+    fn file_of(&self, number: INodeNo) -> Result<Ino, Errno> {
+        let named = match &self.staging {
+            Some(staging) => staging.nodes.file(number.0).map_err(table_unavailable)?,
+            None => None,
+        };
+        Ok(named.unwrap_or(Ino(number.0)))
+    }
+
+    /// The attributes `lookup` replies for `node`, given as `attr`. With the
+    /// staging capability a regular file gets a node number of its own for
+    /// this lookup. Everything else keeps its inode number.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EIO` when the node table cannot be used.
+    fn looked_up(&self, node: &VirtualNode, attr: FileAttr) -> Result<FileAttr, Errno> {
+        match (&self.staging, node.kind) {
+            (Some(staging), NodeKind::RegularFile) => {
+                let number = staging.nodes.look_up(node.ino).map_err(table_unavailable)?;
+                Ok(FileAttr {
+                    ino: INodeNo(number),
+                    ..attr
+                })
+            }
+            _ => Ok(attr),
+        }
+    }
+
+    /// `attr`, which describes `node`, as the kernel is told it for
+    /// `number`.
+    ///
+    /// The inode number in it stays the file's own. `fuser` takes a node
+    /// number only from the reply to `lookup`, and the kernel shows a program
+    /// the inode number of the last attributes it was told. Those of a
+    /// `lookup` have no lifetime on this mount, so a `stat` always asks again
+    /// and every open of a file reports one inode number.
+    ///
+    /// The kernel keeps one length for a node. While a node is open more
+    /// than once it is never told one shorter than the saved length, because
+    /// that would take the file's pages from the other opens' mappings. An
+    /// open that truncated such a node is told the saved length and not its
+    /// own.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EIO` when the node table cannot be used or the file has no
+    /// projection.
+    fn told_for(
+        &self,
+        number: INodeNo,
+        node: &VirtualNode,
+        attr: FileAttr,
+    ) -> Result<FileAttr, Errno> {
+        let Some(staging) = &self.staging else {
+            return Ok(attr);
+        };
+        let saved = self.attr(node)?.size;
+        let size = staging
+            .nodes
+            .tell(number.0, attr.size, saved)
+            .map_err(table_unavailable)?;
+        Ok(FileAttr { size, ..attr })
+    }
+
+    /// The attributes `getattr` replies for `node`, which the kernel named
+    /// by `number` and, when it did, by `handle`.
+    ///
+    /// Some kernels name no handle for an `fstat`. When the node has one
+    /// open and that open has a write session, the question can only be about
+    /// it, and is answered with the length it holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EIO` when a table cannot be used or the file has no
+    /// projection.
+    fn attr_of_node(
+        &self,
+        number: INodeNo,
+        node: &VirtualNode,
+        handle: Option<FileHandle>,
+    ) -> Result<FileAttr, Errno> {
+        let asking = match (&self.staging, handle) {
+            (Some(staging), None) => staging
+                .nodes
+                .sole_writer(number.0)
+                .map_err(table_unavailable)?
+                .map(FileHandle),
+            _ => handle,
+        };
+        let attr = self.attr_for(node, asking)?;
+        self.told_for(number, node, attr)
+    }
+
+    /// What `open()` replies for the node `number` opened with `flags`, as
+    /// [`Self::open_file`] says, with the open counted for the node.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ESTALE` for an open with `O_TRUNC` of a node that is open
+    /// already. The kernel cuts the file short for every open of the node
+    /// when such an open succeeds, whatever it is replied. Returns it too for
+    /// any other open of a node whose length the kernel holds shorter than
+    /// the saved one, because a mapping made through that open would end the
+    /// process that read it. The kernel answers
+    /// `ESTALE` for a path by looking the name up again, which gives the open
+    /// a node of its own. An open of `/proc/PID/fd/N` looks nothing up, and
+    /// fails.
+    fn open_node(
+        &self,
+        number: INodeNo,
+        flags: OpenFlags,
+    ) -> Result<(FileHandle, FopenFlags), Errno> {
+        let ino = self.file_of(number)?;
+        let Some(staging) = &self.staging else {
+            return self.open_file(ino, flags);
+        };
+        staging
+            .nodes
+            .open(number.0, truncates(flags))
+            .map_err(|refusal| match refusal {
+                OpenRefusal::WouldTruncateShared | OpenRefusal::CutShort => Errno::ESTALE,
+                OpenRefusal::Unavailable => table_unavailable(Unavailable),
+            })?;
+        match self.open_file(ino, flags) {
+            Ok((NO_SESSION, replied)) => {
+                let handle = staging.nodes.name_reader().map_err(table_unavailable)?;
+                Ok((FileHandle(handle), replied))
+            }
+            Ok((handle, replied)) => {
+                staging
+                    .nodes
+                    .writes_through(number.0, handle.0)
+                    .map_err(table_unavailable)?;
+                Ok((handle, replied))
+            }
+            Err(errno) => {
+                staging
+                    .nodes
+                    .release(number.0, NO_SESSION.0)
+                    .map_err(table_unavailable)?;
+                Err(errno)
+            }
+        }
+    }
+
+    /// Forget an open of the node `number`: its write session, its place in
+    /// the node's count, and every lock taken through it.
+    ///
+    /// The kernel names no owner for an open file description lock when its
+    /// open goes away, so its locks are found by its handle. A process that
+    /// closed the open has given up its `fcntl()` locks by then, in `flush`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EIO` when a table cannot be used.
+    fn release_node(&self, number: INodeNo, handle: FileHandle) -> Result<(), Errno> {
+        let ino = self.file_of(number)?;
+        drop(self.release_session(ino, handle));
+        let Some(staging) = &self.staging else {
+            return Ok(());
+        };
+        staging
+            .locks
+            .release_through(ino, handle.0)
+            .map_err(table_unavailable)?;
+        staging
+            .nodes
+            .release(number.0, handle.0)
+            .map_err(table_unavailable)
+    }
+
+    /// Take or give up a lock on the file of the node `number`, as a
+    /// `setlk` asks.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EAGAIN` when another owner's lock excludes this one and the
+    /// caller asked not to wait.
+    ///
+    /// Returns `ENOLCK` when the caller asked to wait. Waiting is not
+    /// supported. The kernel cannot be told to give up a wait it has handed
+    /// over, because `fuser` refuses its interrupt, so a waiting process
+    /// could not be killed until the lock came free. A refusal says plainly
+    /// that the caller holds nothing.
+    ///
+    /// Returns `EINVAL` for a lock type that does not exist, and an
+    /// unsupported operation on a mount without the staging capability,
+    /// where the kernel keeps locks itself and asks for none.
+    fn set_lock(&self, number: INodeNo, asked: AskedLock, waits: bool) -> Result<(), Errno> {
+        let ino = self.file_of(number)?;
+        let Some(staging) = &self.staging else {
+            return Err(UNSUPPORTED);
+        };
+        let Some(wanted) = asked.wanted()? else {
+            return staging
+                .locks
+                .release(ino, asked.owner, asked.start, asked.end)
+                .map_err(table_unavailable);
+        };
+        match staging.locks.take(ino, wanted).map_err(table_unavailable)? {
+            Ok(()) => Ok(()),
+            Err(_) if waits => {
+                tracing::warn!(
+                    ino = ino.0,
+                    pid = asked.pid,
+                    "refused to wait for a lock another open holds: waiting is not supported"
+                );
+                Err(Errno::ENOLCK)
+            }
+            Err(_) => Err(Errno::EAGAIN),
+        }
+    }
+
+    /// The lock on the file of the node `number` that keeps `asked` from
+    /// being taken, as a `getlk` asks.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::set_lock`], for a type that does not exist and for a mount
+    /// without the staging capability.
+    fn conflicting_lock(
+        &self,
+        number: INodeNo,
+        asked: AskedLock,
+    ) -> Result<Option<HeldLock>, Errno> {
+        let ino = self.file_of(number)?;
+        let Some(staging) = &self.staging else {
+            return Err(UNSUPPORTED);
+        };
+        let Some(wanted) = asked.wanted()? else {
+            return Ok(None);
+        };
+        staging
+            .locks
+            .conflict(ino, &wanted)
+            .map_err(table_unavailable)
+    }
+
+    /// The bytes of `/.warp/stats` now. A mount with the staging capability
+    /// adds how many nodes the kernel still knows, so that a run can show the
+    /// number is bounded.
+    fn snapshot(&self) -> Vec<u8> {
+        let mut json = self.stats.snapshot_json();
+        if let Some(staging) = &self.staging {
+            let known = staging.nodes.count().unwrap_or(usize::MAX);
+            json.truncate(json.len().saturating_sub("}\n".len()));
+            json.extend_from_slice(format!(",\"kernel_node_count\":{known:>20}}}\n").as_bytes());
+        }
+        json
+    }
+}
+
+/// A lock request as the kernel sends it.
+#[derive(Debug, Clone, Copy)]
+struct AskedLock {
+    owner: u64,
+    /// The open it was asked through.
+    handle: u64,
+    pid: u32,
+    start: u64,
+    end: u64,
+    /// `F_RDLCK`, `F_WRLCK` or `F_UNLCK`.
+    raw_type: i32,
+}
+
+impl AskedLock {
+    /// The lock asked for, or `None` when the
+    /// request gives one up.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EINVAL` for a type that does not exist.
+    fn wanted(self) -> Result<Option<HeldLock>, Errno> {
+        let kind = if self.raw_type == lock_type(libc::F_UNLCK) {
+            return Ok(None);
+        } else if self.raw_type == lock_type(libc::F_RDLCK) {
+            LockKind::Shared
+        } else if self.raw_type == lock_type(libc::F_WRLCK) {
+            LockKind::Exclusive
+        } else {
+            return Err(Errno::EINVAL);
+        };
+        Ok(Some(HeldLock {
+            start: self.start,
+            end: self.end,
+            kind,
+            pid: self.pid,
+            owner: self.owner,
+            handle: self.handle,
+        }))
+    }
+}
+
+/// A `libc` lock type as FUSE sends it. Its width differs by platform.
+fn lock_type(raw: impl Into<i32>) -> i32 {
+    raw.into()
+}
+
+/// Whether an `open()` with `flags` truncates the file.
+const fn truncates(flags: OpenFlags) -> bool {
+    flags.0 & libc::O_TRUNC != 0
+}
+
+/// The errno for a node or lock table that cannot be used.
+fn table_unavailable(Unavailable: Unavailable) -> Errno {
+    tracing::error!("the node or lock table cannot be used");
+    Errno::EIO
+}
+
+/// The errno that refuses `call` when no write session answers it.
+///
+/// For the calls whose reply is new attributes or a byte count. A call
+/// [`write_call_reply`] does not refuse is answered `EIO` here and never with
+/// a success the adapter would have to invent.
+const fn refusal(call: WriteCall) -> Errno {
+    match write_call_reply(call) {
+        Err(errno) => errno,
+        Ok(()) => Errno::EIO,
+    }
+}
+
+/// `reply`, after logging the errno if it refuses `call`.
+fn logged<T>(call: WriteCall, reply: Result<T, Errno>) -> Result<T, Errno> {
+    if let Err(errno) = &reply {
+        tracing::debug!(
+            call = call.key(),
+            errno = errno.code(),
+            "write-adjacent call refused"
+        );
+    }
+    reply
+}
+
+/// Send the reply of a call whose reply carries no data.
+fn send_empty(result: Result<(), Errno>, reply: ReplyEmpty) {
+    match result {
+        Ok(()) => reply.ok(),
+        Err(errno) => reply.error(errno),
+    }
+}
+
+/// The errno of a session table that cannot be used.
+fn sessions_unavailable(_: Unavailable) -> Errno {
+    tracing::error!("the write sessions cannot be used, so no handle is answered from one");
+    Errno::EIO
+}
+
 /// Pure decision: does `(ino, kind)` identify the live stats inode?
 ///
 /// Split out from `live_stats_node` so the inode/kind decision itself is
@@ -370,36 +1047,91 @@ fn next_offset(idx: usize) -> u64 {
 }
 
 impl fuser::Filesystem for FuseAdapter {
+    /// Ask the kernel for what the staging capability needs. A mount without
+    /// the capability asks for nothing.
+    ///
+    /// By default the kernel strips `O_TRUNC` from an `open` and afterwards
+    /// sends a `setattr` that names no handle, which a mount that keeps bytes
+    /// for each handle cannot place. With atomic `O_TRUNC` the `open` carries
+    /// the flag.
+    ///
+    /// By default the kernel keeps `flock()` and `fcntl()` locks itself, for
+    /// the node, and two opens of one file have two nodes here. Both kinds
+    /// are asked for, so that the mount can keep them for the file.
+    ///
+    /// A kernel that does not offer all three fails the mount.
+    fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        if self.staging.is_some() {
+            config
+                .add_capabilities(
+                    InitFlags::FUSE_ATOMIC_O_TRUNC
+                        | InitFlags::FUSE_FLOCK_LOCKS
+                        | InitFlags::FUSE_POSIX_LOCKS,
+                )
+                .map_err(|missing| {
+                    io::Error::other(format!(
+                        "the kernel does not offer {missing:?}, which the staging capability needs"
+                    ))
+                })?;
+        }
+        Ok(())
+    }
+
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         self.stats.record_lookup();
-        if let Some(node) = self.tree.lookup(Ino(parent.0), name.as_bytes()) {
-            if let Some(stats_node) = self.live_stats_node(node.ino) {
-                let size = self.stats.snapshot_json().len() as u64;
-                reply.entry(&STATS_TTL, &self.node_attr(stats_node, size), Generation(0));
-            } else {
-                match self.attr(node) {
-                    Ok(attr) => reply.entry(&ATTR_TTL, &attr, Generation(0)),
-                    Err(errno) => reply.error(errno),
-                }
-            }
-        } else {
+        let Some(node) = self.tree.lookup(Ino(parent.0), name.as_bytes()) else {
             tracing::debug!(parent = parent.0, name = ?name, "lookup miss");
             reply.error(Errno::ENOENT);
+            return;
+        };
+        let (ttl, attr) = if let Some(stats_node) = self.live_stats_node(node.ino) {
+            let size = self.snapshot().len() as u64;
+            (STATS_TTL, Ok(self.node_attr(stats_node, size)))
+        } else {
+            (self.ttl(node.kind), self.attr(node))
+        };
+        match attr.and_then(|attr| self.looked_up(node, attr)) {
+            Ok(attr) => reply.entry(&ttl, &attr, Generation(0)),
+            Err(errno) => reply.error(errno),
         }
     }
 
-    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+    /// The kernel dropped a node it had looked up. With the staging
+    /// capability the mount then drops it too, once no open of it is left.
+    fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
+        if let Some(staging) = &self.staging
+            && let Err(unavailable) = staging.nodes.forget(ino.0, nlookup)
+        {
+            table_unavailable(unavailable);
+        }
+    }
+
+    /// Get a node's attributes.
+    ///
+    /// A call that names the handle of a write session is told the length
+    /// that session holds, and every other call the saved length.
+    fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
         self.stats.record_getattr();
-        let ino = Ino(ino.0);
+        let number = ino;
+        let ino = match self.file_of(number) {
+            Ok(ino) => ino,
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        };
         if let Some(stats_node) = self.live_stats_node(ino) {
-            let size = self.stats.snapshot_json().len() as u64;
-            reply.attr(&STATS_TTL, &self.node_attr(stats_node, size));
+            let attr = self.node_attr(stats_node, self.snapshot().len() as u64);
+            reply.attr(&STATS_TTL, &attr);
             return;
         }
-        match self.tree.get(ino).map(|node| self.attr(node)) {
-            Some(Ok(attr)) => reply.attr(&ATTR_TTL, &attr),
-            Some(Err(errno)) => reply.error(errno),
-            None => reply.error(Errno::ENOENT),
+        let Some(node) = self.tree.get(ino) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        match self.attr_of_node(number, node, fh) {
+            Ok(attr) => reply.attr(&self.ttl(node.kind), &attr),
+            Err(errno) => reply.error(errno),
         }
     }
 
@@ -417,43 +1149,69 @@ impl fuser::Filesystem for FuseAdapter {
 
     /// Open a regular file.
     ///
-    /// An open for writing is refused with `EROFS` on every mount. A
-    /// read-only mount never delivers one, because the kernel refuses it
-    /// first with the same errno. A writable mount does, and the refusal
-    /// stands until content writes are admitted: no handle is ever open for
-    /// writing, so every handle is clean.
+    /// Without the staging capability an open for writing is refused with
+    /// `EROFS`. A read-only mount never delivers one, because the kernel
+    /// refuses it first with the same errno. A writable mount does, and the
+    /// refusal stands until content writes are admitted: no handle is open
+    /// for writing, so every handle is clean.
+    ///
+    /// With the capability an open for writing of a content file is granted
+    /// and gets a write session. [`FuseAdapter::open_file`] has the rules,
+    /// and [`FuseAdapter::open_node`] the one about a node opened twice.
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         self.stats.record_open();
-        if flags.acc_mode() != OpenAccMode::O_RDONLY {
-            tracing::debug!(ino = ino.0, "open for writing refused");
-            reply.error(Errno::EROFS);
-            return;
+        match self.open_node(ino, flags) {
+            Ok((handle, reply_flags)) => reply.opened(handle, reply_flags),
+            Err(errno) => {
+                tracing::debug!(ino = ino.0, errno = errno.code(), "open refused");
+                reply.error(errno);
+            }
         }
-        let is_live_stats = self.live_stats_node(Ino(ino.0)).is_some();
-        reply.opened(FileHandle(0), open_reply_flags(is_live_stats));
     }
 
+    /// Read from an open file.
+    ///
+    /// A `read()` call through a handle with a write session is served what
+    /// that session holds. Every other read is served the file's saved
+    /// bytes. [`FuseAdapter::staged_read`] says which is which.
     fn read(
         &self,
         _req: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         offset: u64,
         size: u32,
         _flags: OpenFlags,
-        _lock_owner: Option<LockOwner>,
+        lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let ino = Ino(ino.0);
+        let ino = match self.file_of(ino) {
+            Ok(ino) => ino,
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        };
         if self.live_stats_node(ino).is_some() {
             // Diagnostic self-read: intentionally does not bump read_count —
             // otherwise acceptance could pass by observing the counter
             // instead of proving that ordinary file reads are counted.
-            let snapshot = self.stats.snapshot_json();
+            let snapshot = self.snapshot();
             reply.data(slice_bytes(&snapshot, offset, size));
             return;
         }
         self.stats.record_read();
+        match self.staged_read(ino, fh, offset, size, lock_owner.is_some()) {
+            Ok(Some(staged)) => {
+                reply.data(&staged);
+                return;
+            }
+            Ok(None) => {}
+            Err(errno) => {
+                reply.error(errno);
+                return;
+            }
+        }
         match self.file_bytes(ino) {
             Ok(bytes) => reply.data(slice_bytes(&bytes, offset, size)),
             Err(errno) => reply.error(errno),
@@ -540,23 +1298,87 @@ impl fuser::Filesystem for FuseAdapter {
 
     /// Release an open regular file.
     ///
-    /// Explicit, documented override of `fuser`'s default (which also
-    /// replies `ok()`, silently) — this mount is fully stateless: `open()`
-    /// always hands out `FileHandle(0)` and never allocates per-handle
-    /// state, so there is genuinely nothing to release yet. A future write
-    /// path (G4a) will need real per-handle cleanup here instead of a bare
-    /// acknowledgement — see `docs/design/g4a-intent-admission-receipts.md`.
+    /// A handle with a write session gives it up here, and whatever the
+    /// session staged is discarded: nothing keeps bytes past `release` yet.
+    /// Every other handle holds no session. Locks taken through one end with it.
+    /// The kernel ignores the reply, so it is always success. A failure to
+    /// release was logged.
     fn release(
         &self,
         _req: &Request,
-        _ino: INodeNo,
-        _fh: FileHandle,
+        ino: INodeNo,
+        fh: FileHandle,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        if let Err(errno) = self.release_node(ino, fh) {
+            tracing::error!(node = ino.0, errno = errno.code(), "release failed");
+        }
         reply.ok();
+    }
+
+    /// Say which lock, if any, keeps a lock from being taken. The kernel
+    /// asks only a mount with the staging capability.
+    fn getlk(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        lock_owner: LockOwner,
+        start: u64,
+        end: u64,
+        typ: i32,
+        pid: u32,
+        reply: ReplyLock,
+    ) {
+        let asked = AskedLock {
+            owner: lock_owner.0,
+            handle: fh.0,
+            pid,
+            start,
+            end,
+            raw_type: typ,
+        };
+        match self.conflicting_lock(ino, asked) {
+            Ok(Some(held)) => {
+                let raw_type = match held.kind {
+                    LockKind::Shared => lock_type(libc::F_RDLCK),
+                    LockKind::Exclusive => lock_type(libc::F_WRLCK),
+                };
+                reply.locked(held.start, held.end, raw_type, held.pid);
+            }
+            Ok(None) => reply.locked(start, end, lock_type(libc::F_UNLCK), 0),
+            Err(errno) => reply.error(errno),
+        }
+    }
+
+    /// Take, change or give up a lock: `flock()` and `fcntl()` both arrive
+    /// here. The kernel asks only a mount with the staging capability.
+    /// [`FuseAdapter::set_lock`] has the rules.
+    fn setlk(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        lock_owner: LockOwner,
+        start: u64,
+        end: u64,
+        typ: i32,
+        pid: u32,
+        sleep: bool,
+        reply: ReplyEmpty,
+    ) {
+        let asked = AskedLock {
+            owner: lock_owner.0,
+            handle: fh.0,
+            pid,
+            start,
+            end,
+            raw_type: typ,
+        };
+        send_empty(self.set_lock(ino, asked, sleep), reply);
     }
 
     /// Open a directory.
@@ -696,78 +1518,119 @@ impl fuser::Filesystem for FuseAdapter {
         reply.error(self.refuse(WriteCall::Link));
     }
 
-    /// Change a node's mode, owner, size or times. Not supported, whichever
-    /// of them the call names: `chmod`, `chown`, `truncate` and `utimens`
-    /// all arrive here.
+    /// Change a node's mode, owner, size or times: `chmod`, `chown`,
+    /// `truncate`, `ftruncate` and `utimens` all arrive here.
+    ///
+    /// Not supported, with one exception on a mount with the staging
+    /// capability: a truncation that names the handle of a write session is
+    /// staged on that session. [`FuseAdapter::stage_truncation`] has the
+    /// rules.
     fn setattr(
         &self,
         _req: &Request,
-        _ino: INodeNo,
-        _mode: Option<u32>,
-        _uid: Option<u32>,
-        _gid: Option<u32>,
-        _size: Option<u64>,
+        ino: INodeNo,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
         _atime: Option<TimeOrNow>,
         _mtime: Option<TimeOrNow>,
         _ctime: Option<SystemTime>,
-        _fh: Option<FileHandle>,
+        fh: Option<FileHandle>,
         _crtime: Option<SystemTime>,
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
         _flags: Option<BsdFileFlags>,
         reply: ReplyAttr,
     ) {
-        reply.error(self.refuse(WriteCall::Setattr));
+        let changes_more = mode.is_some() || uid.is_some() || gid.is_some();
+        let staged = self.file_of(ino).and_then(|file| {
+            let attr = self.stage_truncation(file, fh, size, changes_more)?;
+            let node = self.tree.get(file).ok_or(Errno::ENOENT)?;
+            self.told_for(ino, node, attr)
+        });
+        match logged(WriteCall::Setattr, staged) {
+            Ok(attr) => reply.attr(&STAGING_TTL, &attr),
+            Err(errno) => reply.error(errno),
+        }
     }
 
-    /// Write bytes to an open file. Refused with `EROFS`, as the open for
-    /// writing that would have had to come first is.
+    /// Write bytes to an open file.
+    ///
+    /// Staged on the handle's write session when it has one. Without one it
+    /// is refused with `EROFS`, as the open for writing that would have had
+    /// to come first is on a mount without the staging capability.
     fn write(
         &self,
         _req: &Request,
-        _ino: INodeNo,
-        _fh: FileHandle,
-        _offset: u64,
-        _data: &[u8],
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        data: &[u8],
         _write_flags: WriteFlags,
-        _flags: OpenFlags,
+        flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        reply.error(self.refuse(WriteCall::Write));
+        let staged = self
+            .file_of(ino)
+            .and_then(|file| self.stage_write(file, fh, offset, data, flags));
+        match logged(WriteCall::Write, staged) {
+            Ok(written) => reply.written(written),
+            Err(errno) => reply.error(errno),
+        }
     }
 
     /// One `close()` of a descriptor.
     ///
-    /// Succeeds: every handle is clean, and a clean handle has nothing to
-    /// submit. Refusing it would fail the `close()` of a file that was only
-    /// read. `fuser`'s default answers `ENOSYS`, which the kernel also turns
-    /// into success, but it then stops sending `flush` at all. The write
-    /// path needs every one of them.
+    /// Succeeds for a clean handle, which has nothing to submit. Refusing it
+    /// would fail the `close()` of a file that was only read. `fuser`'s
+    /// default answers `ENOSYS`, which the kernel also turns into success,
+    /// but it then stops sending `flush` at all. The write path needs every
+    /// one of them.
+    ///
+    /// A handle that staged a change is answered `EIO`, because nothing
+    /// saves it. See [`FuseAdapter::sync`].
+    ///
+    /// Closing any descriptor of a file gives up every `fcntl()` lock the
+    /// process holds on it, and this is where the mount hears of it.
     fn flush(
         &self,
         _req: &Request,
-        _ino: INodeNo,
-        _fh: FileHandle,
-        _lock_owner: LockOwner,
+        ino: INodeNo,
+        fh: FileHandle,
+        lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
-        self.answer_empty(WriteCall::Flush, reply);
+        let synced = self.file_of(ino).and_then(|file| {
+            if let Some(staging) = &self.staging {
+                staging
+                    .locks
+                    .release(file, lock_owner.0, 0, u64::MAX)
+                    .map_err(table_unavailable)?;
+            }
+            self.sync(WriteCall::Flush, file, fh)
+        });
+        send_empty(logged(WriteCall::Flush, synced), reply);
     }
 
     /// Synchronize an open file.
     ///
-    /// Succeeds, for the reason `flush` does: a clean handle holds nothing
-    /// the mount accepted and has not stored.
+    /// Succeeds for a clean handle, for the reason `flush` does: it holds
+    /// nothing the mount accepted and has not stored. A handle that staged a
+    /// change is answered `EIO`. See [`FuseAdapter::sync`].
     fn fsync(
         &self,
         _req: &Request,
-        _ino: INodeNo,
-        _fh: FileHandle,
+        ino: INodeNo,
+        fh: FileHandle,
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        self.answer_empty(WriteCall::Fsync, reply);
+        let synced = self
+            .file_of(ino)
+            .and_then(|file| self.sync(WriteCall::Fsync, file, fh));
+        send_empty(logged(WriteCall::Fsync, synced), reply);
     }
 
     /// Synchronize an open directory.
@@ -861,6 +1724,10 @@ impl fuser::Filesystem for FuseAdapter {
         reply.error(UNSUPPORTED);
     }
 }
+
+#[cfg(test)]
+#[path = "adapter_staging_tests.rs"]
+mod staging_tests;
 
 #[cfg(test)]
 mod tests {
