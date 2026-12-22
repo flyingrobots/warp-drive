@@ -41,7 +41,7 @@ The repository's hooks are plain shell scripts in [`scripts/hooks/`](scripts/hoo
 git config --local core.hooksPath scripts/hooks
 ```
 
-- `pre-commit` refuses a commit unless `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` are clean. It also runs `markdownlint-cli2 "**/*.md"` when that tool is installed, and says so when it skips it.
+- `pre-commit` refuses a commit unless `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` are clean. It also runs `markdownlint-cli2 "**/*.md"` when that tool is installed, and says so when it skips it. CI runs the same command at version 0.19.1 on every pull request, so a skipped lint is still caught there.
 - `pre-push` refuses a push unless `cargo test --workspace` passes.
 
 Both check the working tree with the commands CI runs. Neither runs an acceptance gate or the three crates outside the workspace: CI covers those. CI remains the gate for a pull request.
