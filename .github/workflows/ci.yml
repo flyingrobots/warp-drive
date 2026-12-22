@@ -6,12 +6,8 @@ on:
   pull_request:
     branches: [main]
 
-env:
-  # The Echo commit the observation seam is validated against. Every
-  # `echo-rlib` job checks Echo out at exactly this commit, as the sibling
-  # checkout the Echo-backed crates expect. Moving it is a deliberate change:
-  # see docs/topics/echo-observation-seam/README.md.
-  ECHO_SEAM_REF: 845b53191fa487233b6e99f51af0c02551cdb06b
+permissions:
+  contents: read
 
 jobs:
   acceptance:
@@ -56,60 +52,13 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace -- -D warnings
 
-  echo-acceptance:
-    name: Echo gate acceptance (${{ matrix.gate }} / echo-rlib)
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        gate: [g2a, g2b, g3]
-    steps:
-      # The Echo-backed crates depend on Echo by path, through a sibling
-      # checkout named `echo-warp-drive`. Both repositories are checked out
-      # side by side under the workspace to reproduce that layout.
-      - uses: actions/checkout@v4
-        with:
-          path: warp-drive
-      - name: Check out Echo at the seam's pinned commit
-        uses: actions/checkout@v4
-        with:
-          repository: flyingrobots/echo
-          ref: ${{ env.ECHO_SEAM_REF }}
-          path: echo-warp-drive
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-      - name: Run ${{ matrix.gate }} acceptance (echo-rlib)
-        working-directory: warp-drive
-        run: cargo xtask acceptance --gate ${{ matrix.gate }} --runtime echo-rlib
-
   echo-seam:
-    name: Echo seam crates (fmt, clippy, tests)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: warp-drive
-      - name: Check out Echo at the seam's pinned commit
-        uses: actions/checkout@v4
-        with:
-          repository: flyingrobots/echo
-          ref: ${{ env.ECHO_SEAM_REF }}
-          path: echo-warp-drive
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-          components: clippy,rustfmt
-      # Both crates are excluded from the workspace, so `--workspace` commands
-      # in the jobs above never see them. Each is checked by its own manifest.
-      - name: fmt, clippy and tests for each Echo-backed crate
-        working-directory: warp-drive
-        run: |
-          set -euo pipefail
-          for crate in crates/warp-drive-echo-backend crates/warp-drive-fuse-echo; do
-            cargo fmt --manifest-path "$crate/Cargo.toml" -- --check
-            cargo clippy --manifest-path "$crate/Cargo.toml" --target-dir target/echo-rlib --all-targets -- -D warnings
-            cargo test --manifest-path "$crate/Cargo.toml" --target-dir target/echo-rlib
-          done
+    name: Echo pinned
+    uses: ./.github/workflows/echo-seam.yml
+    with:
+      # The Echo commit the observation seam is validated against. This line
+      # is the one place it is named. Moving it is a deliberate change: see
+      # docs/topics/echo-observation-seam/README.md.
+      #
+      # DELIBERATE RED: an Echo commit without the seam's feature.
+      echo_ref: 1ac17e70bb18fd835db4a09fd871a2bb0c4bb7b9

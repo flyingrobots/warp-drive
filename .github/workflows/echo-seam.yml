@@ -1,0 +1,82 @@
+name: Echo seam
+
+# The `echo-rlib` gates and the checks on the two Echo-backed crates, against
+# one Echo ref. `ci.yml` calls this with the commit the seam is validated
+# against. `echo-drift.yml` calls it with Echo's `main`.
+#
+# See docs/topics/echo-observation-seam/README.md.
+
+on:
+  workflow_call:
+    inputs:
+      echo_ref:
+        description: The Echo commit, branch or tag to use as the sibling checkout.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    name: Echo gate acceptance (${{ matrix.gate }} / echo-rlib)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: [g2a, g2b, g3]
+    steps:
+      # The Echo-backed crates depend on Echo by path, through a sibling
+      # checkout named `echo-warp-drive`. Both repositories are checked out
+      # side by side under the workspace to reproduce that layout.
+      - uses: actions/checkout@v4
+        with:
+          path: warp-drive
+      - name: Check out Echo at ${{ inputs.echo_ref }}
+        uses: actions/checkout@v4
+        with:
+          repository: flyingrobots/echo
+          ref: ${{ inputs.echo_ref }}
+          path: echo-warp-drive
+          persist-credentials: false
+      - name: Report the Echo commit under test
+        run: git -C echo-warp-drive rev-parse HEAD
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - name: Run ${{ matrix.gate }} acceptance (echo-rlib)
+        working-directory: warp-drive
+        run: cargo xtask acceptance --gate ${{ matrix.gate }} --runtime echo-rlib
+
+  crates:
+    name: Echo seam crates (fmt, clippy, tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: warp-drive
+      - name: Check out Echo at ${{ inputs.echo_ref }}
+        uses: actions/checkout@v4
+        with:
+          repository: flyingrobots/echo
+          ref: ${{ inputs.echo_ref }}
+          path: echo-warp-drive
+          persist-credentials: false
+      - name: Report the Echo commit under test
+        run: git -C echo-warp-drive rev-parse HEAD
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy,rustfmt
+      # Both crates are excluded from the workspace, so the `--workspace`
+      # commands in `ci.yml` never see them. Each is checked by its own
+      # manifest.
+      - name: fmt, clippy and tests for each Echo-backed crate
+        working-directory: warp-drive
+        run: |
+          set -euo pipefail
+          for crate in crates/warp-drive-echo-backend crates/warp-drive-fuse-echo; do
+            cargo fmt --manifest-path "$crate/Cargo.toml" -- --check
+            cargo clippy --manifest-path "$crate/Cargo.toml" --target-dir target/echo-rlib --all-targets -- -D warnings
+            cargo test --manifest-path "$crate/Cargo.toml" --target-dir target/echo-rlib
+          done
