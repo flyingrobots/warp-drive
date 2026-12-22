@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // © James Ross Ω FLYING•ROBOTS <https://github.com/flyingrobots>
 
-//! What the Linux kernel sends a FUSE filesystem for a truncation, and what
-//! one open of a file is shown of another open's writes.
+//! What the Linux kernel sends a FUSE filesystem for a truncation and for an
+//! append, and what one open of a file is shown of another open's writes.
 //!
 //! These are measurements of the kernel, not tests of WARP DRIVE. The write
 //! path stages a handle's writes and truncations in memory before anything
-//! is saved, and two facts decide how it can: whether a truncation names the
-//! handle it came from, and whether bytes written through one open can be
-//! read through another. Neither is WARP DRIVE's to choose.
+//! is saved, and three facts decide how it can: whether a truncation names
+//! the handle it came from, whether bytes written through one open can be
+//! read through another, and where the kernel says an append starts. None
+//! is WARP DRIVE's to choose.
+//!
+//! The tests assert what was observed. They do not say why the kernel does
+//! it, and two guesses about that made while writing them were wrong.
 //!
 //! Each test mounts the probe filesystem below in this process, makes
 //! ordinary system calls against it, and asserts what the kernel did. The
@@ -37,7 +41,7 @@ mod environment;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -141,6 +145,8 @@ enum Seen {
         for_writing: bool,
         /// Whether its flags carried `O_TRUNC`.
         o_trunc: bool,
+        /// Whether its flags carried `O_APPEND`.
+        o_append: bool,
     },
     /// A `setattr` that sets the size.
     SetSize {
@@ -163,6 +169,10 @@ enum Seen {
     Write {
         /// The handle the call named.
         handle: u64,
+        /// Where the kernel said the write starts.
+        offset: u64,
+        /// Whether the write's flags carried `O_APPEND`.
+        o_append: bool,
     },
 }
 
@@ -295,6 +305,7 @@ impl fuser::Filesystem for ProbeFs {
             handle,
             for_writing,
             o_trunc,
+            o_append: flags.0 & libc::O_APPEND != 0,
         });
         let direct_io = if for_writing {
             self.options.writer_direct_io
@@ -334,12 +345,16 @@ impl fuser::Filesystem for ProbeFs {
         offset: u64,
         data: &[u8],
         _write_flags: WriteFlags,
-        _flags: OpenFlags,
+        flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
         let mut state = self.state();
-        state.seen.push(Seen::Write { handle: fh.0 });
+        state.seen.push(Seen::Write {
+            handle: fh.0,
+            offset,
+            o_append: flags.0 & libc::O_APPEND != 0,
+        });
         let (Some(copy), Ok(start), Ok(written)) = (
             state.copies.get_mut(&fh.0),
             usize::try_from(offset),
@@ -479,7 +494,11 @@ impl Probe {
                 mount_point.display()
             )
         })?;
-        println!("MOUNTED: probe at {} ({options:?})", mount_point.display());
+        println!(
+            "MOUNTED: probe at {} on kernel {} ({options:?})",
+            mount_point.display(),
+            kernel_release()
+        );
         Ok(Some(Self {
             mount_point,
             state,
@@ -519,10 +538,17 @@ impl Drop for Probe {
     }
 }
 
-/// Everything `file` holds, read from its start with `pread`.
+/// Everything `file` holds, read from its start with `pread` calls that
+/// each ask for more than the file can hold.
 fn read_all(file: &File) -> Result<Vec<u8>, String> {
+    read_by(file, 64)
+}
+
+/// Everything `file` holds, read from its start with `pread` calls that
+/// each ask for `step` bytes.
+fn read_by(file: &File, step: usize) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
-    let mut buffer = [0_u8; 64];
+    let mut buffer = vec![0_u8; step];
     loop {
         let count = file
             .read_at(&mut buffer, bytes.len() as u64)
@@ -532,6 +558,14 @@ fn read_all(file: &File) -> Result<Vec<u8>, String> {
         }
         bytes.extend_from_slice(&buffer[..count]);
     }
+}
+
+/// The kernel release this process is running on.
+fn kernel_release() -> String {
+    fs::read_to_string("/proc/sys/kernel/osrelease").map_or_else(
+        |_| "unknown".to_owned(),
+        |release| release.trim().to_owned(),
+    )
 }
 
 /// The size `stat` on an open file reports.
@@ -656,6 +690,84 @@ fn shown_for_each_change(options: ProbeOptions) -> Result<Option<(Shown, Shown)>
     Ok(Some((overwritten, extended)))
 }
 
+/// What a reader gets from reads of four bytes each, after another open has
+/// written past the file's saved end and then asked for its own length.
+/// `None` means this environment skipped.
+///
+/// The reader reads the whole file between the write and the writer's
+/// question, so its pages are cached again if the kernel is caching them. A
+/// read that asks for more than the file holds makes the kernel ask for the
+/// file's length first. Reads of four bytes do not, until the last one.
+fn small_reads_after_the_writer_asked_its_length(
+    options: ProbeOptions,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(probe) = Probe::mount(options)? else {
+        return Ok(None);
+    };
+    let path = probe.file();
+    let reader = File::open(&path).map_err(|error| format!("open for reading failed: {error}"))?;
+    assert_eq!(read_all(&reader)?, SAVED, "the file starts as it was saved");
+    let mut writer = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|error| format!("open for writing failed: {error}"))?;
+
+    writer
+        .write_all_at(EXTEND.bytes, EXTEND.offset)
+        .map_err(|error| format!("write failed: {error}"))?;
+    assert_eq!(
+        read_all(&reader)?,
+        SAVED,
+        "a read that reaches the end is shown the saved bytes"
+    );
+    let writer_end = writer
+        .seek(SeekFrom::End(0))
+        .map_err(|error| format!("lseek failed: {error}"))?;
+
+    let read = read_by(&reader, 4)?;
+    println!(
+        "SMALL READS after the writer found its end at {writer_end}: {:?} ({} bytes)",
+        text(&read),
+        read.len()
+    );
+    println!("SEEN: {:?}", probe.seen());
+    Ok(Some(read))
+}
+
+/// The writes the probe was sent for two appends through one `O_APPEND`
+/// open, with a `stat` of the path between them or without one. `None`
+/// means this environment skipped.
+fn two_appends(stat_between: bool) -> Result<Option<Vec<Seen>>, String> {
+    let Some(probe) = Probe::mount(ProbeOptions::uncached())? else {
+        return Ok(None);
+    };
+    let path = probe.file();
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .map_err(|error| format!("open for appending failed: {error}"))?;
+
+    file.write_all(b"one\n")
+        .map_err(|error| format!("first append failed: {error}"))?;
+    if stat_between {
+        let size = fs::metadata(&path)
+            .map(|metadata| metadata.len())
+            .map_err(|error| format!("stat failed: {error}"))?;
+        println!("STAT BETWEEN: size {size}");
+    }
+    file.write_all(b"two\n")
+        .map_err(|error| format!("second append failed: {error}"))?;
+
+    let seen = probe.seen();
+    println!("SEEN: {seen:?}");
+    Ok(Some(
+        seen.into_iter()
+            .filter(|call| matches!(call, Seen::Open { .. } | Seen::Write { .. }))
+            .collect(),
+    ))
+}
+
 /// The size-setting calls in `seen`.
 fn set_sizes(seen: &[Seen]) -> Vec<&Seen> {
     seen.iter()
@@ -688,7 +800,8 @@ fn an_open_with_o_trunc_arrives_as_a_plain_open_and_a_setattr_that_names_no_hand
     assert!(seen.contains(&Seen::Open {
         handle,
         for_writing: true,
-        o_trunc: false
+        o_trunc: false,
+        o_append: false
     }));
     assert_eq!(
         set_sizes(&seen),
@@ -725,7 +838,8 @@ fn with_atomic_o_trunc_the_open_carries_the_truncation_and_no_setattr_follows() 
     assert!(seen.contains(&Seen::Open {
         handle,
         for_writing: true,
-        o_trunc: true
+        o_trunc: true,
+        o_append: false
     }));
     assert!(set_sizes(&seen).is_empty());
     Ok(())
@@ -760,9 +874,10 @@ fn ftruncate_arrives_as_a_setattr_that_names_its_handle() -> Result<(), String> 
 
 // ── What one open is shown of another's writes ──────────────────────────
 
-/// With the page cache on every open, a reader that had the file's pages
-/// cached reads bytes another open wrote and nobody saved. The probe was not
-/// asked: the kernel copied the write into the pages the reader had cached.
+/// With the page cache on every open, a reader that had read the file reads
+/// bytes another open wrote and nobody saved. The probe answers every read
+/// on that reader's handle with the saved bytes, so the written bytes did
+/// not come from the probe.
 #[test]
 fn with_the_page_cache_a_reader_is_shown_bytes_that_were_never_saved() -> Result<(), String> {
     let Some((overwritten, _extended)) = shown_for_each_change(ProbeOptions::cached())? else {
@@ -774,9 +889,9 @@ fn with_the_page_cache_a_reader_is_shown_bytes_that_were_never_saved() -> Result
 }
 
 /// With the page cache on every open, the writing open does not read back
-/// what it wrote once another open has read the file. The kernel serves it
-/// the pages that open filled, which hold the saved bytes, and reports the
-/// saved length as its end.
+/// what it wrote once a later open has read the file. It reads the saved
+/// bytes, and its end is the saved length. The probe would have answered a
+/// read on the writer's handle with what the writer wrote.
 #[test]
 fn with_the_page_cache_a_writer_is_not_shown_its_own_bytes() -> Result<(), String> {
     let Some((overwritten, extended)) = shown_for_each_change(ProbeOptions::cached())? else {
@@ -789,9 +904,10 @@ fn with_the_page_cache_a_writer_is_not_shown_its_own_bytes() -> Result<(), Strin
     Ok(())
 }
 
-/// Direct I/O on the writing open alone keeps each open's bytes apart, but
+/// Direct I/O on the writing open alone keeps each open's bytes apart. But
 /// while the kernel keeps the file's attributes, the writing open's end is
-/// still the saved length after it has written past it.
+/// the saved length once a reader has read the file, although the writer
+/// has written past it.
 #[test]
 fn with_direct_io_on_the_writer_alone_kept_attributes_hide_the_writers_own_length()
 -> Result<(), String> {
@@ -838,5 +954,92 @@ fn with_no_kept_attributes_and_direct_io_on_the_writer_each_open_reads_its_own_b
             assert_eq!(shown.writer_end, staged(change).len() as u64);
         }
     }
+    Ok(())
+}
+
+/// With direct I/O on the writing open, a reader's small reads stop at the
+/// saved end even after the writer has written past it and asked for its
+/// own length. That holds whether the reader's own open uses the page cache
+/// or not, and whether the kernel keeps attributes or not. This looked for a
+/// reader being shown the writer's length as zero bytes, and did not find
+/// one.
+#[test]
+fn with_direct_io_on_the_writer_small_reads_by_a_reader_stop_at_the_saved_end() -> Result<(), String>
+{
+    let writer_alone = ProbeOptions {
+        writer_direct_io: true,
+        ..ProbeOptions::cached()
+    };
+    let writer_alone_no_kept_attributes = ProbeOptions {
+        attr_ttl: Duration::ZERO,
+        ..writer_alone
+    };
+    for options in [
+        writer_alone,
+        writer_alone_no_kept_attributes,
+        ProbeOptions::uncached(),
+    ] {
+        let Some(read) = small_reads_after_the_writer_asked_its_length(options)? else {
+            return Ok(());
+        };
+        assert_eq!(read, SAVED);
+    }
+    Ok(())
+}
+
+// ── Where an append arrives ─────────────────────────────────────────────
+
+/// The file's saved length, where a first append starts.
+const SAVED_END: u64 = SAVED.len() as u64;
+
+/// The `open` and the two writes of two four-byte appends through handle 1,
+/// with the second write starting at `second`.
+fn appends_with_the_second_at(second: u64) -> [Seen; 3] {
+    [
+        Seen::Open {
+            handle: 1,
+            for_writing: true,
+            o_trunc: false,
+            o_append: true,
+        },
+        Seen::Write {
+            handle: 1,
+            offset: SAVED_END,
+            o_append: true,
+        },
+        Seen::Write {
+            handle: 1,
+            offset: second,
+            o_append: true,
+        },
+    ]
+}
+
+/// An `O_APPEND` open and each of its writes carry the flag, and the kernel
+/// chooses where each write starts. Left alone, the second append starts
+/// where the first ended.
+#[test]
+fn an_append_carries_o_append_and_starts_where_the_kernel_puts_it() -> Result<(), String> {
+    let Some(calls) = two_appends(false)? else {
+        return Ok(());
+    };
+
+    assert_eq!(calls, appends_with_the_second_at(SAVED_END + 4));
+    Ok(())
+}
+
+/// When the filesystem answers a `stat` of the path with the saved length
+/// between two appends, the kernel starts the second append at that length,
+/// which is where the first one started. A filesystem that keeps bytes for
+/// each handle and reports the saved length to everyone else cannot use the
+/// offset of an appending write. It has to append to that handle's own
+/// bytes.
+#[test]
+fn after_a_stat_of_the_path_a_second_append_arrives_where_the_first_did() -> Result<(), String> {
+    let Some(calls) = two_appends(true)? else {
+        return Ok(());
+    };
+
+    assert_eq!(calls, appends_with_the_second_at(SAVED_END));
     Ok(())
 }
