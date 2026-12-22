@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# © James Ross Ω FLYING•ROBOTS <https://github.com/flyingrobots>
+#
+# Refuses a push unless the workspace's tests pass.
+#
+# Runs the command CI's test jobs run. It does not run an acceptance gate:
+# a gate needs Docker and takes minutes, and CI runs each one.
+#
+# This hook has to stay under 120 seconds on a warm build. Measure it with
+# `time scripts/hooks/pre-push` whenever the suite grows.
+#
+# Turn the hooks on once for a clone:
+#   git config --local core.hooksPath scripts/hooks
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+# Git writes the refs being pushed to this hook's standard input. The hook
+# tests the working tree and does not read them. Tests must not read them
+# either.
+exec </dev/null
+
+printf 'pre-push: %s\n' "cargo test --workspace" >&2
+cargo test --workspace
+
+printf 'pre-push: %s\n' "tests pass" >&2
