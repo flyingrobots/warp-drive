@@ -55,6 +55,7 @@ use fuser::{
     ReplyAttr, ReplyData, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite, Request, TimeOrNow,
     WriteFlags,
 };
+use vmap::{Map, MapMut};
 
 /// The inode of the probe's root directory.
 const ROOT_INO: u64 = 1;
@@ -108,6 +109,9 @@ struct ProbeOptions {
     reader_direct_io: bool,
     /// How long the kernel may keep the attributes it is given.
     attr_ttl: Duration,
+    /// Answer a read that names no lock owner with the saved bytes, whatever
+    /// handle it names.
+    saved_bytes_for_ownerless_reads: bool,
 }
 
 impl ProbeOptions {
@@ -119,17 +123,19 @@ impl ProbeOptions {
             writer_direct_io: false,
             reader_direct_io: false,
             attr_ttl: KEPT,
+            saved_bytes_for_ownerless_reads: false,
         }
     }
 
-    /// Direct I/O on every open and no kept attributes, so every read and
-    /// every `stat` reaches the filesystem.
+    /// Direct I/O on every open and no kept attributes, so every `read()`
+    /// and every `stat` reaches the filesystem.
     const fn uncached() -> Self {
         Self {
             atomic_o_trunc: false,
             writer_direct_io: true,
             reader_direct_io: true,
             attr_ttl: Duration::ZERO,
+            saved_bytes_for_ownerless_reads: false,
         }
     }
 }
@@ -164,6 +170,8 @@ enum Seen {
     Read {
         /// The handle the call named.
         handle: u64,
+        /// Whether the call named a lock owner.
+        named_owner: bool,
     },
     /// A `write`.
     Write {
@@ -328,13 +336,20 @@ impl fuser::Filesystem for ProbeFs {
         offset: u64,
         size: u32,
         _flags: OpenFlags,
-        _lock_owner: Option<LockOwner>,
+        lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
         let mut state = self.state();
-        state.seen.push(Seen::Read { handle: fh.0 });
-        let bytes = state.copies.get(&fh.0).map_or(SAVED, Vec::as_slice);
-        reply.data(slice(bytes, offset, size));
+        state.seen.push(Seen::Read {
+            handle: fh.0,
+            named_owner: lock_owner.is_some(),
+        });
+        let own = if self.options.saved_bytes_for_ownerless_reads && lock_owner.is_none() {
+            None
+        } else {
+            state.copies.get(&fh.0)
+        };
+        reply.data(slice(own.map_or(SAVED, Vec::as_slice), offset, size));
     }
 
     fn write(
@@ -1041,5 +1056,172 @@ fn after_a_stat_of_the_path_a_second_append_arrives_where_the_first_did() -> Res
     };
 
     assert_eq!(calls, appends_with_the_second_at(SAVED_END));
+    Ok(())
+}
+
+// ── What a mapping is shown ─────────────────────────────────────────────
+
+/// A private mapping of `file`, which reads nothing until it is used.
+fn map_privately(file: &File) -> Result<MapMut, String> {
+    MapMut::with_options()
+        .copy()
+        .map(file)
+        .map_err(|error| format!("private mapping failed: {error:?}"))
+}
+
+/// What two opens were shown through private mappings after one of them
+/// wrote.
+struct Mapped {
+    /// What the writing open's mapping held.
+    writer: Vec<u8>,
+    /// What a reader's mapping held, when the reader made it before the
+    /// writer read through its own and used it afterwards.
+    reader_mapped_before: Vec<u8>,
+    /// What a mapping the reader made after that held.
+    reader_mapped_after: Vec<u8>,
+    /// What the writing open read back with `read()`.
+    writer_read: Vec<u8>,
+}
+
+/// Open the file for reading and for writing, overwrite its start through
+/// the second open, and report what private mappings of the two are shown.
+/// `None` means this environment skipped.
+///
+/// The reader maps first and uses its mapping only after the writer has
+/// read through its own.
+fn private_mappings_beside_a_writer(options: ProbeOptions) -> Result<Option<Mapped>, String> {
+    let Some(probe) = Probe::mount(options)? else {
+        return Ok(None);
+    };
+    let path = probe.file();
+    let reader = File::open(&path).map_err(|error| format!("open for reading failed: {error}"))?;
+    let writer = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|error| format!("open for writing failed: {error}"))?;
+    writer
+        .write_all_at(OVERWRITE.bytes, OVERWRITE.offset)
+        .map_err(|error| format!("write failed: {error}"))?;
+
+    let reader_map = map_privately(&reader)?;
+    let writer_map = map_privately(&writer)?;
+    let mapped = Mapped {
+        writer: writer_map.to_vec(),
+        reader_mapped_before: reader_map.to_vec(),
+        reader_mapped_after: map_privately(&reader)?.to_vec(),
+        writer_read: read_all(&writer)?,
+    };
+    println!(
+        "MAPPED: writer {:?}, reader mapped before {:?}, reader mapped after {:?}; the writer \
+         read {:?}",
+        text(&mapped.writer),
+        text(&mapped.reader_mapped_before),
+        text(&mapped.reader_mapped_after),
+        text(&mapped.writer_read),
+    );
+    println!("SEEN: {:?}", probe.seen());
+    Ok(Some(mapped))
+}
+
+/// The errno a mapping attempt failed with, or `None` if it made a mapping.
+fn refusal<T>(attempt: vmap::Result<T>) -> Option<i32> {
+    attempt.err().and_then(|error| error.raw_os_error())
+}
+
+/// The kernel refuses a shared mapping of a file opened with direct I/O with
+/// `ENODEV`, for a read-only mapping of a reader's open as well as for a
+/// writable mapping of a writer's.
+#[test]
+fn a_shared_mapping_of_a_direct_io_open_is_refused_as_no_such_device() -> Result<(), String> {
+    let Some(probe) = Probe::mount(ProbeOptions::uncached())? else {
+        return Ok(());
+    };
+    let path = probe.file();
+    let reader = File::open(&path).map_err(|error| format!("open for reading failed: {error}"))?;
+    let writer = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|error| format!("open for writing failed: {error}"))?;
+
+    assert_eq!(
+        refusal(Map::with_options().map(&reader)),
+        Some(libc::ENODEV)
+    );
+    assert_eq!(
+        refusal(MapMut::with_options().map(&writer)),
+        Some(libc::ENODEV)
+    );
+    Ok(())
+}
+
+/// A `read()` on an open with direct I/O arrives naming a lock owner. A read
+/// the kernel makes to fill its page cache, here for a private mapping of
+/// the same open, names none.
+#[test]
+fn a_read_call_names_a_lock_owner_and_a_read_for_the_page_cache_names_none() -> Result<(), String> {
+    let Some(probe) = Probe::mount(ProbeOptions::uncached())? else {
+        return Ok(());
+    };
+    let file =
+        File::open(probe.file()).map_err(|error| format!("open for reading failed: {error}"))?;
+
+    assert_eq!(read_all(&file)?, SAVED);
+    let read_calls = owners_of_reads(&probe.seen());
+    assert_eq!(map_privately(&file)?.to_vec(), SAVED);
+    let all = owners_of_reads(&probe.seen());
+
+    println!("READS: {all:?}");
+    assert!(!read_calls.is_empty() && read_calls.iter().all(|named| *named));
+    let for_the_cache = &all[read_calls.len()..];
+    assert!(!for_the_cache.is_empty() && for_the_cache.iter().all(|named| !*named));
+    Ok(())
+}
+
+/// Whether each read in `seen` named a lock owner, in order.
+fn owners_of_reads(seen: &[Seen]) -> Vec<bool> {
+    seen.iter()
+        .filter_map(|call| match call {
+            Seen::Read { named_owner, .. } => Some(*named_owner),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Direct I/O on every open does not keep unsaved bytes out of a private
+/// mapping. A reader that mapped the file before the writer read through a
+/// mapping of its own was shown what the writer wrote and nobody saved. A
+/// mapping the reader made afterwards held the saved bytes.
+#[test]
+fn a_private_mapping_is_shown_bytes_another_open_wrote_and_nobody_saved() -> Result<(), String> {
+    let Some(mapped) = private_mappings_beside_a_writer(ProbeOptions::uncached())? else {
+        return Ok(());
+    };
+
+    assert_eq!(mapped.writer, staged(OVERWRITE));
+    assert_eq!(mapped.reader_mapped_before, staged(OVERWRITE));
+    assert_eq!(mapped.reader_mapped_after, SAVED);
+    Ok(())
+}
+
+/// When the filesystem answers every read that names no lock owner with the
+/// saved bytes, no mapping holds anything else: not the reader's, and not
+/// the writer's own. The writer still reads back what it wrote with
+/// `read()`.
+#[test]
+fn saved_bytes_for_ownerless_reads_keep_unsaved_bytes_out_of_every_mapping() -> Result<(), String> {
+    let options = ProbeOptions {
+        saved_bytes_for_ownerless_reads: true,
+        ..ProbeOptions::uncached()
+    };
+    let Some(mapped) = private_mappings_beside_a_writer(options)? else {
+        return Ok(());
+    };
+
+    assert_eq!(mapped.writer, SAVED);
+    assert_eq!(mapped.reader_mapped_before, SAVED);
+    assert_eq!(mapped.reader_mapped_after, SAVED);
+    assert_eq!(mapped.writer_read, staged(OVERWRITE));
     Ok(())
 }

@@ -42,6 +42,10 @@ nix                = { version = "0.30", default-features = false, features = ["
 # Tests only: the system calls `std` has no wrapper for (`mknod`, extended
 # attributes), so the write-refusal suite can make them without `unsafe`.
 rustix             = { version = "1", features = ["fs", "process"] }
+# Tests only: `mmap` of a file without `unsafe`, so the kernel probe can
+# measure what a mapping of a FUSE file is shown. Every other wrapper of
+# `mmap`, rustix's included, is an `unsafe fn`.
+vmap               = { version = "0.6", default-features = false }
 tracing            = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
