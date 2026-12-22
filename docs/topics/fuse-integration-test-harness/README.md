@@ -73,6 +73,8 @@ The owner closed the investigation on 2026-12-22 with the hypothesis unmeasured.
 
 Where it happens was then measured, once. Eight fresh containers each ran the staging tests as root, one test at a time. The four that started testing as soon as the container was up each had exactly one mount whose process outlived its unmount. The four that waited twenty seconds first had none. So in this setup it happens to one mount made in the first seconds of a container's life. That fits the hypothesis if OrbStack builds its view of a container shortly after the container starts. It does not show it, and nothing looked at what OrbStack was doing. It also does not account for the first event, which was in the third repeat of a container that had been running for minutes. Nothing further was measured.
 
+The owner ruled on 2026-12-22 that the investigation stops here. The time limit and the wait before a local run stay. That the event follows a container starting is measured, on eight containers. Its root cause is unconfirmed, and eight containers are not enough to assign it to OrbStack.
+
 It has not been seen on a GitHub runner. The limit is there so that the next time it happens, wherever it happens, a test fails in ten seconds and says which mount, in place of a run that never ends. The CI jobs have a time limit of their own for the same reason.
 
 ## The `Unavailable` / `Failed` distinction

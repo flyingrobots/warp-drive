@@ -169,7 +169,7 @@ The [write-path design](../../design/echo-file-aperture-write-path.md#staging-be
 
 ### What `fstat` tells a staged handle
 
-It depends on the kernel, and the mount cannot change that.
+It depends on the kernel, and a mount that gives a file one node cannot change that. The owner accepted the narrower promise on 2026-12-22, for experimental staging only.
 
 The mount answers a `getattr` for the handle it names, which is the third rule. A seek to the end names its handle on both kernels measured, so `lseek(SEEK_END)` on a staged handle lands at the end of what the handle holds. That is the way to ask a staged handle its length.
 
