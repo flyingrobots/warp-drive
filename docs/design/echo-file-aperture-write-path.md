@@ -115,6 +115,7 @@ stateDiagram-v2
     Clean --> [*]: close() proposes nothing
     Staged --> Clean: save is Committed or Unchanged
     Staged --> Obstructed: save is Obstructed
+    Staged --> [*]: release() with no decision, bytes go to recovery
     Obstructed --> Staged: write()
     Obstructed --> [*]: release(), proposal stays recoverable
 ```
@@ -217,7 +218,12 @@ The G4a record said `flush()` never submits and `release()` drops staged bytes. 
 1. `flush()` on a staged handle whose staged state has no decision submits the proposal, exactly as `fsync()` would, and returns the result. `close()` then reports `Committed` and `Unchanged` as success and `Obstructed` as the stale-save errno.
 2. `flush()` on a staged state that already has a decision submits nothing and returns that decision's result. The operation ID makes a second `flush()` of the same state the same operation, so a descriptor that was duplicated and closed twice saves once.
 3. `flush()` on a clean handle submits nothing and returns success.
-4. `release()` on a handle whose staged state still has no decision does not drop the bytes. It moves them to [Recovery](#recovery) with a record that says they were never submitted.
+4. `release()` on a handle whose staged state still has no decision does not drop the bytes. It moves them to [Recovery](#recovery).
+
+A staged state with no decision is in one of two situations, and the handle tracks which. It may never have been submitted. Or it may have been submitted and ended in an infrastructure failure or an indeterminate settlement, and then the runtime may already have committed it. The mount keeps the two apart:
+
+- A later `fsync()` or `flush()` of a submitted state retries it under the same operation ID, so a save that did land is not applied a second time.
+- A recovery record says "never submitted" only for bytes that never reached the aperture. For a submitted state it says the outcome is unknown and carries the operation ID, so the outcome can still be looked up. A record that said nothing was submitted, when the save may have landed, would invite its reader to replay it.
 
 Many programs ignore what `close()` returns. For those programs an obstruction at `close()` is invisible. Rule 1 cannot fix that, and it is the reason an obstructed proposal has to be recoverable.
 
@@ -235,7 +241,7 @@ An obstructed proposal is not discarded. The minimum the mount keeps for each on
 | Obstruction | Its kind, and the evidence the aperture returned with it |
 | Provenance | The operation ID, the host file site and its path when the proposal was made, and which callback submitted it |
 
-The same record is kept for staged bytes that were never submitted, with that fact in place of an obstruction.
+The same record is kept for staged bytes that have no decision at `release()`. In place of an obstruction it says one of two things: the proposal was never submitted, or it was submitted and its outcome is unknown. [Close](#close) says why those two stay apart.
 
 The record outlives the handle. It is still there after `release()`.
 
@@ -327,6 +333,7 @@ Each rule the write path must keep, and the assertion that checks it. "Echo" nam
 | WP-12 | `write()` then `close()` without `fsync()` never loses bytes silently. The close commits them, returns an errno, or leaves them recoverable. | Mount: G4a acceptance, valid basis and stale basis. | Planned. |
 | WP-13 | Saved bytes survive a restart of the runtime host. | Echo: `a_fresh_host_on_the_same_wal_holds_the_saved_bytes_and_keeps_saving`. Mount: G4b acceptance across a remount. | Echo asserted. Mount planned. |
 | WP-14 | One live host owns a log. | Echo: `a_second_live_host_cannot_open_the_same_wal`. | Echo asserted. |
+| WP-15 | A recovery record tells apart a proposal that was never submitted, one that was submitted with an unknown outcome, and one that was obstructed. A submitted state that is retried keeps its operation ID. | Mount: acceptance for the recovery task, over an aperture that fails after it accepts a submission. | Planned. Blocks G4b. |
 
 ## Ambyte
 
