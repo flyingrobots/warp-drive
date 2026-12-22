@@ -11,7 +11,8 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
 use echo_file_aperture::{
     FileContentDecision, FileContentIntentReceipt, FileContentProjection, FileContentProposal,
@@ -371,6 +372,43 @@ impl Propose for Collecting {
         }
         self.sites.propose(proposal)
     }
+}
+
+/// A save takes as long as the aperture does. While one waits for its
+/// decision, a call on another handle is answered.
+#[test]
+fn a_save_that_waits_for_its_decision_holds_up_no_other_handle() {
+    let patience = Duration::from_secs(5);
+    let aperture = Scripted::answering(&[]);
+    assert!(aperture.is_some());
+    let Some(aperture) = aperture else { return };
+    let sessions = Sessions::new();
+    let opened = || sessions.open(aperture.open()?).ok();
+    let handles = (opened(), opened());
+    assert!(matches!(handles, (Some(_), Some(_))));
+    let (Some(saving), Some(other)) = handles else {
+        return;
+    };
+    let (entered, has_entered) = mpsc::channel();
+    let (answered, was_answered) = mpsc::channel();
+    let (decide, may_decide) = mpsc::channel::<()>();
+
+    let answer = std::thread::scope(|scope| {
+        let sessions = &sessions;
+        scope.spawn(move || {
+            sessions.with(saving, |_| {
+                let told = entered.send(());
+                (told, may_decide.recv())
+            })
+        });
+        has_entered.recv_timeout(patience).ok()?;
+        scope.spawn(move || answered.send(sessions.with(other, |session| session.byte_len())));
+        let answer = was_answered.recv_timeout(patience).ok();
+        decide.send(()).ok()?;
+        answer
+    });
+
+    assert_eq!(answer, Some(Ok(Some(ORIGINAL.len() as u64))));
 }
 
 /// One thread writes blocks of one repeated byte while another saves the

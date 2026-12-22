@@ -26,6 +26,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use echo_file_aperture::{
@@ -136,7 +137,7 @@ enum State {
 }
 
 /// What one `open()` for writing holds.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct WriteSession {
     /// What the file held when the session last knew: at its `open()`, or
     /// at its last save.
@@ -427,16 +428,33 @@ pub(crate) struct Unavailable;
 
 /// The write sessions of one mount, each under the file handle its `open()`
 /// was given.
+///
+/// Each session has a lock of its own, and the table's is held only to find
+/// one. So a call on one handle waits for that handle's save and for no
+/// other's, however long an aperture takes to decide.
 #[derive(Debug)]
 pub(crate) struct Sessions {
     table: Mutex<Table>,
+    /// Set when a thread panicked inside a session.
+    broken: AtomicBool,
+}
+
+/// Marks the sessions of a mount broken when a thread unwinds through it.
+struct BreaksOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for BreaksOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 /// What the lock of [`Sessions`] guards.
 #[derive(Debug)]
 struct Table {
     next_handle: u64,
-    open: HashMap<u64, WriteSession>,
+    open: HashMap<u64, Arc<Mutex<WriteSession>>>,
 }
 
 impl Sessions {
@@ -452,6 +470,7 @@ impl Sessions {
                 next_handle,
                 open: HashMap::new(),
             }),
+            broken: AtomicBool::new(false),
         }
     }
 
@@ -460,8 +479,12 @@ impl Sessions {
     /// # Errors
     ///
     /// Returns [`Unavailable`] when a thread panicked while it held the
-    /// lock. A session may then hold part of a write, so none is served.
+    /// table or a session. A session may then hold part of a write, so none
+    /// is served.
     fn lock(&self) -> Result<MutexGuard<'_, Table>, Unavailable> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(Unavailable);
+        }
         self.table.lock().map_err(|_| Unavailable)
     }
 
@@ -475,12 +498,12 @@ impl Sessions {
         let mut table = self.lock()?;
         let handle = table.next_handle;
         table.next_handle = handle.checked_add(1).ok_or(Unavailable)?;
-        table.open.insert(handle, session);
+        table.open.insert(handle, Arc::new(Mutex::new(session)));
         Ok(handle)
     }
 
-    /// Apply `apply` to the session `handle` names, with the table locked
-    /// for the whole of it. `None` means `handle` names no session.
+    /// Apply `apply` to the session `handle` names, with that session locked
+    /// for the whole of it and the table not. `None` means `handle` names no session.
     ///
     /// # Errors
     ///
@@ -490,18 +513,36 @@ impl Sessions {
         handle: u64,
         apply: impl FnOnce(&mut WriteSession) -> R,
     ) -> Result<Option<R>, Unavailable> {
-        let mut table = self.lock()?;
-        Ok(table.open.get_mut(&handle).map(apply))
+        // The table's lock is given back at the end of this statement.
+        let found = self.lock()?.open.get(&handle).map(Arc::clone);
+        let Some(session) = found else {
+            return Ok(None);
+        };
+        let _breaks = BreaksOnPanic(&self.broken);
+        let mut session = session.lock().map_err(|_| Unavailable)?;
+        Ok(Some(apply(&mut session)))
     }
 
     /// Forget the session `handle` names and give it back, with whatever it
-    /// held. `None` means `handle` named no session.
+    /// held. `None` means `handle` named no session. This waits for a
+    /// call that is still inside the session. The kernel sends `release` after
+    /// every other call of an open, so there is normally none.
     ///
     /// # Errors
     ///
     /// Returns [`Unavailable`] when the table cannot be used.
     pub(crate) fn close(&self, handle: u64) -> Result<Option<WriteSession>, Unavailable> {
-        Ok(self.lock()?.open.remove(&handle))
+        // The table's lock is given back at the end of this statement.
+        let found = self.lock()?.open.remove(&handle);
+        found
+            .map(|session| match Arc::try_unwrap(session) {
+                Ok(alone) => alone.into_inner().map_err(|_| Unavailable),
+                Err(shared) => shared
+                    .lock()
+                    .map(|session| session.clone())
+                    .map_err(|_| Unavailable),
+            })
+            .transpose()
     }
 }
 
