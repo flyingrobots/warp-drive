@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # © James Ross Ω FLYING•ROBOTS <https://github.com/flyingrobots>
 #
-# Single-stage build for G1 acceptance testing on Linux.
+# Single-stage build for in-memory acceptance testing on Linux: G1, G3, G4a.
 # Single-stage avoids GLIBC version mismatches between builder and runtime.
 #
 # Usage:
@@ -22,8 +22,8 @@ RUN rm -rf .git .gitmodules && \
     test ! -d .git && \
     test ! -e .gitmodules
 
-RUN cargo build --package warp-drive-fuse && \
-    cp target/debug/warp-drive-fuse /usr/local/bin/warp-drive-fuse
+RUN cargo build --package warp-drive-fuse --bin warp-drive-fuse --example write-probe && \
+    cp target/debug/warp-drive-fuse target/debug/examples/write-probe /usr/local/bin/
 
 RUN chmod +x scripts/acceptance.sh
 
