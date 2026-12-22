@@ -602,6 +602,67 @@ fn a_range_lock_of_an_open_excludes_only_its_range_and_ends_with_the_open() -> R
     Ok(())
 }
 
+// ── Leases ──────────────────────────────────────────────────────────────
+
+/// What `programs/file_lease.py` finds on the filesystem that holds `path`,
+/// one line for each thing. `None` without Python.
+fn leases_on(path: &PathBuf) -> Result<Option<Vec<String>>, String> {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/programs/file_lease.py");
+    let Some(probe) = run(Command::new("python3").arg(script).arg(path))? else {
+        return Ok(None);
+    };
+    if !probe.status.success() {
+        return Err(format!("the lease probe failed: {}", probe.status));
+    }
+    let found = String::from_utf8_lossy(&probe.stdout);
+    Ok(Some(found.lines().map(str::to_owned).collect()))
+}
+
+/// A known limitation and not a promise. The kernel grants a lease
+/// (`F_SETLEASE`) on a node without asking the mount, and an open through
+/// another node does not break it. So on this mount a lease excludes nobody.
+///
+/// On an ordinary file the same probe finds that a competing open is held off,
+/// that the holder is told, and that a read lease is refused beside a writer.
+///
+/// The owner accepted this on 2026-12-22 for the experimental staging
+/// capability only. It is one of the things #68 decides for a mount that
+/// saves. If this test fails because the mount now does what the ordinary
+/// file does, the limitation is gone and its records should go too.
+#[test]
+fn a_file_lease_is_granted_and_excludes_nobody_unlike_on_an_ordinary_file() -> Result<(), String> {
+    let Some(guard) = staging()? else {
+        return Ok(());
+    };
+    let ordinary = outside_the_mount("lease")?.join("file");
+    fs::write(&ordinary, b"x").map_err(|e| format!("write: {e}"))?;
+
+    let Some(control) = leases_on(&ordinary)? else {
+        return Ok(());
+    };
+    let mounted = leases_on(&path_of(&guard, README))?;
+
+    assert_eq!(
+        control,
+        [
+            "write lease: granted",
+            "competing open: EAGAIN",
+            "holder told: yes",
+            "read lease beside a writer: EAGAIN",
+        ]
+    );
+    assert_eq!(
+        mounted.unwrap_or_default(),
+        [
+            "write lease: granted",
+            "competing open: granted",
+            "holder told: no",
+            "read lease beside a writer: granted",
+        ]
+    );
+    Ok(())
+}
+
 // ── Descriptors that are inherited or reopened ──────────────────────────
 
 /// A child writes through a descriptor it inherited. It is the same open, so
