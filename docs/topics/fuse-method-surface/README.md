@@ -200,7 +200,7 @@ It lasts until something asks the mount for the length of the path. In a third r
 
 Two things did not harm the second process. A staged write left it the saved bytes. So did a staged truncation to ten bytes: the file is shorter than a page, the mapped page was still inside the file, and the mapping held every saved byte. That last result was not what was expected, which was a page zeroed past the tenth byte.
 
-Every fixture file fits in one page. A longer file was measured on the probe, where a truncation to ten bytes took a mapping's later pages. The probe also showed that the harm follows the reply: see [Can a handle's staged state stay out of the kernel's state for the file](#can-a-handles-staged-state-stay-out-of-the-kernels-state-for-the-file).
+Every fixture file fits in one page. A longer file was measured on the probe, where a truncation to ten bytes took a mapping's later pages. The probe also showed what causes the harm. For `ftruncate()` it is the mount's reply. For an open with `O_TRUNC` it is the kernel itself, because the mount asks for atomic `O_TRUNC`. See [Can a handle's staged state stay out of the kernel's state for the file](#can-a-handles-staged-state-stay-out-of-the-kernels-state-for-the-file).
 
 ### What the capability costs
 
@@ -276,6 +276,8 @@ Six ways of answering were measured. The first five give the file one node.
 | `lseek(SEEK_END)` lands at the end of an extended handle | yes | yes | yes | no: the saved end | yes | yes |
 | `fstat` reports a truncated handle's own length | where the kernel names the handle | where the kernel names the handle, and it then ends the process | no | no | no | yes |
 | `stat` of the path reports the saved length | yes | yes | yes | yes | yes | yes |
+| A `stat` of the path by another process leaves a truncated handle's end where it was | yes | yes | yes | yes | yes | yes |
+| After two appends with nothing between, the second arrives after the first and the descriptor is at the handle's end | yes | yes | yes | yes | yes | yes |
 | After two appends with a `stat` of the path between, the second arrives after the first and the descriptor is at the handle's end | no: it arrives at the offset of the first, and the descriptor is four bytes short | no | no | no | no | yes |
 | A process that maps the file survives an `ftruncate()` to nothing | no | yes | yes | yes | yes | yes |
 | It survives the truncated handle then seeking to its end | no | no | yes | yes | yes | yes |
@@ -293,21 +295,24 @@ The `fstat` row comes from `fstat_tells_a_truncated_handle_what_the_reply_allows
 | Column "a node for each open" | `a_node_for_each_open_keeps_every_guarantee_at_once` |
 | With the truncation hidden, the process is ended exactly when `fstat` told the truncated handle its own length | `an_fstat_that_reports_a_truncated_handles_own_length_ends_the_process` |
 | With a node for each open, `fstat` reports each handle's own length whether or not the kernel names the handle, because the node belongs to one open | `with_a_node_for_each_open_fstat_reports_the_handles_own_length` |
-| The truncation of an open with `O_TRUNC` and a truncation by path both name no handle. The thread that truncates by path looks the name up first, so the two can be told apart while names are not kept | `a_truncation_with_no_handle_can_be_matched_to_its_open_by_thread` |
-| With a node for each open, two opens of one path report two inode numbers, and both can hold an exclusive `flock` | `a_node_for_each_open_splits_the_files_identity_and_its_locks` |
+| The truncation of an open with `O_TRUNC` and a truncation by path both name no handle. A thread that truncates by the file's own path looks the name up first, so while names are not kept the mount does not take the one for the other | `a_truncation_with_no_handle_can_be_matched_to_its_open_by_thread` |
+| A truncation of `/proc/PID/fd/N` by path looks no name up. Matching by thread gives it to the thread's newest open, which can be the wrong one | `a_truncation_through_proc_is_matched_to_the_wrong_open` |
+| With a node for each open, two opens of one path report two inode numbers, a `stat` of the path reports a third, and both opens can hold an exclusive `flock` | `a_node_for_each_open_splits_the_files_identity_and_its_locks` |
+| With a node for each open, an open descriptor's path in `/proc/PID/fd` reads `(deleted)` once another process has looked the name up | `with_a_node_for_each_open_a_descriptors_path_is_reported_deleted` |
 | Opening `/proc/self/fd/N` looks no name up, so it shares that descriptor's node | `reopening_a_descriptor_through_proc_shares_its_node` |
 | A process that maps the file through a shared node is ended by the other open's `ftruncate()` and by an open of the node with `O_TRUNC`. With the guard it survives both, and the second is refused with `ESTALE` | `a_shared_node_ends_the_process_unless_the_mount_guards_it` |
+| With the guard, a truncated handle whose node is shared is told the saved end, by a seek and by `fstat` | `a_truncated_handle_on_a_guarded_shared_node_is_told_the_saved_end` |
 | `fstat` tells a truncated handle its own length only where the reply allows it and the kernel names the handle | `fstat_tells_a_truncated_handle_what_the_reply_allows` |
 | Opens by path that race with truncating ones are all granted, and each reads its own bytes | `racing_opens_by_path_are_all_granted_and_each_reads_its_own_bytes` |
-| In a file of 196,608 bytes, a truncation to ten bytes leaves a mapping its first page and takes its last | `a_truncation_inside_the_first_page_takes_the_later_pages_from_a_mapping` |
+| In a file of 196,608 bytes, a truncation to ten bytes leaves a mapping every byte of its first 4,096 and takes its last page | `a_truncation_inside_the_first_page_takes_the_later_pages_from_a_mapping` |
 
-**One observer changes another.** With one node, a `stat` of the path moves where another process's next append leaves its descriptor, and gives a process back the mapping a truncation took. Both come from the same thing: the answer to one question replaces the length for everyone. With a node for each open neither happens.
+**One observer changes another.** With one node, a `stat` of the path moves where another process's next append leaves its descriptor, and gives a process back the mapping a truncation took. Both come from the same thing: the answer to one question replaces the length for everyone. With a node for each open neither happens, and another thing does: a `stat` by another process makes the kernel report an open descriptor's path as deleted.
 
-**What a node for each open costs.** A file stops looking like one file. Two opens of a path report two inode numbers, and `stat` of the path reports a third, so a program that compares them to ask whether two names or descriptors are one file is told no. `fuser` forces that part: it takes the kernel's node number from the inode number in the reply, in 0.17.0 and on its main branch on 2026-12-22. The FUSE protocol carries the two separately, so a mount that could set both might report one inode number for every node. That was not tried. And `flock` between two opens stops excluding, because the kernel keeps those locks on the node. A FUSE filesystem can ask to be sent the locks, which was not tried either.
+**What a node for each open costs.** A file stops looking like one file. Two opens of a path report two inode numbers, and `stat` of the path reports a third, so a program that compares them to ask whether two names or descriptors are one file is told no. `fuser` forces that part: it takes the kernel's node number from the inode number in the reply, in 0.17.0 and on its main branch on 2026-12-22. The FUSE protocol carries the two separately, so a mount that could set both might report one inode number for every node. That was not tried. The kernel also reports an open descriptor's path in `/proc/PID/fd` as `(deleted)` once anyone has looked the name up again, so a program that recovers a path that way gets a wrong one. And `flock` between two opens stops excluding, because the kernel keeps those locks on the node. A FUSE filesystem can ask to be sent the locks, which was not tried either.
 
 **A node can still be shared.** An open that looks no name up, such as one of `/proc/PID/fd/N`, gets the node that descriptor has. A process that maps the file through a shared node is ended by the other open's truncation, as with one node for the file. A mount can see this coming, because it is told of every open and release of a node. The guard that was measured has two rules: while a node has more than one open, never answer for it with less than the saved length, and refuse with `ESTALE` an open of it with `O_TRUNC`. With the guard the process kept the file in both cases. A handle whose node is shared is then told the saved end if it was truncated.
 
-It ran on Linux 7.2.12 under OrbStack, as root and as an ordinary user, and twenty more times as an ordinary user with every test in parallel. No run differed.
+It ran on Linux 7.2.12 under OrbStack, as root and as an ordinary user, and twenty more times as an ordinary user with every test in parallel. No run differed. CI's hosted runner then ran it on Linux 7.0.0-1024-azure, and every measurement in the table was the same there. That kernel names no handle for `fstat`, so on it `fstat` told a truncated handle its own length only with a node for each open.
 
 What is not shown:
 
@@ -316,7 +321,7 @@ What is not shown:
 - Record locks (`fcntl`), change notification (`inotify`), and hard links, with a node for each open.
 - What it costs the mount to hold a node for each lookup until the kernel forgets it.
 - A shared mapping, which every column refuses because every open has direct I/O.
-- An open whose thread the mount cannot see. In a container with another process namespace the mount may be told no thread, and then "`O_TRUNC` by thread" cannot match.
+- An open whose thread the mount cannot see. In a container with another process namespace the mount may be told no thread for every caller. "`O_TRUNC` by thread" would then take them all for one thread, and could give one caller's truncation to another's open.
 
 ## Not overridden — `fuser`'s own default applies
 

@@ -22,9 +22,10 @@
 //! handle changes only the copy. A read or a `getattr` that names a handle
 //! with a copy is answered from the copy, and every other one from the saved
 //! bytes. So whatever a second open is shown that is not the saved bytes,
-//! the kernel gave it. One option changes that for one test: it answers a
-//! read that names no lock owner with the saved bytes on any handle, which
-//! is the rule the design proposes for keeping staged bytes out of mappings.
+//! the kernel gave it. Options change that for some tests: one answers a
+//! read that names no lock owner with the saved bytes on any handle, and
+//! others change which length a handle is told or how many nodes the file
+//! has. `ProbeOptions` says what each does.
 //!
 //! The findings are recorded in
 //! `docs/topics/fuse-method-surface/README.md`. A test that fails here means
@@ -1466,9 +1467,20 @@ const HELD: &str = "SECOND PROCESS HELD ";
 /// The name of the test that is the second process.
 const SECOND_PROCESS: &str = "the_second_process_maps_the_probes_file_and_reads_it_twice";
 
-/// How many bytes the second process reports from the start of its mapping,
-/// and how many from its end.
-const EDGE: usize = 8;
+/// How many bytes the second process reports from the start of its mapping
+/// and how many from its end, or all of them if it has fewer. It is no more
+/// than the smallest page, so a long file's start is within its first page.
+const EDGE: usize = 4096;
+
+/// The first `EDGE` bytes of `bytes`, or all of them.
+fn first_bytes(bytes: &[u8]) -> &[u8] {
+    &bytes[..bytes.len().min(EDGE)]
+}
+
+/// The last `EDGE` bytes of `bytes`, or all of them.
+fn last_bytes(bytes: &[u8]) -> &[u8] {
+    &bytes[bytes.len().saturating_sub(EDGE)..]
+}
 
 /// Not a test of its own. It is the second process of the tests below, which
 /// start this test binary again to run it with the file to map in
@@ -1487,8 +1499,8 @@ fn the_second_process_maps_the_probes_file_and_reads_it_twice() -> Result<(), St
     let file = File::open(path).map_err(|error| format!("open failed: {error}"))?;
     let mapping = map_privately(&file)?;
     let report = || {
-        println!("{HELD}{}", mapping[..EDGE].escape_ascii());
-        println!("{HELD}{}", mapping[mapping.len() - EDGE..].escape_ascii());
+        println!("{HELD}{}", first_bytes(&mapping).escape_ascii());
+        println!("{HELD}{}", last_bytes(&mapping).escape_ascii());
     };
     report();
     let mut word = String::new();
@@ -1550,8 +1562,8 @@ fn bystander_that_maps<T>(
         let line = line.ok()?;
         line.split_once(HELD).map(|(_, rest)| rest.to_owned())
     });
-    let start = saved[..EDGE].escape_ascii().to_string();
-    let end = saved[saved.len() - EDGE..].escape_ascii().to_string();
+    let start = first_bytes(saved).escape_ascii().to_string();
+    let end = last_bytes(saved).escape_ascii().to_string();
     let first = [held.next(), held.next()];
     if first != [Some(start.clone()), Some(end.clone())] {
         return Err(format!("the second process first read {first:?}"));
@@ -1568,7 +1580,7 @@ fn bystander_that_maps<T>(
         .wait()
         .map_err(|error| format!("the second process could not be waited for: {error}"))?;
     drop(kept_open);
-    println!("BYSTANDER: read {again:?} again and ended with {status}");
+    println!("BYSTANDER: ended with {status}");
 
     let bus_error = status.signal() == Some(libc::SIGBUS);
     match again {
@@ -1617,15 +1629,29 @@ fn end_of(mut file: &File) -> Result<u64, String> {
         .map_err(|error| format!("lseek failed: {error}"))
 }
 
-/// The length a `stat` of the probe's file by path reports.
+/// The length a `stat` of the probe's file by path reports to another
+/// process.
 fn stat_the_path(probe: &Probe) -> Result<u64, String> {
-    fs::metadata(probe.file())
-        .map(|metadata| metadata.len())
-        .map_err(|error| format!("stat failed: {error}"))
+    let output = Command::new("stat")
+        .arg("--format=%s")
+        .arg(probe.file())
+        .output()
+        .map_err(|error| format!("stat did not start: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "stat failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .map_err(|error| format!("stat reported no length: {error}"))
 }
 
 /// What one way of answering for lengths gives every surface that shows one.
-/// Each field was measured on a probe mount of its own.
+/// The appends were measured on a probe mount of their own, each bystander
+/// on one, and the other fields on one between them.
 #[derive(Debug, PartialEq, Eq)]
 struct Isolation {
     /// Whether, after a truncation to nothing, `read()` through the
@@ -1903,10 +1929,10 @@ fn with_atomic_o_trunc_declined_the_process_survives_every_truncation() -> Resul
 }
 
 /// The truncation of an open with `O_TRUNC` names no handle, and neither
-/// does a truncation by path. They can be told apart when names are not
-/// kept: the thread that truncates by path looks the name up first, and the
-/// thread that opens does not look anything up between its open and its
-/// truncation.
+/// does a truncation by path. When names are not kept, a thread that
+/// truncates by the file's own path looks the name up first, and a thread
+/// that opens looks nothing up between its open and its truncation. So the
+/// probe does not take the first for the second.
 #[test]
 fn a_truncation_with_no_handle_can_be_matched_to_its_open_by_thread() -> Result<(), String> {
     let Some(probe) = Probe::mount(never_shorter_and_o_trunc_by_thread())? else {
@@ -2009,6 +2035,13 @@ fn a_node_for_each_open_splits_the_files_identity_and_its_locks() -> Result<(), 
     for (probe, is_split) in [(&split, true), (&whole, false)] {
         let (first, second) = (open_to_write(probe)?, open_to_write(probe)?);
         assert_eq!(inode_of(&first)? != inode_of(&second)?, is_split);
+        let by_path = fs::metadata(probe.file())
+            .map_err(|error| format!("stat failed: {error}"))?
+            .ino();
+        assert_eq!(
+            by_path != inode_of(&first)? && by_path != inode_of(&second)?,
+            is_split
+        );
         assert_eq!(two_opens_both_lock(probe)?, is_split);
     }
     Ok(())
@@ -2193,5 +2226,77 @@ fn racing_opens_by_path_are_all_granted_and_each_reads_its_own_bytes() -> Result
         shared += racers - inodes.len();
     }
     println!("RACING: {shared} of 800 opens shared a node with another");
+    Ok(())
+}
+
+/// Matching by thread can pick the wrong handle. A truncation by path
+/// through `/proc` looks up no name in this filesystem, so it is taken for
+/// the thread's newest open, whichever file it named.
+#[test]
+fn a_truncation_through_proc_is_matched_to_the_wrong_open() -> Result<(), String> {
+    let Some(probe) = Probe::mount(never_shorter_and_o_trunc_by_thread())? else {
+        return Ok(());
+    };
+    let named = open_to_write(&probe)?;
+    let newest = open_to_write(&probe)?;
+    nix::unistd::truncate(&node_path_of(&named), 0)
+        .map_err(|error| format!("truncate through /proc failed: {error}"))?;
+
+    assert_eq!(read_all(&named)?, SAVED);
+    assert_eq!(read_all(&newest)?, b"");
+    Ok(())
+}
+
+/// The path the kernel reports for an open descriptor.
+fn reported_path_of(file: &File) -> Result<String, String> {
+    fs::read_link(node_path_of(file))
+        .map(|path| path.to_string_lossy().into_owned())
+        .map_err(|error| format!("readlink failed: {error}"))
+}
+
+/// Another cost of a node for each open. Once anyone looks the name up
+/// again, the kernel reports an open descriptor's path as deleted, because
+/// the name now belongs to another node.
+#[test]
+fn with_a_node_for_each_open_a_descriptors_path_is_reported_deleted() -> Result<(), String> {
+    let (Some(split), Some(whole)) = (
+        Probe::mount(a_node_for_each_open())?,
+        Probe::mount(staging_rules(Lengths::Own))?,
+    ) else {
+        return Ok(());
+    };
+    for (probe, is_split) in [(&split, true), (&whole, false)] {
+        let path = probe.file().to_string_lossy().into_owned();
+        let reader = File::open(probe.file())
+            .map_err(|error| format!("open for reading failed: {error}"))?;
+        assert_eq!(reported_path_of(&reader)?, path);
+        stat_the_path(probe)?;
+        let expected = if is_split {
+            format!("{path} (deleted)")
+        } else {
+            path
+        };
+        assert_eq!(reported_path_of(&reader)?, expected);
+    }
+    Ok(())
+}
+
+/// What the guard costs a handle whose node is shared: once it is truncated
+/// it is told the saved length, by a seek and by `fstat`.
+#[test]
+fn a_truncated_handle_on_a_guarded_shared_node_is_told_the_saved_end() -> Result<(), String> {
+    let Some(probe) = Probe::mount(a_node_for_each_open_guarded())? else {
+        return Ok(());
+    };
+    let writer = open_to_write(&probe)?;
+    let _shares_its_node = File::open(node_path_of(&writer))
+        .map_err(|error| format!("reopening the descriptor failed: {error}"))?;
+    writer
+        .set_len(0)
+        .map_err(|error| format!("ftruncate failed: {error}"))?;
+
+    assert_eq!(read_all(&writer)?, b"");
+    assert_eq!(end_of(&writer)?, SAVED_END);
+    assert_eq!(size_of(&writer)?, SAVED_END);
     Ok(())
 }
