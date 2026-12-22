@@ -10,19 +10,22 @@ This signpost summarizes direction. It does not create commitments or replace is
 
 ## Where are we going?
 
-**Current gate:** G4a ([#20](https://github.com/flyingrobots/warp-drive/issues/20)). It proves the write path at the mount, over an in-memory file aperture: a save on a valid basis commits, a save on a stale basis is obstructed, and `/.warp/intents/last` reports the receipt. No implementation exists yet.
+The plan is the [ROADMAP](https://github.com/flyingrobots/warp-drive/issues/48) and its two milestones. `taskalisk plan --repo . --human` lists what is ready.
+
+**Current gate:** G4a ([#20](https://github.com/flyingrobots/warp-drive/issues/20)), a milestone of eight tasks. It proves the write path at the mount, over an in-memory file aperture: a save on a valid basis commits, a save on a stale basis is obstructed, and `/.warp/intents/last` reports the receipt. No implementation exists yet. Three tasks are ready: the projection ([#37](https://github.com/flyingrobots/warp-drive/issues/37)), the refusals ([#38](https://github.com/flyingrobots/warp-drive/issues/38)), and the owner's ruling on three proposed rules ([#39](https://github.com/flyingrobots/warp-drive/issues/39)).
 
 The design is [`docs/design/echo-file-aperture-write-path.md`](design/echo-file-aperture-write-path.md), accepted with amendments on 2026-12-21. Echo owns admission and the mount owns the filesystem membrane. The mount proposes a handle's staged bytes on the basis that handle read, and Echo's file aperture answers `Committed`, `Unchanged` or `Obstructed`. The record supersedes decisions 1 to 3 of [`g4a-intent-admission-receipts.md`](design/g4a-intent-admission-receipts.md) and that record's `flush()` and `release()` rules.
 
 Branch `gate/g4a` is kept for reference. Its failing tests were written against the earlier record, and nothing new is built on it.
 
-**Beside it:** Echo revises its `echo-file-aperture` contract to the criteria its owner accepted in flyingrobots/echo#719. Echo records them in its [file aperture topic](https://github.com/flyingrobots/echo/blob/main/docs/topics/FileAperture.md). The parts of G4a that consume a decision wait for that revision, so the mount is not built against types already known to change.
+**Beside it:** Echo revises its `echo-file-aperture` contract to the criteria its owner accepted in flyingrobots/echo#719. Echo records them in its [file aperture topic](https://github.com/flyingrobots/echo/blob/main/docs/topics/FileAperture.md), and the work is the workstream flyingrobots/echo#1743. The parts of G4a that consume a decision wait for that revision, so the mount is not built against types already known to change: admission ([#41](https://github.com/flyingrobots/warp-drive/issues/41)) waits on three Echo tasks and the receipt ([#43](https://github.com/flyingrobots/warp-drive/issues/43)) on a fourth.
 
-**After that:** G4b ([#21](https://github.com/flyingrobots/warp-drive/issues/21)) puts the Echo runtime behind the same aperture. Recovery blocks it: a proposal that Echo refuses has to stay readable after its handle is released.
+**After that:** G4b ([#21](https://github.com/flyingrobots/warp-drive/issues/21)), a milestone of five tasks, puts the Echo runtime behind the same aperture. Recovery blocks it ([#46](https://github.com/flyingrobots/warp-drive/issues/46)): a proposal that Echo refuses has to stay readable after its handle is released. So do the mount's consistency policy ([#29](https://github.com/flyingrobots/warp-drive/issues/29)), its persistence ([#30](https://github.com/flyingrobots/warp-drive/issues/30)) and Echo's runtime binding (flyingrobots/echo#1752).
 
 ## What just shipped?
 
 - **The write-path design is accepted** (PR #32, 2026-12-21). It was measured against Echo before it was written: nineteen tests drive Echo's runtime through a file-aperture binding, and they now live in Echo (flyingrobots/echo#1741). The record carries fifteen invariants, each with the assertion that checks it or the work that owes one.
+- **The plan is filed** (2026-12-21). A ROADMAP ([#48](https://github.com/flyingrobots/warp-drive/issues/48)), two milestones, thirteen new tasks, and frontmatter on the nine older issues. `taskalisk plan` compiles 32 open nodes across this repository and Echo.
 - **METHOD is retired and Taskalisk is the process** (PR #34, 2026-12-21). GitHub issues are the plan. See [`docs/PROCESS.md`](PROCESS.md). `docs/method/` is an archive.
 - **The Echo seam runs in CI** (2026-12-21). Every pull request runs the three `echo-rlib` gates and lints both Echo-backed crates against a pinned Echo commit, and a daily workflow runs the same checks against Echo's `main`. The seam had gone five months without a run. See [How CI runs the seam](topics/echo-observation-seam/README.md#how-ci-runs-the-seam).
 - **Echo seam re-validated, toolchain raised to Rust 1.100.1** (2026-12-21). All three `echo-rlib` gates pass against Echo `845b53191fa4`, 2,788 commits past the commit G3 validated, with no change to the seam's source. The pin moved because Echo's crates now require Rust 1.96.0 and the old 1.90 image could no longer build them. The seam has a living reference at [`docs/topics/echo-observation-seam/`](topics/echo-observation-seam/README.md).
@@ -37,12 +40,14 @@ Branch `gate/g4a` is kept for reference. Its failing tests were written against 
 
 - There is no write path. Every write is refused with `EROFS`. This is the project's thesis and it is unbuilt.
 - Echo disagrees with the accepted contract in three measured places. A valid save of identical bytes commits and makes a competing basis stale. An identical proposal on a stale basis is answered with an earlier writer's commit. The contract's types cannot tell an unknown basis from a stale one. See [Where Echo disagrees with the contract today](design/echo-file-aperture-write-path.md#where-echo-disagrees-with-the-contract-today). Echo's contract revision owes the fixes.
-- None of the eleven open issues carries Taskalisk frontmatter, so `taskalisk plan` compiles an empty graph, and G4a is not yet split into task issues. Both wait on the owner's approval of the exact issue text.
-- The repository has no Git hooks. Nothing lints before a commit or runs tests before a push.
+- G4a cannot finish on this repository's work alone. Its critical path starts with three Echo tasks, and two of the runtime changes Echo owes have no estimate because their approach is not known.
+- Nine older issues carry frontmatter and keep their freehand bodies, so `taskalisk doctor` reports 41 warnings about missing sections and estimates. Each is brought to template shape when it is pulled to be worked on.
+- The repository has no issue templates and none of the `lane:` and `type:` labels the Taskalisk templates name. Issues are filed from the Taskalisk skill's templates and carry GitHub's default labels.
+- The repository has no Git hooks ([#35](https://github.com/flyingrobots/warp-drive/issues/35)). Nothing lints before a commit or runs tests before a push.
 - The new `Echo pinned` checks are not required by branch protection, so a pull request can merge with them red. A failed daily drift run opens no issue; someone has to look at the Actions tab or the failure email.
 - The Echo backend crate has no unit tests. Its refusal branches have never executed under test.
 - `FixtureTree::new()` still mixes fixture data with tree-traversal logic ([#6](https://github.com/flyingrobots/warp-drive/issues/6)), and inode assignment is still sequential and hardcoded ([#22](https://github.com/flyingrobots/warp-drive/issues/22)). G4a defers both on purpose.
 - Two decisions about the Echo mount are open: whether a mount is live or pinned to the coordinate it observed at startup ([#29](https://github.com/flyingrobots/warp-drive/issues/29)), and how the embedded kernel's persistence is made explicit ([#30](https://github.com/flyingrobots/warp-drive/issues/30)).
-- `crates/warp-drive-g0-spike` no longer parses. Its manifest inherits from a workspace that excludes it, so `cargo` fails with "failed to find a workspace root". It is frozen G0 work and nothing builds it.
+- `crates/warp-drive-g0-spike` no longer parses ([#36](https://github.com/flyingrobots/warp-drive/issues/36)). Its manifest inherits from a workspace that excludes it, so `cargo` fails with "failed to find a workspace root". It is frozen G0 work and nothing builds it.
 - A local mount on macOS still does not work on the development machine: macFUSE is installed but not loaded. Linux in Docker remains the authoritative gate runner.
 - The diagnostics ideas are untouched: a doctor command (#8), a trace mode (#9), and a published refusal suite (#10).
