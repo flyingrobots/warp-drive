@@ -9,10 +9,7 @@
 (historical — describes the plan, not necessarily today's exact shape).
 **Test plan:** [`test-plan.md`](test-plan.md).
 
-Every WARP DRIVE mount, regardless of gate or runtime, serves two live
-diagnostic files: `/.warp/stats` and `/.warp/runtime`. Both are synthesized
-on read from in-process state — nothing under `/.warp/` today is backed by
-persisted bytes on disk.
+Every WARP DRIVE mount, regardless of gate or runtime, serves three diagnostic files: `/.warp/stats`, `/.warp/runtime` and `/.warp/intents/last`. All are synthesized from in-process state. Nothing under `/.warp/` today is backed by persisted bytes on disk.
 
 ## `/.warp/stats`
 
@@ -41,7 +38,7 @@ Counter semantics:
 | `getattr_count` | Every `GETATTR`. |
 | `readdir_count` | Every `READDIR`. |
 | `open_count` | Every `OPEN`, both accepted read-only opens and rejected write opens. |
-| `read_count` | Every `READ` **except** a read of `/.warp/stats` itself. |
+| `read_count` | Every `READ` **except** a read of `/.warp/stats` or of `/.warp/intents/last`. |
 | `readlink_count` | Every `READLINK`. |
 | `runtime_observe_count` | Successful `warp_wasm::observe_cbor()` calls the Echo backend made during mount startup. Always `0` for `in-memory`; `2` for the current `echo-rlib` gates (one head observation, one query-projected `/echo/head.json` observation). Does not increment after mount — there is no live refresh yet. |
 | `runtime_observe_error_count` | Always `0` for any mount you can observe: an Echo observation error aborts startup before a mount exists to report from. Not a durable record of failed attempts. |
@@ -87,21 +84,83 @@ Three mechanisms work together, and each is load-bearing on its own:
    20-character field, so the document's byte length never changes as
    counters grow — no race between a cached `stat()` size and a freshly
    grown `read()` body.
-2. **Zero attribute-cache TTL**, for this inode only. Ordinary fixture
+2. **Zero attribute-cache TTL**, for this inode and the receipt's. Ordinary fixture
    files keep a normal 1-second TTL; `/.warp/stats` gets `Duration::ZERO`
    on both its `lookup()` entry reply and `getattr()` attribute reply, so
    the kernel always re-fetches rather than trusting a cached size.
-3. **`FOPEN_DIRECT_IO`** on open, for this inode only. Without it, the
+3. **`FOPEN_DIRECT_IO`** on open, for this inode and the receipt's. Without it, the
    kernel's ordinary page cache could serve a second `read()` from the
    first `open()`'s cached content. This is what actually makes repeated
    reads within one open hit the adapter every time, not just what makes
    the reported size trustworthy.
 
 All three are centralized behind one seam in the adapter
-(`FuseAdapter::live_stats_node`), which also refuses to synthesize
+(`FuseAdapter::live_node`), which also refuses to synthesize
 anything for this inode unless the underlying fixture tree still backs it
 as a regular file — a guessed magic inode number can't get live content it
 isn't entitled to.
+
+## `/.warp/intents/last`
+
+The receipt of the most recent proposal, as one line of JSON ([#43](https://github.com/flyingrobots/warp-drive/issues/43)). A mount started with `--experimental-in-memory-writes` proposes a file when it saves it. No other mount proposes, and there the file always says that nothing was proposed:
+
+```json
+{"schema_version":1,"disposition":"None","because":"nothing has been proposed on this mount"}
+```
+
+This receipt is from a real mount on 2026-12-22, where another writer had saved first. It is laid out here for reading:
+
+```json
+{
+  "schema_version": 1,
+  "disposition": "Obstructed",
+  "obstruction": "StaleBasis",
+  "answers": "first submission",
+  "operation_id": "6020b4678ffb96c570b9000000000001",
+  "site_id": "4f3201f1d573a88b9f9f7c554f4d4dce20727dc56141db33cb9ab86a59ea14f2",
+  "previous_basis": "3ce525c6e7869db16f789f423e0b6010cbb01d1d733712bb0e2763490e0a21ae",
+  "updated_basis": {"unavailable": "Refused", "because": "the proposal was refused"},
+  "input_digest": "8d95ae9d00b33ab568496e87dc31c2a654b6838de2fd479a457ede9b3ba522fb",
+  "result_digest": {"unavailable": "Refused", "because": "the proposal was refused"},
+  "prior_revision": {"unavailable": "UnverifiedBasis", "because": "the basis names no revision the aperture could verify"},
+  "settled_revision": {"unavailable": "Refused", "because": "the proposal was refused"},
+  "runtime": {
+    "reference": {"unavailable": "NoRuntime", "because": "the aperture has no runtime"},
+    "submission": {"unavailable": "NoRuntime", "because": "the aperture has no runtime"},
+    "commit": {"unavailable": "NoRuntime", "because": "the aperture has no runtime"},
+    "state_root_before": {"unavailable": "NoRuntime", "because": "the aperture has no runtime"},
+    "state_root_after": {"unavailable": "NoRuntime", "because": "the aperture has no runtime"}
+  },
+  "tick": {"unavailable": "NoRuntime", "because": "the aperture has no runtime"},
+  "observed_at": {"clock": "host", "unix_ms": 1797971571681},
+  "failure": null,
+  "retry_answer": null
+}
+```
+
+Every receipt has every one of these members. A value that nobody could supply is an object with `unavailable`, the reason's name, and `because`, the reason in words. The mount never fills one in.
+
+| Member | What it is |
+| --- | --- |
+| `disposition` | `Committed`, `Unchanged` or `Obstructed`, as Echo's file aperture decided. `Unknown` when the operation's outcome is not known. `NotSaved` when the proposal failed before it was sent. `None` before anything is proposed. |
+| `obstruction` | The contract's name for the obstruction, or `null`. Two obstructions that reach a program as one errno have different names here. |
+| `answers` | `first submission`, or `retry` when the operation was sent before and ended with no decision. |
+| `operation_id` | The logical identity of the save. A retry keeps it. |
+| `site_id`, `previous_basis`, `input_digest` | What was asked: the file's site, the basis the handle held, and the digest of the proposed bytes. |
+| `updated_basis`, `result_digest`, `prior_revision`, `settled_revision` | What the aperture answered. |
+| `runtime` | The runtime's own identifiers. The in-memory aperture has no runtime. |
+| `tick` | The runtime's settlement position. It is not a time. |
+| `observed_at` | The host's wall clock when the answer arrived. Nothing orders, admits, identifies or replays by it. |
+| `failure` | `null`, or how the proposal ended with no decision: `kind`, `sent`, `save_may_have_landed` and `detail`. |
+| `retry_answer` | `null`, or the obstruction a retry got, with its own `runtime` and `tick`. |
+
+Three things are easy to misread:
+
+- **A proposal that got no decision is not a refused one.** Its disposition is `Unknown` unless it failed before it was sent. The program was told `EIO`. `failure` says whether the save may have landed.
+- **An obstructed retry is not an obstructed save.** The first submission may have been committed and then forgotten, and the retry finds its own save in the way. The disposition stays `Unknown`, and the obstruction is under `retry_answer`.
+- **It is the last proposal only, by anyone.** A program that starts another process may cause a save: see [a `close()` of any copy](../fuse-method-surface/README.md). To see the receipts of two saves, read the file after each. There is no log.
+
+The file is live in the way `/.warp/stats` is, by a zero attribute lifetime and direct I/O. Its length changes. A program that reads it in pieces can get the first piece of one receipt and the second of another when a save falls between them, so read it with one `read()` of 8 KiB or more.
 
 ## `/.warp/runtime`
 
@@ -117,7 +176,7 @@ profile — not a counter file. Minimum shape, both runtimes:
 ```
 
 `schema_version` is `warp_drive_core::WARP_DIAGNOSTICS_SCHEMA_VERSION` — one
-constant shared by both files. There is exactly one place that number is
+constant shared by the three files. There is exactly one place that number is
 defined; nothing hardcodes it independently.
 
 ### The `"gate"` field names the active mount, not payload provenance
@@ -144,6 +203,7 @@ who's mounting right now?).
   and [`GATE_stats-snapshot-seq.md`](../../method/backlog/cool-ideas/GATE_stats-snapshot-seq.md)
   for related deferred ideas (historical backlog location; new ideas go to
   GitHub issues).
+- `/.warp/intents/last` is lost at unmount, and only the most recent receipt is kept. Keeping refused proposals is [#46](https://github.com/flyingrobots/warp-drive/issues/46).
 - `mmap` of `/.warp/stats` is unsupported — direct I/O disables shared
   `mmap` by default for that inode.
 - Snapshots are per-read, not per-open: two reads within the same open can

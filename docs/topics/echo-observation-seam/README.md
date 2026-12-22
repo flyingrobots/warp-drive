@@ -17,7 +17,7 @@ Most of an `echo-rlib` mount does not come through the seam. The backend keeps t
 
 | | |
 | --- | --- |
-| Echo commit | `94e49c8c5b4c` (`origin/main`, 2026-12-22) |
+| Echo commit | `c9e54e578189` (`origin/main`, 2026-12-22) |
 | Echo `ABI_VERSION` | 12 (`echo-wasm-abi/src/kernel_port.rs`) |
 | Echo `rust-version` | 1.96.0 |
 | WARP DRIVE toolchain | 1.100.1 (`rust-toolchain.toml`) |
@@ -38,6 +38,8 @@ The seam source has needed no change at any move of the pin. Echo moved 3,052 co
 From `b2c1cecc6c5f` to `c653ba6ca84d` is one change, [flyingrobots/echo#1754](https://github.com/flyingrobots/echo/pull/1754), and it is the first move that changes a crate WARP DRIVE links. `echo-file-aperture` now answers a content proposal with a typed decision, `Committed`, `Unchanged` or `Obstructed`, where it returned a `Result` whose error doubled as a refusal. WARP DRIVE proposes nothing yet, and what it does call (`observe`, `projection`, and the types they take) is unchanged, so no source here changed either. `ABI_VERSION` is still 12.
 
 From `c653ba6ca84d` to `94e49c8c5b4c` only `echo-file-aperture`, its tests and Echo's documents change. A proposal now carries an operation ID, a causal site bound to the host file site, a capability and a footprint, and a file has to be bound before it can be observed. This is the first move that changed source here: `crates/warp-drive-fuse/src/sites.rs` declares a binding for each content file at mount. The admission task, [#41](https://github.com/flyingrobots/warp-drive/issues/41), is the first to propose, and moved the pin.
+
+From `94e49c8c5b4c` to `c9e54e578189` only `echo-file-aperture`, its tests and Echo's documents change. A receipt now carries the operation, the digest of what was proposed, the revisions, and what a runtime retained, with a reason wherever it has none. [#43](https://github.com/flyingrobots/warp-drive/issues/43) shows it in `/.warp/intents/last`, and moved the pin.
 
 ## The build arrangement
 
