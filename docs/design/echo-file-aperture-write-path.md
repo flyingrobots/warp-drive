@@ -43,7 +43,7 @@ Each row of the second table is part of the owner's ruling of 2026-12-22 on the 
 
 | Ruling | Applied in |
 | --- | --- |
-| The mount issues the operation ID. An operation's identity and its proposal are frozen together at submission. A retry keeps that identity. A new staged state after a settlement gets a new one. Uniqueness, retention and retry semantics are agreed with Echo in flyingrobots/echo#1746. | [Identifiers](#identifiers) |
+| The mount issues the operation ID. An operation's identity and its proposal are frozen together at submission. A retry keeps that identity. A new staged state after a settlement gets a new one. Uniqueness, retention and retry semantics are agreed with Echo in flyingrobots/echo#1746, which merged on 2026-12-22. | [Identifiers](#identifiers) |
 | `flush()` and `fsync()` submit staged content that has no decision. A truncation stages a handle. | [Clean and staged handles](#clean-and-staged-handles), [Close](#close) |
 | A terminally stale handle rejects every later write, truncation and synchronization. Reopening makes a new handle and a new basis. The mount never silently rebases. | [Clean and staged handles](#clean-and-staged-handles) |
 | A terminal obstruction is distinct from an indeterminate settlement. An uncertain outcome keeps its original operation identity while it is reconciled. | [Close](#close) |
@@ -209,7 +209,7 @@ The aperture answers a proposal with one of three decisions. The mount maps them
 
 An obstruction keeps its kind in the receipt: stale basis, unknown basis, footprint conflict, policy denial, missing evidence, or unresolved site. The receipt carries the obstruction Echo returned and never merges two kinds, including where two kinds share an errno.
 
-A malformed request, an infrastructure failure and an indeterminate settlement are not obstructions. They are reported as errors, and a receipt for one says the outcome is not known. It does not say the save was refused. None of them returns `ESTALE`, which would tell a writer its basis was stale when nothing has shown that.
+A malformed request, an infrastructure failure and an indeterminate settlement are not obstructions. They are reported as errors, and a receipt for one says no decision was reached. For an indeterminate settlement it also says the save may have landed. It does not say the save was refused. None of them returns `ESTALE`, which would tell a writer its basis was stale when nothing has shown that.
 
 ### Basis tokens
 
@@ -236,9 +236,18 @@ The mount issues the operation ID, as the owner ruled on 2026-12-22. Only the mo
 
 An operation's identity and its proposal are frozen together when the mount submits them: the ID, the site, the basis and the staged bytes. A retry of that submission sends the same four. A handle gets a new operation ID when it stages a change after a settlement, and not before.
 
-Uniqueness, how long an ID is remembered, and what a retry may assume are agreed with Echo in flyingrobots/echo#1746. Echo's contract fixes the ID's format. This record fixes none of the four.
+Echo's contract fixes the rest. flyingrobots/echo#1746 merged on 2026-12-22 as Echo commit `6b4946fac949`, and its rules are under [Identity and retries](https://github.com/flyingrobots/echo/blob/6b4946fac949fec6b32938d4f7328f6de7e2feac/docs/topics/FileAperture.md#identity-and-retries) in Echo's file-aperture topic. That commit is later than the one WARP DRIVE pins, and the pin moves when the admission task first builds a proposal.
 
-Reusing an operation ID with different input never silently succeeds.
+- **Format.** An operation ID is sixteen opaque bytes. The aperture reads nothing from its value.
+- **Uniqueness.** An ID is unique across the aperture, not for each file. The mount guarantees it never sends one ID with two different inputs. A durable aperture can remember an ID for longer than a mount lives, so a counter that starts again with each mount does not keep that guarantee. How the mount makes its IDs is the admission task's to decide.
+- **Retry.** A retry is the same ID with the same site, basis and bytes. It gets the decision the operation first got, and nothing is written a second time. A retry of an obstructed operation gets the same obstruction.
+- **Reuse.** The same ID with a different site, basis or bytes is refused as a malformed request. It is never answered with the earlier success.
+- **Retention.** The aperture remembers a bounded number of decided operations. The in-memory reference remembers the last 1024, forgets the oldest first, and does not renew a record when it is retried.
+- **After expiry.** A retry whose record is gone is decided as a new operation. It is never applied twice, because a commit moves the basis. A retry of a save that landed is then obstructed as stale.
+
+The last rule reaches the uncertain handle. Its retry gets the first decision only while the aperture still remembers the operation. A handle that retried after more than the retention's worth of other saves could be told `ESTALE` for a save that landed. It is never told a save landed that did not. A mount retries at the handle's next `flush()` or `fsync()`, so on one in-memory aperture that takes 1024 other decided saves between a failed submission and its retry.
+
+Reusing an operation ID with different input never silently succeeds. Echo's reference asserts that now. Echo's runtime does not keep it yet, because it identifies a submission by its bytes: flyingrobots/echo#1750.
 
 The in-memory reference has no submission and no commit. A receipt from it says so. The membrane does not invent a value for either.
 
@@ -400,7 +409,7 @@ Each rule the write path must keep, and the assertion that checks it. "Echo" nam
 | WP-06 | An obstruction moves no basis. | Echo: `an_obstruction_takes_a_tick_and_moves_no_basis`. | Echo asserted. |
 | WP-07 | A token is opaque, several can be valid at once, and one never issued is unknown, not stale. After a restart a token is valid only on recoverable evidence. | Echo: `a_basis_the_host_never_issued_is_unknown_and_nothing_is_submitted`, `tokens_read_at_different_coordinates_are_both_valid_for_an_unwritten_site`, `a_read_at_the_same_coordinate_reissues_the_same_token`, `a_token_from_before_a_restart_is_unknown_until_the_site_is_read_again`, `a_token_the_site_left_before_a_restart_stays_unknown`. | Echo asserted. |
 | WP-08 | A receipt keeps the kind of an obstruction, including where two kinds share an errno. | Echo: `saves_to_two_sites_share_one_commit_and_a_same_site_rival_is_a_footprint_conflict` for the runtime. Mount: G4a acceptance. | Runtime asserted. Contract types contradict it today (`todays_contract_types_cannot_tell_an_unknown_basis_from_a_stale_one`). Mount planned. |
-| WP-09 | Operation, submission and commit IDs are distinct, and an operation ID reused with different input never silently succeeds. | Echo's contract revision. | Planned. Contradicted today. |
+| WP-09 | Operation, submission and commit IDs are distinct, and an operation ID reused with different input never silently succeeds. | Echo reference, at `6b4946fac949`: `an_operation_id_reused_with_different_input_is_refused_and_nothing_changes`, `the_same_operation_id_on_a_second_site_is_refused_as_reuse`, `two_writers_with_one_basis_and_the_same_bytes_get_two_decisions`. | Reference asserted, at an Echo commit later than the pin. Runtime contradicts it today: flyingrobots/echo#1750. |
 | WP-10 | A receipt never carries synthesized evidence, and marks unavailable evidence as unavailable. | Mount: G4a acceptance over the in-memory runtime, which has no runtime identifiers. | Planned. |
 | WP-11 | An obstructed proposal stays recoverable after `release()`: original bytes, proposed bytes, basis, obstruction, provenance. | Mount: acceptance for the recovery task. | Planned. Blocks G4b. |
 | WP-12 | `write()` then `close()` without `fsync()` never loses bytes silently. The close commits them, returns an errno, or leaves them recoverable. | Mount: G4a acceptance, valid basis and stale basis. | Planned. |
@@ -410,7 +419,7 @@ Each rule the write path must keep, and the assertion that checks it. "Echo" nam
 | WP-16 | A truncation stages a handle. A file emptied through `O_TRUNC` or `ftruncate()` and closed is saved as empty. | Mount: acceptance for the admission task ([#41](https://github.com/flyingrobots/warp-drive/issues/41)). | Planned. |
 | WP-17 | A handle whose proposal was obstructed is terminal. Every later `write()`, truncation, `fsync()` and `flush()` on it returns the obstruction's errno, nothing more is submitted, and the same writer saves after it reopens the file. | Mount: acceptance for the admission task. | Planned. |
 | WP-18 | A staged state is submitted once. Repeated flushes with no staging between them send no second submission. | Mount: acceptance for the close task ([#42](https://github.com/flyingrobots/warp-drive/issues/42)), by counting proposals. | Planned. |
-| WP-19 | An operation's identity and its proposal are frozen at submission. A retry after an uncertain outcome sends the same ID and the same proposal, and a change staged after a settlement gets a new ID. | Echo: flyingrobots/echo#1746 for what a retry may assume. Mount: acceptance for the admission task, over an aperture that fails after it accepts a submission. | Planned. |
+| WP-19 | An operation's identity and its proposal are frozen at submission. A retry after an uncertain outcome sends the same ID and the same proposal, and a change staged after a settlement gets a new ID. | Echo reference, at `6b4946fac949`, for what a retry may assume: `a_retry_with_the_same_operation_id_and_input_returns_the_first_decision`, `a_retry_of_an_obstructed_operation_returns_the_same_obstruction`, `a_retry_after_its_record_expired_is_decided_as_a_new_operation`. Mount: acceptance for the admission task, over an aperture that fails after it accepts a submission. | Echo reference asserted, at an Echo commit later than the pin. Mount planned. |
 | WP-20 | Callbacks on one handle are applied one at a time. A proposal never holds part of a write. | Mount: a test of the write session with a `flush()` and a `write()` racing on one handle. | Planned. |
 | WP-21 | An early flush of a staged handle commits what is staged then, and a later save on the same handle is not obstructed by it. | Mount: acceptance for the close task, with a duplicate closed between two writes and with a child spawned between two writes. | Planned. |
 | WP-22 | After an early truncation flush commits and a competing writer then commits, the original writer's final implicit close is obstructed, the shell's exit status is recorded as measured, and the refused proposal is recoverable. | Mount: acceptance for the close task for the status, and for the recovery task ([#46](https://github.com/flyingrobots/warp-drive/issues/46)) for the recovery. | Planned. The recovery half blocks G4b. |
@@ -434,7 +443,8 @@ The ruling of 2026-12-22 leaves four things open that the admission task needs a
 ## Not settled
 
 - **The errno of an obstruction that is not a stale basis.** `ESTALE` is ruled for the stale basis. The in-memory reference can also answer with an unknown basis, and the task that first produces each kind fixes its errno. A footprint conflict is a late writer too and may share `ESTALE`. That is decided when a runtime can produce one.
-- **The errno of a malformed request.** No test can build one today. The first arrives with flyingrobots/echo#1753.
+- **The errno of a malformed request.** Echo's reference can report one since flyingrobots/echo#1746: an operation ID reused with different input. A mount that keeps its own rule never sends one, so the errno matters only as the answer to a mount bug. The admission task fixes it.
+- **How the mount makes an operation ID.** Echo requires sixteen bytes that the mount never reuses with different input, across remounts too. Random bytes from the operating system, or a per-mount random prefix with a counter, would both do. The admission task decides.
 - **Recovery's retention.** How long a kept proposal lives, what bounds the space, and whether Echo should hold refused proposals as history. The investigation under [Recovery](#recovery) owns these.
 - **Create, unlink and rename.** Echo has a create-if-absent operation. Nothing here tests it.
 - **Time in provenance.** Whether a kept proposal records when it was made. The membrane can read a clock, and Echo's deterministic paths may not.
