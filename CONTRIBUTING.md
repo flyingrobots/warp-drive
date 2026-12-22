@@ -50,7 +50,7 @@ Both check the working tree with the commands CI runs. Neither runs an acceptanc
 
 CI's `Dependency checks` job fails when a lockfile holds a crate whose license is not on the allow-list in [`deny.toml`](deny.toml), a crate with a RustSec advisory, a yanked version, or a source other than crates.io and Echo's repository. It can fail on a pull request that changed no dependency, because each run reads the current advisories.
 
-To run it, install the version CI pins with `cargo install --locked cargo-deny@0.22.3`. An older one cannot read `deny.toml`. `cargo deny check` checks the workspace. `scripts/check-dependencies.sh` also checks the two Echo-backed crates and needs the sibling Echo checkout, `../echo-warp-drive`, at the commit the root `Cargo.toml` pins. `crates/warp-drive-g0-spike` has no lockfile and is not checked.
+To run it, install the version CI pins with `cargo install --locked cargo-deny@0.22.3`. Version 0.18.9 cannot read `deny.toml`, because the settings changed since. `cargo deny check` checks the workspace. `scripts/check-dependencies.sh` also checks the two Echo-backed crates and needs the sibling Echo checkout, `../echo-warp-drive`, at the commit the root `Cargo.toml` pins. `crates/warp-drive-g0-spike` has no lockfile and is not checked.
 
 When it fails, the output names the crate and what depends on it:
 
