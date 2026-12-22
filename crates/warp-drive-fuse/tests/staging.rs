@@ -835,27 +835,50 @@ fn fallocate_on_a_write_handle_is_refused_as_unsupported_and_counted() -> Result
 }
 
 /// `copy_file_range` between two files of the mount reaches the mount, which
-/// refuses it as unsupported and counts it.
+/// refuses it as unsupported and counts it. The kernel answers that refusal
+/// by copying with ordinary reads and writes, so the system call succeeds.
+/// The bytes arrive as a `write` and are staged on the target's session like
+/// any other, and nothing is saved.
+///
+/// The source here is a handle that staged bytes of its own, and the copy
+/// does not carry them. It carries the source file's saved bytes, which is
+/// what the mount serves a read that names no lock owner. So a staged handle
+/// is copied from as the file was saved, while a `read()` of the same handle
+/// returns what it staged. This test pins what was seen and does not show
+/// which reads the kernel's copy made.
 #[cfg(target_os = "linux")]
 #[test]
-fn copy_file_range_onto_a_write_handle_is_refused_as_unsupported_and_counted() -> Result<(), String>
-{
+fn copy_file_range_is_refused_by_the_mount_and_the_kernel_then_copies_the_saved_bytes()
+-> Result<(), String> {
     let Some(guard) = staging()? else {
         return Ok(());
     };
-    let source = open_to_read(&guard, "package.json")?;
+    let saved_target = saved(README)?;
+    let saved_source = saved("package.json")?;
+    let source = open_to_write(&guard, "package.json")?;
+    write_at(&source, b"STAGED", 0)?;
     let target = open_to_write(&guard, README)?;
 
     let copied = rustix::fs::copy_file_range(&source, None, &target, None, 16);
 
+    let target_held = read_all(&target)?;
     println!(
         "COPY: copy_file_range returned {copied:?}; the target then held {:?}",
-        String::from_utf8_lossy(&read_all(&target)?)
+        String::from_utf8_lossy(&target_held)
     );
-    assert_eq!(counted(&guard, "copy_file_range_count")?, 1);
+    let snapshot = stats(&guard)?;
+    assert_eq!(count(&snapshot, "copy_file_range_count")?, 1);
+    assert_eq!(count(&snapshot, "write_count")?, 2);
+    assert_eq!(copied.ok(), Some(16));
     assert_eq!(
-        copied.err().map(rustix::io::Errno::raw_os_error),
-        Some(UNSUPPORTED)
+        target_held,
+        written_over(&saved_target, &saved_source[..16], 0)
     );
+    assert_eq!(
+        read_all(&source)?,
+        written_over(&saved_source, b"STAGED", 0)
+    );
+    assert_eq!(refused_with(target.sync_all())?, libc::EIO);
+    assert_eq!(read_all(&open_to_read(&guard, README)?)?, saved_target);
     Ok(())
 }

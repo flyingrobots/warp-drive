@@ -35,6 +35,8 @@ The default workspace compiles one Echo crate: the file-aperture contract, `echo
 
 A mount is read-only unless it is started with `--writable`. A writable mount admits no write yet. It lets mutating calls reach WARP DRIVE, which answers each with a documented errno and counts it in `/.warp/stats`. See [the method surface](docs/topics/fuse-method-surface/README.md#write-adjacent-calls).
 
+Nothing is saved on any mount. An experimental flag beside `--writable`, `--experimental-staging-saves-nothing`, lets a file be opened for writing and holds what is written in memory, apart from every other open of the file, until the handle closes. Then it is discarded, and `fsync()` and `close()` report an error. It exists so the staging half of the write path can be tested before Echo can decide a save. See [the staging capability](docs/topics/fuse-method-surface/README.md#the-staging-capability).
+
 The deep dive is intentionally substrate-agnostic. WARP DRIVE will work
 against any runtime that speaks the [Continuum](#origin) causal-history
 protocol — Echo today, others in principle.

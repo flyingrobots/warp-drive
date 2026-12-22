@@ -69,6 +69,10 @@ A mount process exits when the kernel ends its connection, and the kernel had no
 
 The owner closed the investigation on 2026-12-22 with the hypothesis unmeasured. It is reopened if the hang happens again, and the first thing to record then is where it happened.
 
+**It happened again later that day**, in the same image under OrbStack, in two runs of the staging tests. The limit did its job both times: one test failed after ten seconds and named its mount, and the run went on. The test was a different one each time, and one of the two mounts read-only, so the staging capability is not what does it.
+
+Where it happens was then measured, once. Eight fresh containers each ran the staging tests as root, one test at a time. The four that started testing as soon as the container was up each had exactly one mount whose process outlived its unmount. The four that waited twenty seconds first had none. So in this setup it happens to one mount made in the first seconds of a container's life. That fits the hypothesis if OrbStack builds its view of a container shortly after the container starts. It does not show it, and nothing looked at what OrbStack was doing. It also does not account for the first event, which was in the third repeat of a container that had been running for minutes. Nothing further was measured.
+
 It has not been seen on a GitHub runner. The limit is there so that the next time it happens, wherever it happens, a test fails in ten seconds and says which mount, in place of a run that never ends. The CI jobs have a time limit of their own for the same reason.
 
 ## The `Unavailable` / `Failed` distinction
@@ -136,7 +140,8 @@ The two harnesses serve different needs; neither replaces the other.
   counter and for checking that nothing changed. They move here when a
   third test file needs them.
 - The cause of the one busy unmount is a hypothesis with its mechanism shown and the event itself not reproduced. The retry is what guards against it.
-- What kept ten unmounted mounts' processes alive on 2026-12-21 is a hypothesis, and the event has not been reproduced. The limit on the wait is what guards against it. No test makes a real mount's process outlive its unmount, so the branch of `Drop` that fails the test is covered only through the helper it calls.
+- What keeps an unmounted mount's process alive is a hypothesis. The event comes back under OrbStack for one mount made in a container's first seconds, four times in four, and the cause is still not shown. The limit on the wait is what guards against it, and it turns the event into one failed test. A local run in a fresh container therefore fails one test unless it waits before its first mount. No test makes a real mount's process outlive its unmount on purpose, so the branch of `Drop` that fails the test is covered only through the helper it calls and by those accidents.
+- Whether the acceptance scripts can be caught the same way was not looked at. Each mounts soon after its container starts.
 - Tests in one binary share one process, so any test's spawn copies every other test's open descriptors for a moment. A test must not assert an exact count of a call the kernel sends once for each copy of a descriptor, which today means `flush`.
 - `MountGuard` only knows how to mount the in-memory (`warp-drive-fuse`)
   binary. Nothing here covers the Echo-backed (`warp-drive-fuse-echo`)

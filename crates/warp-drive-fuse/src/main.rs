@@ -12,6 +12,11 @@
 //! lets mutating calls reach the mount, which answers each with the errno
 //! documented in `docs/topics/fuse-method-surface/README.md`.
 //!
+//! `--experimental-staging-saves-nothing`, beside `--writable`, grants an
+//! open for writing and stages what is written in memory for that handle
+//! alone. Nothing is saved: the staged bytes are discarded when the handle
+//! is released. The same document says what each call is answered with.
+//!
 //! G2a/G2b/G3-echo Echo metadata acceptance uses the excluded
 //! `warp-drive-fuse-echo` binary through `cargo xtask acceptance --runtime
 //! echo-rlib`.
@@ -69,12 +74,26 @@ struct Cli {
     /// with a documented errno. No write is admitted yet.
     #[arg(long)]
     writable: bool,
+
+    /// EXPERIMENTAL: stage writes in memory. This saves nothing.
+    ///
+    /// Needs --writable. An open for writing of a content file is granted,
+    /// and what is written through it is kept in memory for that open alone
+    /// to read back. Nothing is saved: fsync and close of a handle that
+    /// wrote fail with EIO, the bytes are discarded when the handle is
+    /// released, and every other open reads the file as it was. On this
+    /// mount no read is served from the page cache and no file can be
+    /// mapped shared. The flag goes away when --writable saves.
+    #[arg(long, requires = "writable")]
+    experimental_staging_saves_nothing: bool,
 }
 
 impl Cli {
     /// The access this command line asks for.
     const fn access(&self) -> MountAccess {
-        if self.writable {
+        if self.experimental_staging_saves_nothing {
+            MountAccess::ExperimentalStagingSavesNothing
+        } else if self.writable {
             MountAccess::Writable
         } else {
             MountAccess::ReadOnly
@@ -146,7 +165,7 @@ fn g3_runtime_json() -> String {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
     use warp_drive_fuse::MountAccess;
 
     use super::Cli;
@@ -181,6 +200,76 @@ mod tests {
         assert_eq!(
             access_of(&["warp-drive-fuse", "--mount", "/mnt/warp", "--writable=no"]),
             None
+        );
+    }
+
+    /// The name of the staging flag, as `clap` knows it.
+    const STAGING_FLAG: &str = "experimental_staging_saves_nothing";
+
+    #[test]
+    fn the_staging_flag_beside_the_writable_flag_turns_staging_on() {
+        assert_eq!(
+            access_of(&[
+                "warp-drive-fuse",
+                "--mount",
+                "/mnt/warp",
+                "--writable",
+                "--experimental-staging-saves-nothing",
+            ]),
+            Some(MountAccess::ExperimentalStagingSavesNothing)
+        );
+    }
+
+    /// Staging is a second flag beside `--writable`. Alone it is a usage
+    /// error, so a read-only mount can never be asked to stage.
+    #[test]
+    fn the_staging_flag_is_refused_without_the_writable_flag() {
+        assert_eq!(
+            access_of(&[
+                "warp-drive-fuse",
+                "--mount",
+                "/mnt/warp",
+                "--experimental-staging-saves-nothing",
+            ]),
+            None
+        );
+    }
+
+    /// `--writable` alone still asks for the mount that refuses every write.
+    #[test]
+    fn the_writable_flag_alone_does_not_turn_staging_on() {
+        assert_eq!(
+            access_of(&["warp-drive-fuse", "--mount", "/mnt/warp", "--writable"]),
+            Some(MountAccess::Writable)
+        );
+    }
+
+    /// Someone who passes the flag expecting saves loses work. Its name and
+    /// both forms of its help say that it saves nothing.
+    #[test]
+    fn the_staging_flags_name_and_help_say_it_saves_nothing() {
+        let command = Cli::command();
+        let flag = command
+            .get_arguments()
+            .find(|argument| argument.get_id() == STAGING_FLAG);
+        assert!(flag.is_some());
+        let Some(flag) = flag else { return };
+
+        let short_help = flag.get_help().map(ToString::to_string);
+        let long_help = flag.get_long_help().map(ToString::to_string);
+
+        assert_eq!(flag.get_long(), Some("experimental-staging-saves-nothing"));
+        assert!(
+            short_help
+                .as_deref()
+                .is_some_and(|help| help.contains("EXPERIMENTAL") && help.contains("saves nothing")),
+            "{short_help:?}"
+        );
+        assert!(
+            long_help
+                .as_deref()
+                .is_some_and(|help| help.contains("Nothing is saved") && help.contains("EIO")),
+            "{long_help:?}"
         );
     }
 }

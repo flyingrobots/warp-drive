@@ -7,7 +7,7 @@
 **Established by:** [`docs/gates/G1.md`](../../gates/G1.md) (the original
 seven read-path methods). Extended by the 2026-07-22 backlog-crunch PR
 (closing issue #23) to make every genuinely-silent `fuser` default
-explicit. Extended on 2026-12-21 by [#38](https://github.com/flyingrobots/warp-drive/issues/38), the first G4a task to touch it: every write-adjacent method is overridden and has one documented reply. The admission task, [#41](https://github.com/flyingrobots/warp-drive/issues/41), extends it next.
+explicit. Extended on 2026-12-21 by [#38](https://github.com/flyingrobots/warp-drive/issues/38), the first G4a task to touch it: every write-adjacent method is overridden and has one documented reply. Extended on 2026-12-22 by [#56](https://github.com/flyingrobots/warp-drive/issues/56): a mount started with [the experimental staging capability](#the-staging-capability) grants an open for writing and stages what is written, and saves nothing. The admission task, [#41](https://github.com/flyingrobots/warp-drive/issues/41), extends it next.
 **Test plan:** [`test-plan.md`](test-plan.md).
 
 `FuseAdapter` (`crates/warp-drive-fuse/src/adapter.rs`) implements
@@ -25,10 +25,10 @@ branch inside several of these, not a new method):
 | Method | What it does |
 | --- | --- |
 | `lookup` | Resolves a child by name against `FixtureTree`; `ENOENT` on miss. |
-| `getattr` | Returns real `FileAttr` for an existing inode; `ENOENT` on miss. A content file's size is the length of its projection in Echo's file aperture, the same source `read` serves from; `EIO` if the aperture cannot give it. |
+| `getattr` | Returns real `FileAttr` for an existing inode; `ENOENT` on miss. A content file's size is the length of its projection in Echo's file aperture, the same source `read` serves from; `EIO` if the aperture cannot give it. With [the staging capability](#the-staging-capability), a call that names a handle with a write session is told the length that session holds. |
 | `readlink` | Returns symlink target bytes; `EINVAL` if the inode isn't a symlink. |
-| `open` | Refuses any open for writing with `EROFS`, on either kind of mount (see [Write-adjacent calls](#write-adjacent-calls)); otherwise grants a stateless handle. |
-| `read` | Returns real byte content. A content file's bytes come from its projection in Echo's file aperture (see [The file-aperture contract](../echo-observation-seam/README.md#the-file-aperture-contract)), and the read fails with `EIO` if the aperture cannot give it. A diagnostic's come from the tree, or from a live `/.warp/stats` snapshot (see the [`.warp/` diagnostics topic](../dotwarp-diagnostics/README.md)). |
+| `open` | Refuses any open for writing with `EROFS`, on a read-only and on a writable mount (see [Write-adjacent calls](#write-adjacent-calls)); otherwise grants a stateless handle. With [the staging capability](#the-staging-capability), an open for writing of a content file is granted and gets a write session. |
+| `read` | Returns real byte content. A content file's bytes come from its projection in Echo's file aperture (see [The file-aperture contract](../echo-observation-seam/README.md#the-file-aperture-contract)), and the read fails with `EIO` if the aperture cannot give it. A diagnostic's come from the tree, or from a live `/.warp/stats` snapshot (see the [`.warp/` diagnostics topic](../dotwarp-diagnostics/README.md)). With [the staging capability](#the-staging-capability), a `read()` call through a handle with a write session returns what that session holds. |
 | `readdir` | Returns real child entries plus `.`/`..`. |
 
 ## Overridden, explicit-and-documented, behaviorally a no-op today
@@ -40,9 +40,11 @@ handles or a real backing store, which describes this mount *today*. The
 override exists so that fact is a written decision instead of an
 unexamined inheritance, and so each has a place to say what changes it:
 
+`release` stopped being a no-op on 2026-12-22 for a mount with [the staging capability](#the-staging-capability), and only there.
+
 | Method | Current behavior | What would make this stop being a no-op |
 | --- | --- | --- |
-| `release` | `reply.ok()` — nothing to release, `open()` never allocates per-handle state. | G4a: file-handle-scoped staged-write state needs real cleanup here. |
+| `release` | `reply.ok()`. On a read-only or a writable mount there is nothing to release, because `open()` allocates no per-handle state. With the staging capability it discards the handle's write session and whatever the session staged. | [#46](https://github.com/flyingrobots/warp-drive/issues/46): staged bytes are kept past `release` for recovery, where today they are discarded. |
 | `opendir` | `reply.opened(FileHandle(0), …)` unconditionally — mirrors `open()`'s pattern; existence/kind validation is `readdir()`'s job, not this method's. | A future gate that gives directory handles their own state (e.g. a cursor). |
 | `releasedir` | `reply.ok()` — same rationale as `release`. | Same trigger as `opendir`. |
 | `statfs` | Reports the real fixture node count (`FixtureTree::node_count()`) for `files`; `blocks`/`bfree`/`bavail` are genuinely `0` — there is no write path, so there truthfully is no free space. | G4a: once writes exist, `blocks`/`bfree`/`bavail` need real values instead of an honest zero. |
@@ -54,6 +56,8 @@ Added by [#38](https://github.com/flyingrobots/warp-drive/issues/38). Every meth
 ### Two kinds of mount
 
 A mount is read-only unless it is started with `--writable` (`MountAccess::Writable` through `mount_tree_with`). Only the in-memory binary, `warp-drive-fuse`, has the flag. The Echo-backed binary calls `mount_tree` and is always read-only.
+
+A writable mount can also be given [the experimental staging capability](#the-staging-capability). It is then mounted, owned and permitted exactly as the Writable column says, and answers some calls from a write session. This section describes a mount without it.
 
 | | Read-only, the default | Writable |
 | --- | --- | --- |
@@ -105,11 +109,80 @@ The table lives in one function, `write_call_reply` in `crates/warp-drive-fuse/s
 
 **A `flush` is not the opener saying it is done.** The kernel sends `flush` when any copy of a descriptor is closed. A process that spawns a child gives the child a copy of every descriptor it holds, and the child closes each one on reaching `exec`. So a `flush` arrives for a file its opener still holds open, and one `open()` can be followed by several. The same happens when a descriptor is duplicated and one copy closed, which is how a shell sets up `command > file`: it opens the file, duplicates the descriptor onto standard output, and closes the original before the command writes a byte. This was seen on 2026-12-21: a test that opened one file and closed it once read `flush_count` as 2, because another test thread had spawned a process in between. Two tests now assert the early `flush`, one by spawning a process and one by closing a duplicate. Today every `flush` gets the same harmless reply. Under the write path it matters: the close rule submits a staged write at `flush`, so it submits a half-written one whenever the writing process spawns a child. The owner ruled for that rule on 2026-12-22 in [#39](https://github.com/flyingrobots/warp-drive/issues/39#issuecomment-7948640263), on the condition that the design says so plainly. It does, under [Early flushes](../../design/echo-file-aperture-write-path.md#early-flushes), and [#42](https://github.com/flyingrobots/warp-drive/issues/42) implements the rule.
 
-**Three calls cannot be reached yet.** `write`, `fallocate` and `copy_file_range` need a descriptor that is open for writing, and the mount refuses every such open. The kernel answers `EBADF` to a write on a read-only descriptor before FUSE is involved. So their replies are fixed and unit-tested, a source test fails if an override is deleted, and no real mount can exercise them until [#56](https://github.com/flyingrobots/warp-drive/issues/56) hands out a handle that is open for writing, behind its experimental capability.
+**Three calls cannot be reached on this mount.** `write`, `fallocate` and `copy_file_range` need a descriptor that is open for writing, and a mount without the staging capability refuses every such open. The kernel answers `EBADF` to a write on a read-only descriptor before FUSE is involved. So on this mount their replies are fixed and unit-tested, and a source test fails if an override is deleted. A mount with [the staging capability](#the-staging-capability) hands out a handle that is open for writing, and all three are tested through a real mount there.
 
-**Root sees the adapter where others see the kernel.** Root passes the kernel's mode check. Opening a diagnostic file for writing is `EACCES` from the kernel for an ordinary user and `EROFS` from the adapter for root.
+**Root sees the adapter where others see the kernel.** Root passes the kernel's mode check. Opening a diagnostic file for writing is `EACCES` from the kernel for an ordinary user and `EROFS` from the adapter for root. With the staging capability the adapter answers root `EACCES` as well.
 
-**What #56 and #41 replace.** On a mount started with the experimental staging capability, #56 replaces `open` for writing on a content file, `write`, and the part of `setattr` that truncates. `flush` and `fsync` on a staged handle return `EIO` there, because nothing can be saved. #41 makes those two submit and moves all of it to `--writable`. Every other row stays until a later gate supports the operation. [What the kernel does around a staged write](#what-the-kernel-does-around-a-staged-write) records what was measured first.
+**What #56 replaced and #41 replaces.** On a mount started with the staging capability, #56 replaced `open` for writing on a content file, `write`, and the part of `setattr` that truncates. `flush` and `fsync` on a staged handle return `EIO` there, because nothing can be saved. #41 makes those two submit and moves all of it to `--writable`. Every other row stays until a later gate supports the operation. [What the kernel does around a staged write](#what-the-kernel-does-around-a-staged-write) records what was measured first.
+
+## The staging capability
+
+Added by [#56](https://github.com/flyingrobots/warp-drive/issues/56) on 2026-12-22. It is experimental, and it saves nothing. It exists so that staging could be built and tested before Echo can decide a save. [#41](https://github.com/flyingrobots/warp-drive/issues/41) removes it when `--writable` saves what it stages.
+
+A mount has the capability when it is started with `--experimental-staging-saves-nothing` beside `--writable`, or with `MountAccess::ExperimentalStagingSavesNothing` through `mount_tree_with`. The flag without `--writable` is a usage error, so a read-only mount cannot be asked to stage. The mount is a writable mount in every respect the table under [Two kinds of mount](#two-kinds-of-mount) lists: the same mount options, owner and modes. A mount started with `--writable` alone is not changed by anything in this section. It still refuses every open for writing.
+
+### Write sessions
+
+An `open()` for writing of a content file is granted and gets a **write session**: the file site and the basis that `open()` read, the bytes the handle holds, and whether a change has been staged on it. The file handle the mount gives the `open()` names the session. Descriptors duplicated from one `open()` share its handle, and so its session. Every `open()` gets a session of its own, two opens of one file included. An open for reading has no session and is given handle 0.
+
+A session is **clean** until a `write()` or a truncation is staged on it, and **staged** from then on. A handle opened with `O_TRUNC` is staged from the start and holds no bytes. A truncation stages its handle whatever it changes, because whether the bytes differ is for the aperture to decide. A write of no bytes stages nothing. A refused change leaves the session exactly as it was, and clean if it was clean.
+
+A session holds at most 16 MiB, `SESSION_BYTE_LIMIT` in `crates/warp-drive-fuse/src/staging.rs`. All the sessions of a mount sit behind one lock. The calls on one session are therefore applied one at a time, and nothing that reads a session sees part of a write. The lock also makes calls on different sessions wait for each other, which costs nothing a fixture file can show and is something #41 has to look at before a call holds it across a proposal.
+
+### What each call is answered with on a mount with the capability
+
+| Call | Reply |
+| --- | --- |
+| `open` for writing, on a content file | Granted, with direct I/O and a new write session. With `O_TRUNC` the session starts staged and empty |
+| `open` for writing, on a diagnostic file | `EACCES`. The kernel gives it to an ordinary user, because the file carries no write bit. Root passes that check and the mount gives the same errno |
+| `open` for writing, on a directory | `EISDIR`, from the kernel |
+| `open` for reading | Granted, with direct I/O and handle 0. No session |
+| `open` for reading with `O_TRUNC` | `EOPNOTSUPP`. A read-only open has no session to stage the truncation on |
+| `read` that names a lock owner, through a handle with a session | What the session holds |
+| Every other `read` | The file's saved bytes |
+| `getattr` that names a handle with a session | The length the session holds |
+| Every other `getattr`, and `lookup` | The saved length. A regular file is given no attribute lifetime, so the kernel asks every time |
+| `write` | Staged on the handle's session. On an `O_APPEND` open it goes to the end of what the session holds, whatever offset the kernel sent. A gap past the end is zero bytes. `EFBIG` when it would end past the limit |
+| `setattr` with a size and the handle of a session, which is what `ftruncate()` sends | Staged on that session: cut, or filled with zero bytes. `EFBIG` for a length past the limit. A time sent with it is ignored, because the mount keeps no times |
+| Every other `setattr`, `truncate()` on a path included | `EOPNOTSUPP`, as on a writable mount |
+| `flush` or `fsync`, on a staged handle | `EIO`. Nothing is saved, and the session keeps what it holds |
+| `flush` or `fsync`, on a clean handle or one with no session | Success |
+| `release` | The handle's session is discarded with whatever it staged |
+| `fallocate` | `EOPNOTSUPP`, as on a writable mount |
+| `copy_file_range` | `EOPNOTSUPP` from the mount. The kernel then makes the copy with reads and writes, and the system call succeeds. See [below](#what-a-staged-handle-reads-that-it-did-not-stage) |
+| `mmap`, shared | `ENODEV`, from the kernel, for every open of every file |
+| `mmap`, private | The kernel grants it. The mapping holds the file's saved bytes, on any open |
+
+Every other call is answered as [the table for a writable mount](#what-each-call-is-answered-with) says. The counters in `/.warp/stats` go on counting each call the adapter is sent, staged or refused.
+
+Each row has a test through a real mount in `crates/warp-drive-fuse/tests/staging.rs`. The mount's own rules are also asserted without a mount, in `crates/warp-drive-fuse/src/staging.rs` for the session and `crates/warp-drive-fuse/src/adapter_staging_tests.rs` for the adapter. The [test plan](test-plan.md) lists them from FUSEM-26.
+
+### The five rules, as built
+
+The [write-path design](../../design/echo-file-aperture-write-path.md#staging-before-admission) drew five rules from [what the kernel does](#what-the-kernel-does-around-a-staged-write). Each is one place in `crates/warp-drive-fuse/src/adapter.rs`.
+
+1. `init` asks the kernel for atomic `O_TRUNC`. A kernel that does not offer it fails the mount.
+2. `open_file` answers every open with direct I/O.
+3. `ttl` gives a regular file no attribute lifetime, and `attr_for` answers a `getattr` for the handle it names.
+4. `stage_write` places a write on an `O_APPEND` open at the end of the session.
+5. `staged_read` serves a session only to a read that names a lock owner.
+
+### What a staged handle reads that it did not stage
+
+A staged handle reads back what it staged with `read()`. Two other ways of reading through it return the file's saved bytes. Both come from the fifth rule, which keeps staged bytes out of the page cache.
+
+- **A private mapping of the handle** holds the saved bytes.
+- **`copy_file_range` from the handle** copies the saved bytes. Measured on 2026-12-22 through a real mount: the mount refused the call and counted it, the kernel made the copy itself, and the sixteen bytes that arrived at the target were the source file's saved bytes, while a `read()` of the same source handle returned what it had staged. Which reads the kernel made for the copy was not looked at. `sendfile` and `splice` were not tried.
+
+Neither shows one open the unsaved bytes of another, which is what the rule is for. Both let a program copy bytes out of its own handle that are not the ones it wrote, with no error. The bytes a `copy_file_range` writes are staged on the target's session like any other write.
+
+### What the capability costs
+
+It falls on every file of the mount, read or written. No `read()` is served from the page cache. No open can be mapped shared, a reader's included, so a tool that maps a file to read it gets `ENODEV`. And every use of a regular file's name is a lookup, because `fuser` gives a name and its attributes one lifetime. A mount without the capability pays none of it.
+
+### Every close of a staged handle fails
+
+`flush` is answered `EIO` for a staged handle, and the kernel sends a `flush` for every close of every copy of the descriptor. So `close()` fails for the writer, for a duplicate of its descriptor, and for the copy a spawned process inherits, which has nobody to tell. The session is not touched by any of them. It is discarded at `release`, when the last copy is closed. That is the honest reply while nothing is saved, and it is loud on purpose. #41 and [#42](https://github.com/flyingrobots/warp-drive/issues/42) replace it with a submission.
 
 ## What the kernel does around a staged write
 
@@ -148,7 +221,7 @@ It ran on Linux 7.2.12 under OrbStack, as root and as an ordinary user, and then
 - The probe has run on two kernels, both recent. Nothing older has been tried. CI runs it on whatever kernel the hosted runner has, and a kernel that behaves differently fails the test for the row it differs on.
 - The lock-owner observation is not a promise the FUSE interface makes. It is the one thing the fifth rule rests on.
 - What a staged truncation does to a mapping another open holds is unmeasured. A test cannot touch a page that was cut away without ending its own process.
-- `fallocate` and `copy_file_range` on a handle that is open for writing have still never reached a filesystem here. The probe does not implement them.
+- The probe does not implement `fallocate` or `copy_file_range`. Both were first sent to a filesystem here by the staging mount's own tests, and [The staging capability](#the-staging-capability) records what came back.
 
 **How `mmap` is called.** `mmap` is an `unsafe` function in `libc`, `rustix` and `memmap2`, and this workspace forbids `unsafe`. The probe uses `vmap`, whose calls to map a file are safe functions. It is a test-only dependency, MIT licensed, and its last release was in March 2024.
 
@@ -171,16 +244,15 @@ of these were silent no-ops and that assumption was stale. None of them changes 
 
 ## Known gaps
 
-- No method here has any notion of a per-file-handle basis, staged
-  writes, or an Intent/Receipt. A writable mount exists and refuses
-  everything; the write half of the membrane is still unbuilt. See the
-  [write-path design](../../design/echo-file-aperture-write-path.md) for
-  what fills it in, starting with admission in
-  [#41](https://github.com/flyingrobots/warp-drive/issues/41).
-- `write`, `fallocate` and `copy_file_range` have never been called through a real mount. Their replies are asserted on the adapter. The pull request for #56 has to add the mount-level assertion for `fallocate` and `copy_file_range`, because it is the first change that can reach them.
-- The kernel facts a staged write depends on are measured on a probe filesystem, on two recent kernels. No mount of WARP DRIVE stages anything yet, so the five rules the design draws from them are untested where they matter.
-- A writable directory says `0755` and then refuses every entry change. A tool that asks `access()` first is told it may create a file there. No real editor has been run against a writable mount. The first task that does is the stale-save demo, [#11](https://github.com/flyingrobots/warp-drive/issues/11).
-- The write-path design's close rule submits a staged write at `flush`. A `flush` also arrives when a spawned child or a duplicated descriptor is closed, while the writer is still writing. Nothing tests what a staged handle does then, because no handle can be staged yet. See "A `flush` is not the opener saying it is done" above.
+- Nothing is saved, on any mount. A mount with the staging capability holds a handle's basis and its staged bytes, and no method proposes them: there is no Intent and no Receipt. A writable mount without the capability refuses everything. See the [write-path design](../../design/echo-file-aperture-write-path.md) for what fills that in, starting with admission in [#41](https://github.com/flyingrobots/warp-drive/issues/41).
+- A session records the basis its `open()` read and nothing compares it with anything yet. Two handles that stage different bytes for one file both keep them until they close, and neither is told the other exists. Telling them is what admission is for.
+- The staging mount's tests make one system call at a time. The session's own lock is tested with two threads writing through one session, in `staging.rs`, without a mount. What two processes see when their calls race through the kernel is untested.
+- The staging mount has run on Linux 7.2.12 under OrbStack, as root and as an ordinary user. CI runs its tests on the hosted runner's kernel as an ordinary user. A kernel that sends a `read()` call with no lock owner would make a staged handle read the saved bytes back, and the tests for a handle reading its own bytes would fail there.
+- `sendfile` and `splice` from a staged handle are untested. `copy_file_range` from one copies the saved bytes, and those two may do the same.
+- What a staged truncation does to a private mapping another open holds is unmeasured, for the reason given under [What is not shown](#what-the-kernel-does-around-a-staged-write).
+- A session's 16 MiB limit is for each handle. Nothing limits how many handles a process opens, so nothing limits the memory a mount can be made to hold. [#46](https://github.com/flyingrobots/warp-drive/issues/46) moves staged bytes out of memory.
+- A writable directory says `0755` and then refuses every entry change. A tool that asks `access()` first is told it may create a file there. No real editor has been run against a writable mount, with or without the capability. An editor that saves by writing a new file and renaming it over the old one is refused at the `create`. The first task that runs one is the stale-save demo, [#11](https://github.com/flyingrobots/warp-drive/issues/11).
+- The write-path design's close rule submits a staged write at `flush`. A `flush` also arrives when a spawned child or a duplicated descriptor is closed, while the writer is still writing. On a staging mount each of those `flush` calls is answered `EIO` and the session is kept, which is tested for a duplicate. What a submission does with an early `flush` is #42. See "A `flush` is not the opener saying it is done" above.
 - The two macOS-only refusals have never run. They compile on macOS and no gate mounts there.
 - `opendir`'s no-validation behavior is only correct because the kernel
   is assumed to call `opendir()` only against inodes it already resolved
