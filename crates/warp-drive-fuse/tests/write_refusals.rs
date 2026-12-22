@@ -567,7 +567,8 @@ fn operations_on_the_diagnostic_files_are_refused_like_any_other() -> Result<(),
     assert_eq!(count(&snapshot, "rename_count")?, 1);
     assert_eq!(count(&snapshot, "setattr_count")?, 1);
     assert_eq!(count(&snapshot, "create_count")?, 1);
-    assert_eq!(names(&warp)?, ["coordinate", "runtime", "stats"]);
+    assert_eq!(names(&warp)?, ["coordinate", "intents", "runtime", "stats"]);
+    assert_eq!(names(&warp.join("intents"))?, ["last"]);
     assert_nothing_changed(&guard)
 }
 
@@ -586,12 +587,30 @@ fn opening_a_diagnostic_file_for_writing_is_refused_for_an_ordinary_user_and_for
         libc::EACCES
     };
 
-    for name in ["stats", "runtime", "coordinate"] {
+    for name in ["stats", "runtime", "coordinate", "intents/last"] {
         let opened = OpenOptions::new()
             .write(true)
             .open(guard.path().join(".warp").join(name));
         assert_eq!(refused_with(opened)?, expected, "/.warp/{name}");
     }
+    assert_nothing_changed(&guard)
+}
+
+/// Every mount has the receipt file. One that saves nothing never proposes,
+/// and the file says that nothing was proposed.
+#[test]
+fn a_mount_that_saves_nothing_has_an_empty_receipt() -> Result<(), String> {
+    let Some(guard) = writable()? else {
+        return Ok(());
+    };
+
+    let receipt = fs::read_to_string(guard.path().join(".warp/intents/last"));
+
+    assert_eq!(
+        receipt.map_err(|e| e.to_string())?,
+        "{\"schema_version\":1,\"disposition\":\"None\",\
+         \"because\":\"nothing has been proposed on this mount\"}\n"
+    );
     assert_nothing_changed(&guard)
 }
 
