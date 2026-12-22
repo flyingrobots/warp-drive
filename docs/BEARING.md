@@ -18,6 +18,7 @@ Read the design on `gate/g4a`, not here. `main` carries an earlier draft of `doc
 
 ## What just shipped?
 
+- **The Echo seam runs in CI** (2026-12-21). Every pull request runs the three `echo-rlib` gates and lints both Echo-backed crates against a pinned Echo commit, and a daily workflow runs the same checks against Echo's `main`. The seam had gone five months without a run. See [How CI runs the seam](topics/echo-observation-seam/README.md#how-ci-runs-the-seam).
 - **Echo seam re-validated, toolchain raised to Rust 1.100.1** (2026-12-21). All three `echo-rlib` gates pass against Echo `845b53191fa4`, 2,788 commits past the commit G3 validated, with no change to the seam's source. The pin moved because Echo's crates now require Rust 1.96.0 and the old 1.90 image could no longer build them. The seam has a living reference at [`docs/topics/echo-observation-seam/`](topics/echo-observation-seam/README.md).
 - **Topic references for the FUSE method surface and the integration test harness** (PRs #25 and #28, 2026-07-23).
 - **`MountGuard` integration test harness** (PRs #26 and #27, 2026-07-23, closes #5): a real mount in `cargo test`, with a missing `/dev/fuse` a visible skip locally and a hard failure in CI.
@@ -29,7 +30,7 @@ Read the design on `gate/g4a`, not here. `main` carries an earlier draft of `doc
 ## What feels wrong?
 
 - There is no write path. Every write is refused with `EROFS`. This is the project's thesis and it is unbuilt.
-- No `echo-rlib` gate runs in CI, because CI has no Echo checkout. The seam went five months without a run, and the first run after that failed to build. Nothing would have reported it.
+- The new `Echo pinned` checks are not required by branch protection, so a pull request can merge with them red. A failed daily drift run opens no issue; someone has to look at the Actions tab or the failure email.
 - The Echo backend crate has no unit tests. Its refusal branches have never executed under test.
 - `FixtureTree::new()` still mixes fixture data with tree-traversal logic ([#6](https://github.com/flyingrobots/warp-drive/issues/6)), and inode assignment is still sequential and hardcoded ([#22](https://github.com/flyingrobots/warp-drive/issues/22)). G4a defers both on purpose.
 - Two decisions about the Echo mount are open: whether a mount is live or pinned to the coordinate it observed at startup ([#29](https://github.com/flyingrobots/warp-drive/issues/29)), and how the embedded kernel's persistence is made explicit ([#30](https://github.com/flyingrobots/warp-drive/issues/30)).

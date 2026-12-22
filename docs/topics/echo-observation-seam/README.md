@@ -21,8 +21,9 @@ Most of an `echo-rlib` mount does not come through it. The backend keeps the G1 
 | WARP DRIVE toolchain | 1.100.1 (`rust-toolchain.toml`) |
 | Acceptance image | `rust:1.100.1-bookworm` |
 | Date | 2026-12-21 |
+| Where the commit is pinned | `echo_ref` under the `echo-seam` job in `.github/workflows/ci.yml` |
 
-All three `echo-rlib` gates passed in the copy-in Docker runner at that commit:
+All three `echo-rlib` gates passed in the copy-in Docker runner at that commit, first by hand and then in CI:
 
 ```text
 G2a GATE PASSED  (38 / 38 assertions)
@@ -34,7 +35,7 @@ The seam source needed no change to pass. Echo moved 2,788 commits between the G
 
 ## The build arrangement
 
-`crates/warp-drive-echo-backend` and `crates/warp-drive-fuse-echo` depend on Echo by path, through a sibling checkout at `../echo-warp-drive`. Both crates are excluded from the workspace (see the root `Cargo.toml`), so `cargo build --workspace`, CI, and the default `Dockerfile` never need Echo to be present.
+`crates/warp-drive-echo-backend` and `crates/warp-drive-fuse-echo` depend on Echo by path, through a sibling checkout at `../echo-warp-drive`. Both crates are excluded from the workspace (see the root `Cargo.toml`), so `cargo build --workspace`, the workspace jobs in CI, and the default `Dockerfile` never need Echo to be present. The CI jobs that do need it check Echo out beside the repository; see [How CI runs the seam](#how-ci-runs-the-seam).
 
 Create the sibling checkout as a worktree of an existing Echo clone:
 
@@ -46,6 +47,24 @@ git -C ../echo worktree add -b warp-drive-seam ../echo-warp-drive origin/main
 The backend enables two `warp-wasm` features: `engine`, and `experimental-warp-drive-g2b`. Echo labels the second one a temporary downstream gate scaffold; it supplies the fixed query that produces `/echo/head.json`.
 
 `cargo xtask acceptance --runtime echo-rlib` never builds from the live checkouts. It copies both repositories into a staging directory without Git metadata, builds an image from the copies, and runs the gate inside it. The details are in [`docs/gates/G2b.md`](../../gates/G2b.md).
+
+## How CI runs the seam
+
+`.github/workflows/echo-seam.yml` is a reusable workflow that takes one input, the Echo ref. It checks WARP DRIVE out to `warp-drive/` and Echo out to `echo-warp-drive/` beside it, which reproduces the sibling layout, and runs four jobs:
+
+- `cargo xtask acceptance --gate <gate> --runtime echo-rlib` for each of `g2a`, `g2b`, and `g3`;
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` for each of the two Echo-backed crates, by manifest.
+
+Two workflows call it:
+
+| Caller | Echo ref | Runs | A failure means |
+| --- | --- | --- | --- |
+| `ci.yml`, job `Echo pinned` | The pinned commit in the table above | Every pull request to `main` and every push to `main` | A change in WARP DRIVE broke the seam |
+| `echo-drift.yml`, job `Echo main` | Echo's `main` | Daily at 09:17 UTC, on demand, and on a pull request that changes either workflow | Echo moved in a way the seam does not survive |
+
+The pinned jobs alone cannot notice Echo moving, because a pinned commit does not move. The drift run exists for that. Before it, Echo raised its `rust-version`, the seam stopped building, and nothing reported it for five months.
+
+To move the pin, change `echo_ref` in `ci.yml` to the new Echo commit's full SHA and update the table above in the same pull request. The `Echo pinned` jobs on that pull request are the validation.
 
 ## What WARP DRIVE calls
 
@@ -100,8 +119,9 @@ That result says the feature builds and behaves on this toolchain. It does not s
 
 ## Known gaps
 
-- CI does not run any `echo-rlib` gate. The sibling checkout is not present there, so these gates are local-only and a regression in the seam is caught only when someone runs them.
-- The backend crate has no unit tests. Its consistency checks are exercised only through the acceptance scripts.
+- Branch protection on `main` does not require the `Echo pinned` checks. They run and report on every pull request, and a pull request can still merge with them red.
+- A failed drift run is reported only as a failed scheduled workflow. It opens no issue. GitHub also stops scheduled workflows in a repository that has had no activity for 60 days.
+- The backend crate has no unit tests. Its consistency checks are exercised only through the acceptance scripts, and `cargo test` on both Echo-backed crates runs zero tests.
 - The embedded kernel is ephemeral: each mount starts a fresh one ([#30](https://github.com/flyingrobots/warp-drive/issues/30)).
 - Whether a mount is live or pinned to the coordinate it observed at startup is undecided ([#29](https://github.com/flyingrobots/warp-drive/issues/29)). Today it is pinned by construction.
 - `experimental-warp-drive-g2b` is a scaffold on Echo's side, not a supported contract. Echo may remove it.

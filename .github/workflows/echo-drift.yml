@@ -1,0 +1,29 @@
+name: Echo drift
+
+# Runs the seam's checks against Echo's `main`, not the commit `ci.yml` pins.
+# A failure here means Echo has moved in a way the seam does not survive. It
+# does not block a pull request. It is the early warning that the pinned
+# commit cannot simply be moved forward.
+#
+# It also runs on a pull request that changes this workflow or the one it
+# calls, so a change to either is exercised before it merges.
+
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/echo-drift.yml
+      - .github/workflows/echo-seam.yml
+
+permissions:
+  contents: read
+
+jobs:
+  echo-main:
+    name: Echo main
+    uses: ./.github/workflows/echo-seam.yml
+    with:
+      echo_ref: main
