@@ -112,6 +112,14 @@ pub(crate) enum SaveError {
 /// Where a session sends a proposal: Echo's file aperture, or a stand-in
 /// that a test controls.
 pub(crate) trait Propose {
+    /// The most bytes the aperture holds in one file, or `None` when it has
+    /// no limit of its own.
+    ///
+    /// Echo's contract names a limit only in the error for content past it,
+    /// and that error leaves the number of the operation undecided for good.
+    /// So whoever connects an aperture has to say its limit here.
+    fn content_limit(&self) -> Option<u64>;
+
     /// Ask for a decision on `proposal`, which is `attempt` at its operation.
     ///
     /// # Errors
@@ -135,8 +143,8 @@ enum State {
     /// What is staged was obstructed, for a reason that is not a stale
     /// basis, and nothing was staged since.
     Refused(FileObstructionReason),
-    /// What is staged was proposed and is longer than the aperture holds in
-    /// one file, and nothing was staged since.
+    /// What is staged is longer than the aperture holds in one file. A save
+    /// of it was asked for, and nothing was staged since.
     TooLarge,
     /// What is staged was proposed under this ID and got no decision.
     Uncertain(FileOperationId),
@@ -359,12 +367,13 @@ impl WriteSession {
     ///
     /// Returns [`SaveError::Stale`] when the session is finished,
     /// [`SaveError::Refused`] when a first submission was obstructed for
-    /// another reason, [`SaveError::TooLarge`] when it was longer than the
-    /// aperture holds, [`SaveError::WindowFull`] when nothing was proposed
+    /// another reason, [`SaveError::TooLarge`] when the content is longer than
+    /// the aperture holds, [`SaveError::WindowFull`] when nothing was proposed
     /// because `ids` has no room, and [`SaveError::Undecided`] when there is
     /// no decision to report. That includes a retry that was obstructed for
-    /// any reason: the first submission may have been saved and forgotten,
-    /// and an obstruction may be its own work.
+    /// any reason. The answer does not say whether it repeats what became of
+    /// the first submission or is an obstruction met while asking about it,
+    /// and only the first of these would settle the operation.
     pub(crate) fn save(
         &mut self,
         ids: &OperationIds,
@@ -372,6 +381,15 @@ impl WriteSession {
     ) -> Result<(), SaveError> {
         match self.state {
             State::Staged => {
+                // Before a number is given: the aperture would never decide
+                // it, and nothing could be acknowledged past it.
+                if aperture
+                    .content_limit()
+                    .is_some_and(|limit| self.byte_len() > limit)
+                {
+                    self.state = State::TooLarge;
+                    return Err(SaveError::TooLarge);
+                }
                 let operation = ids.issue().map_err(|none| match none {
                     NoOperation::WindowFull => SaveError::WindowFull,
                     NoOperation::UsedUp => SaveError::Undecided,
@@ -417,9 +435,10 @@ impl WriteSession {
     /// # Errors
     ///
     /// Returns [`SaveError::TooLarge`] when a first submission was longer than
-    /// the aperture holds. That says for certain that nothing was saved, and
-    /// a shorter change can be. The operation is never finished with, because
-    /// it was never decided.
+    /// the aperture holds although [`Propose::content_limit`] did not say so.
+    /// It is certain that nothing was saved, and a shorter change can be. The
+    /// operation is never finished with, because it was never decided, so an
+    /// aperture whose limit is stated wrongly uses up the window.
     ///
     /// Returns [`SaveError::Undecided`] when there is no decision otherwise. The
     /// session stays uncertain, whatever the error says: one that claims

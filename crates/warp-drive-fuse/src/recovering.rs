@@ -169,7 +169,8 @@ impl Recovery {
                 }
                 Some(slot)
             }
-            // The aperture turned it away before anything was submitted.
+            // The aperture turned it away before anything was submitted, and
+            // had stated no such limit. Its number stays unfinished.
             Err(SaveError::TooLarge) => {
                 let turned_away = kept_as(KeptOutcome::NeverSubmitted, None, receipt);
                 self.keep(session, path, turned_away)
@@ -205,7 +206,14 @@ impl Recovery {
         ids: &OperationIds,
         time: Option<SystemTime>,
     ) -> Option<(Option<FileOperationId>, usize)> {
-        if session.saved() != Err(SaveError::Undecided) {
+        // Content past the limit still has its room when it was never
+        // proposed. When the aperture turned it away, its record has the room.
+        let holds_unkept = match session.saved() {
+            Err(SaveError::Undecided) => true,
+            Err(SaveError::TooLarge) => session.keeping.room.is_some(),
+            Ok(()) | Err(SaveError::Stale | SaveError::Refused(_) | SaveError::WindowFull) => false,
+        };
+        if !holds_unkept {
             self.give_back(session);
             return None;
         }

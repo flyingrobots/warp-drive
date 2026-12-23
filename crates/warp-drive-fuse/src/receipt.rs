@@ -434,7 +434,8 @@ impl Answered {
     }
 
     /// The answer in `receipt`, an obstruction for `reason` that a retry got.
-    /// The first submission may have been saved and forgotten.
+    /// It may be an obstruction met while asking, and not what became of the
+    /// first submission, so the outcome stays unknown.
     fn obstructed_retry(receipt: &FileContentIntentReceipt, reason: FileObstructionReason) -> Self {
         let (runtime, tick) = runtime(&receipt.runtime);
         Self {

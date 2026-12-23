@@ -13,8 +13,8 @@
 //! acknowledges it, and an acknowledgement covers every lower number too. So
 //! the mount acknowledges up to the first operation it is not finished with,
 //! and no further. It is finished with one that was decided, once a refusal
-//! has its recovery record. It is never finished with one whose outcome it
-//! does not know.
+//! has its recovery record. It is never finished with one that got no
+//! decision, whether its outcome is unknown or it was turned away.
 //!
 //! The session has a window. A mount that holds an unfinished operation for
 //! long enough reaches its end, and then has no number to give. The save that

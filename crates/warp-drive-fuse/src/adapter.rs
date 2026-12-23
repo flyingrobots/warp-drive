@@ -247,6 +247,10 @@ struct CountedAperture<'a> {
 }
 
 impl Propose for CountedAperture<'_> {
+    fn content_limit(&self) -> Option<u64> {
+        self.sites.content_limit()
+    }
+
     fn propose(
         &self,
         attempt: Attempt,
@@ -838,10 +842,9 @@ impl FuseAdapter {
     /// `ESTALE` for a finished session, and what [`obstruction_errno`] names
     /// for one that was obstructed for another reason. Returns `EFBIG` for a
     /// change longer than the aperture holds in one file, and `ENOSPC` when
-    /// the mount has too many saves with no known outcome to propose another.
-    /// Returns `EIO` too
-    /// when the session table cannot be used. The session keeps what it
-    /// holds whatever the reply.
+    /// a save that got no decision is too many saves back for the mount to
+    /// propose another. Returns `EIO` too when the session table cannot be
+    /// used. The session keeps what it holds whatever the reply.
     fn sync(&self, call: WriteCall, ino: Ino, handle: FileHandle) -> Result<(), Errno> {
         self.stats.record_write_call(call);
         let saved = self.session(ino, handle, |session| self.save(session, ino, call))?;
@@ -1367,8 +1370,8 @@ fn not_saved(reason: SaveError) -> Errno {
         SaveError::TooLarge => Errno::EFBIG,
         SaveError::WindowFull => {
             tracing::warn!(
-                "did not propose a save, because an earlier one has no known outcome and the \
-                 session of the mount has no room past it"
+                "did not propose a save, because an earlier one got no decision and the session of \
+                 the mount has no room past it"
             );
             Errno::ENOSPC
         }

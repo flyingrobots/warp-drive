@@ -99,6 +99,11 @@ fn causal_site(index: u64) -> CausalSiteId {
 }
 
 impl Propose for ContentSites {
+    /// The in-memory aperture has none. An aperture over Echo's runtime has.
+    fn content_limit(&self) -> Option<u64> {
+        None
+    }
+
     fn propose(
         &self,
         _attempt: Attempt,

@@ -75,6 +75,9 @@ fn sites_holding(bytes: &[u8]) -> Option<ContentSites> {
 struct Scripted {
     sites: ContentSites,
     script: RefCell<VecDeque<Answer>>,
+    /// The most bytes it holds in one file. It says so, and turns longer
+    /// content away whatever the script says.
+    limit: Option<u64>,
     sent: RefCell<Vec<FileContentProposal>>,
     last: LastReceipt,
     /// The first operation this refused by itself. The real aperture never
@@ -93,10 +96,19 @@ impl Scripted {
         Some(Self {
             sites,
             script: RefCell::new(script.iter().copied().collect()),
+            limit: None,
             sent: RefCell::new(Vec::new()),
             last: LastReceipt::new(|| None),
             refused_here: RefCell::new(None),
             receipt: RefCell::new(None),
+        })
+    }
+
+    /// An aperture that decides, and holds at most `limit` bytes in a file.
+    fn holding_at_most(limit: u64) -> Option<Self> {
+        Some(Self {
+            limit: Some(limit),
+            ..Self::answering(&[])?
         })
     }
 
@@ -138,6 +150,10 @@ impl Scripted {
 }
 
 impl Propose for Scripted {
+    fn content_limit(&self) -> Option<u64> {
+        self.limit
+    }
+
     fn propose(
         &self,
         attempt: Attempt,
@@ -145,7 +161,12 @@ impl Propose for Scripted {
     ) -> Result<FileContentIntentReceipt, Unanswered> {
         self.sent.borrow_mut().push(proposal.clone());
         let asked = Asked::by(&proposal, attempt);
-        let answer = self.script.borrow_mut().pop_front();
+        let length = u64::try_from(proposal.bytes.len()).unwrap_or(u64::MAX);
+        let answer = if self.limit.is_some_and(|limit| length > limit) {
+            Some(Answer::TooLarge)
+        } else {
+            self.script.borrow_mut().pop_front()
+        };
         let operation_id = proposal.operation_id;
         let mut refused_here = self.refused_here.borrow_mut();
         if let Some(refused) = *refused_here {
@@ -187,8 +208,8 @@ impl Propose for Scripted {
             }),
             Answer::TooLarge => unanswered(FileProposalError::MalformedRequest(
                 FileApertureError::ContentTooLarge {
-                    len: u64::try_from(proposal.bytes.len()).unwrap_or(u64::MAX),
-                    limit: 1,
+                    len: length,
+                    limit: self.limit.unwrap_or(1),
                 },
             )),
         };
@@ -316,10 +337,9 @@ fn a_lost_answer_is_retried_as_the_same_operation_and_then_settles() {
     }
 }
 
-/// A save lands, its answer is lost, and the aperture has forgotten it by
-/// the time it is retried. The retry then meets the session's own commit and
-/// is called stale. The session must not call that a refusal, because the
-/// file holds its bytes.
+/// A save lands and its answer is lost. The retry meets the session's own
+/// commit and is called stale. The session must not call that a refusal,
+/// because the file holds its bytes.
 #[test]
 fn a_stale_answer_to_a_retry_leaves_the_outcome_unknown() {
     let aperture = Scripted::answering(&[
@@ -445,6 +465,10 @@ struct Collecting {
 }
 
 impl Propose for Collecting {
+    fn content_limit(&self) -> Option<u64> {
+        None
+    }
+
     fn propose(
         &self,
         attempt: Attempt,
@@ -823,8 +847,7 @@ fn a_lost_answer_is_kept_at_the_release_as_unknown() {
     }
 }
 
-/// The aperture forgot the operation and answered its retry as stale. The
-/// record gives that as the retry's answer. It carries the ID both
+/// The aperture answered the retry of an operation as stale. The record gives that as the retry's answer. It carries the ID both
 /// submissions had, and names the callback that made the first.
 #[test]
 fn an_obstructed_retry_is_kept_as_unknown_with_the_retrys_answer() {
@@ -1217,10 +1240,76 @@ fn an_aperture_that_reports_a_full_window_is_asked_again_with_the_same_operation
     assert_eq!(sent[0], sent[1]);
 }
 
-/// Content the aperture has no room for is not saved, for certain. Its bytes
-/// are kept at once, asking again sends nothing, and a shorter change is a
-/// new operation. The one that was turned away was never decided, so nothing
-/// is acknowledged past it.
+/// Content past the aperture's limit is not proposed. It takes no number, so
+/// others go on saving past a whole window, and nothing holds the
+/// acknowledgement back. Content at the limit is saved.
+#[test]
+fn content_past_the_limit_takes_no_number_and_stops_no_other_save() {
+    let (aperture, recovery, ids) = (Scripted::holding_at_most(8), records(4), ids());
+    let writers = aperture
+        .as_ref()
+        .and_then(|aperture| Some((aperture.open()?, aperture.open()?)));
+    assert!(writers.is_some());
+    let (Some(aperture), Some((mut long, mut other))) = (aperture, writers) else {
+        return;
+    };
+    assert_eq!(staged(&recovery, &mut long, b"NINE BYTE"), Ok(()));
+    for _ in 0..2 {
+        let (refused, _) = saved_by(&recovery, &mut long, &ids, &aperture, WriteCall::Fsync);
+        assert_eq!(refused, Err(SaveError::TooLarge));
+    }
+    assert_eq!(long.bytes(), b"NINE BYTE");
+
+    let saves = SESSION_LIMITS.window.get() + 1;
+    for number in 1..=saves {
+        assert_eq!(staged(&recovery, &mut other, &number.to_be_bytes()), Ok(()));
+        let saved = saved_by(&recovery, &mut other, &ids, &aperture, WriteCall::Fsync);
+        assert_eq!(saved, (Ok(()), None), "save {number}");
+    }
+    assert_eq!(ids.finished_through(), saves);
+    assert_eq!(aperture.acknowledged().first(), Some(&(1, 0)));
+
+    let shorter = recovery.change(&mut long, |session| session.truncate(4));
+    assert_eq!(shorter, Ok(()));
+    let decided = saved_by(&recovery, &mut long, &ids, &aperture, WriteCall::Fsync);
+    assert_eq!(decided, (Err(SaveError::Stale), Some(0)), "it was decided");
+}
+
+/// A handle released with content past the limit leaves its bytes in a
+/// record, although nothing was proposed.
+#[test]
+fn content_past_the_limit_is_kept_at_the_release() {
+    let (aperture, recovery, ids) = (Scripted::holding_at_most(8), records(4), ids());
+    let session = aperture.as_ref().and_then(Scripted::open);
+    assert!(session.is_some());
+    let (Some(aperture), Some(mut session)) = (aperture, session) else {
+        return;
+    };
+    assert_eq!(staged(&recovery, &mut session, b"NINE BYTE"), Ok(()));
+    let refused = saved_by(&recovery, &mut session, &ids, &aperture, WriteCall::Flush);
+    assert_eq!(refused, (Err(SaveError::TooLarge), None));
+
+    let kept = recovery.released(&mut session, PATH, &ids, None);
+
+    assert_eq!(kept.map(|(_, slot)| slot), Some(0));
+    let record = recovery.record(0);
+    assert_eq!(
+        record.map(|record| (record.outcome, record.proposed.clone())),
+        Some((KeptOutcome::NeverSubmitted, b"NINE BYTE".to_vec()))
+    );
+    assert!(says(
+        &receipt_of(&recovery, 0),
+        "operation_id",
+        FIRST_UNSUBMITTED
+    ));
+    assert_eq!(used(&recovery), (1, 0));
+}
+
+/// An aperture that stated no limit and still calls content too large was
+/// connected wrongly. The content is not saved, for certain. Its bytes are
+/// kept at once, asking again sends nothing, and a shorter change is a new
+/// operation. The one that was turned away was never decided, so nothing is
+/// acknowledged past it.
 #[test]
 fn content_that_is_too_large_is_kept_and_a_shorter_change_is_a_new_operation() {
     let aperture = Scripted::answering(&[Answer::TooLarge]);

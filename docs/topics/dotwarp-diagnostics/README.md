@@ -168,9 +168,9 @@ Every receipt has every one of these members. A value that nobody could supply i
 
 Three things are easy to misread:
 
-- **A proposal that got no decision is not a refused one.** Its disposition is `Unknown` unless it failed before it was sent. The program was told `EIO`, or `EFBIG` when the content is longer than the aperture holds. `failure` says whether the save may have landed. For an operation the aperture has forgotten it says that it may have, although nothing was sent this time.
+- **A proposal that got no decision is not a refused one.** Its disposition is `Unknown` unless it failed before it was sent. The program was told `EIO`, or `EFBIG` when the aperture turned the content away as too long. `failure` says whether the save may have landed. For an operation the aperture has forgotten it says that it may have, although nothing was sent this time.
 - **An obstructed retry is not reported as an obstructed save.** The mount does not take the answer to a retry for the answer to the first submission. The disposition stays `Unknown`, and the obstruction is under `retry_answer`.
-- **It is the last proposal only, by anyone.** A save that was not proposed, because [too many are unsettled](../fuse-method-surface/README.md#the-in-memory-writes-capability), leaves the receipt as it was. A program that starts another process may cause a save: see [a `close()` of any copy](../fuse-method-surface/README.md). To see the receipts of two saves, read the file after each. There is no log.
+- **It is the last proposal only, by anyone.** A save that was not proposed, because [too many are unsettled or its content is too long](../fuse-method-surface/README.md#the-in-memory-writes-capability), leaves the receipt as it was. A program that starts another process may cause a save: see [a `close()` of any copy](../fuse-method-surface/README.md). To see the receipts of two saves, read the file after each. There is no log.
 
 The file is live in the way `/.warp/stats` is, by a zero attribute lifetime and direct I/O. Its length changes. A program that reads it in pieces can get the first piece of one receipt and the second of another when a save falls between them, so read it with one `read()` of 8 KiB or more.
 
