@@ -3,7 +3,7 @@
 
 # What creating, replacing, renaming and removing a file would propose
 
-**Status:** findings of a bounded investigation, [#85](https://github.com/flyingrobots/warp-drive/issues/85), 2026-12-22. It recommends and decides nothing. Every mount still refuses these calls.
+**Status:** findings of a bounded investigation, [#85](https://github.com/flyingrobots/warp-drive/issues/85), 2026-12-22. It recommends and decides nothing. The owner answered its questions the same day, in [Names in a workspace](../design/workspace-namespace.md). Every mount still refuses these calls.
 **Read against:** Echo at `c9e54e578189`, the commit this repository pins. Every path that starts with `crates/`, `docs/` or `tests/` and has a line number is in Echo at that commit.
 **Tests:** `crates/warp-drive-fuse/tests/namespace_operations.rs` in this repository, on Echo's in-memory file aperture. Nothing is mounted.
 **Traces:** `strace` 6.1 in the Linux test image, on an ordinary directory on `tmpfs`, as root, kernel 7.2.12 (OrbStack, arm64): Git 2.39.5, Vim 9.0, GNU sed 4.9, GNU coreutils 9.1.
