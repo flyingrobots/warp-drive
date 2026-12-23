@@ -43,17 +43,19 @@ The *admitted name* of a site is the name it has in the namespace that was last 
 
 A file that loses its site this way becomes a new file, and counts as having just arrived at the name it has. That matters when Vim's backup name is itself an admitted file: each of the two names then keeps its own site. It is recorded as derived from the site, and it gets an identity of its own if somebody proposes it.
 
+**When several sites left one name**, the one that left it last returns, because its file was the last to be seen there. The others keep their files. They have still left the name, so the next file without a site to arrive there gets the next of them. A site whose file was saved since it left is passed over.
+
+**Names are forgotten** in three ways. A site forgets a name when it returns to it. It forgets all of them when it is back at its admitted name, because then nothing about its name is pending. And being moved by this rule is not leaving: only a call by a program makes a site leave a name. So every step of the rule uses up a name that was left, and it always comes to an end.
+
 When a removal or a rename of the site is admitted, the names it left before are forgotten. A removed site has ended, so a file made under its name afterwards is new. A renamed one has a new admitted name, and its old name is free.
 
 ```mermaid
 flowchart TD
-    A["A file without a site arrives at a name"] --> B{"Did a site leave this name,<br/>with no removal or rename admitted since?"}
-    B -->|No| N["New file, no identity yet"]
-    B -->|Yes| C{"Was the moved file<br/>saved since it left?"}
-    C -->|Yes| N
-    C -->|No| D{"Did somebody ask<br/>for a new identity?"}
+    A["A file without a site arrives at a name"] --> B{"Which sites left this name, and had<br/>no removal, rename or save<br/>admitted since?"}
+    B -->|None| N["New file, no identity yet"]
+    B -->|One or more| D{"Did somebody ask<br/>for a new identity?"}
     D -->|Yes| N
-    D -->|No| E["This file has the site.<br/>The moved one, if it is still there,<br/>is a new file derived from it"]
+    D -->|No| E["This file has the site that left last.<br/>The file that had it, if it is still there,<br/>is a new file derived from it"]
 ```
 
 What it gives for the sequences the owner named, and a few more:
@@ -70,7 +72,10 @@ What it gives for the sequences the owner named, and a few more:
 | `mv foo bar`, a save of `bar` admitted, then a new `foo` | `bar` has the site and `foo` is a new file |
 | `mv foo bar`, then Vim saves `bar` | `bar` has the site. It had left `bar` for `bar~`, and returned |
 | Two files with sites swap names | Each takes its site along. Two renames are pending |
-| Two new files are put under one name in turn | The last one has the site. The first is gone, or is a new file if it was moved away |
+| Two new files are put in turn under a name a site has left | The last one has the site. The first is gone, or is a new file if it was moved away |
+| Two new files are put in turn under a name no site has left | Neither has a site |
+| `foo` moves to `tmp`, `bar` to `foo`, that one on to `qux`, then a new `foo` | The new `foo` has the site that was `bar`, which left the name last. `qux` is derived from it, and `tmp` keeps the site that was `foo` |
+| The same, but the second file goes back to `bar` instead of on to `qux` | The new `foo` has the site that was `foo`. The file at `bar` is home again and keeps its own |
 
 **Why the name wins the ambiguous case.** When Vim saves, both files exist: the original under `x~` and the new one under `x`. The save of the new one is decided at its `fsync` or `close()`, before Vim removes the other. At that moment nothing tells Vim from a person who moved a file away and began an unrelated one. If the moved file kept the site, every save in Vim would begin a new history, and two people who use Vim would never hear that they overwrote each other.
 
@@ -100,12 +105,14 @@ Paths the workspace keeps to itself, `.git` at first, are counted apart. They ar
 | --- | --- | --- |
 | Content of a file that has a site | As today: at `fsync()` and `close()` | Its basis is stale |
 | The same, arriving by a rename over it | By the `rename()`, before it replies | The same, with `ESTALE`. Both names stay as they were |
-| A new file | When somebody asks | The name holds anything at all, identical bytes included |
+| A new file | When somebody asks | The name holds anything at all, identical bytes included, or it held something since the workspace saw it free, also when that is gone again |
 | A removal or a rename | When somebody asks | A file or a name it depends on has moved |
 
 Asking for everything is a batch of separate proposals, and each is reported. It is not atomic.
 
-**A refusal is recorded before the reply.** `sed` removes its temporary file as soon as its rename fails, and then nobody else has the bytes. If there is no room for a record the rename fails with `ENOSPC`, and nothing is proposed.
+**A refusal is recorded before the reply.** `sed` removes its temporary file as soon as its rename fails, and then nobody else has the bytes. So the room for the record cannot be looked for at the rename. The bytes of a new file are a speculative change like any other, and recovery's ruling holds for them: room is reserved before the first of them is accepted, and a write that cannot be reserved for fails with `ENOSPC`. A rename over a file with a site takes the reservation along and needs no more room. Removing the new file gives it back.
+
+A file under a path that stays local has no reservation. A rename that takes one over a file with a site reserves first, and fails with `ENOSPC` when it cannot. Nothing is proposed then, and both files stay.
 
 An open of a file that lost its site keeps working on its own bytes. They are not proposed for the site any more.
 
@@ -117,7 +124,7 @@ An open of a file that lost its site keeps working on its own bytes. They are no
 | NS-02 | A common editor's save of an existing file is a revision of its site, and is refused on a stale basis | Planned: #95, #97 |
 | NS-03 | A file made under a name whose removal was admitted has no site until it is proposed | Planned: #95, #101 |
 | NS-04 | A new file is never proposed by a `close()`, an `fsync()` or a rename to a free name | Planned: #90, #96, #100 |
-| NS-05 | A refused replacement or rename has a readable record before its caller is answered | Planned: #97, #102 |
+| NS-05 | A refused replacement or rename has a readable record before its caller is answered, and never fails for want of room after its bytes were accepted | Planned: #90, #97, #102 |
 | NS-06 | Every name a workspace has not saved is in its report | Planned: #98 |
 | NS-07 | A pending change survives an unmount, or somebody discarded it, on any mount called production | Planned: #103 |
 
@@ -141,6 +148,8 @@ The owner asked for the ambiguous case to be defined. These are the answers of t
 
 - The name wins, for the reason above.
 - An admitted save of the moved file settles it the other way. By then the history has continued under the new name, and moving it back would give `foo` content it never had.
+- When several sites left a name, the last one to leave returns.
+- A site that is back at its admitted name has nothing pending, and a new file elsewhere cannot take it from there.
 - "A name the site has left" includes a name that was only ever given in the workspace. The admitted name alone would make a file that is renamed and then saved in Vim lose its site.
 
 ## Not settled
