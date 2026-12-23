@@ -10,6 +10,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- A save that is refused is kept (#46). On a mount with `--experimental-in-memory-writes`, `/.warp/intents/NNN/` holds the bytes the writer read, the bytes it proposed and the receipt, also after the file is closed and after a shell exited with success. A save whose outcome is not known, and a change that was never sent, are kept when the file is closed, and each record says which it is. `/.warp/intents/index` lists the records, and `last` has a new `record` member that names the one of the last save. **Unmounting destroys every record.** `/.warp/stats` says how many there are, and the process prints how many an unmount destroyed.
+- Room for a record is reserved before a change is accepted (#46). There is room for 64. A `write()`, `ftruncate()` or open with `O_TRUNC` that finds none fails with `ENOSPC` and changes nothing.
 - One CI check, `All required checks`, passes only when every other job of the workflow succeeded (#65). Branch protection on `main` requires it, so `Markdown lint` and `Dependency checks` now block a merge.
 - Gate G4a passed (#45). `docs/gates/G4a.md` has the transcript, what the gate does not prove, the filesystem guarantees the experimental mount does not keep, and the state of each of the write-path design's 27 invariants.
 - `cargo xtask acceptance --gate g4a --runtime in-memory` checks the G4a gate, and CI runs it on every pull request (#44). Two writers hold one file, one save is admitted, the other is refused, and the script reads a receipt for each. It also checks a clean handle, a close without an `fsync`, and the errno of nine operations the mount refuses. `cargo xtask mount --gate g4a` starts the same experimental mount.
