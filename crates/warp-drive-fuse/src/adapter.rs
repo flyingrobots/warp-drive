@@ -58,8 +58,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use echo_file_aperture::{
-    FileApertureError, FileContentIntentReceipt, FileContentProjection, FileContentProposal,
-    FileObstructionReason,
+    FileContentIntentReceipt, FileContentProjection, FileContentProposal, FileObstructionReason,
 };
 use fuser::{
     BsdFileFlags, CopyFileRangeFlags, Errno, FileAttr, FileHandle, FileType, FopenFlags,
@@ -68,9 +67,9 @@ use fuser::{
     ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 use warp_drive_core::{
-    FixtureTree, FixtureTreeError, Ino, KeptProposal, NodeContent, NodeKind, RECOVERY_SLOTS,
-    RecoveryNode, RecoveryPart, RecoveryStore, VirtualNode, WARP_LAST_INTENT_INO,
-    WARP_RECOVERY_INDEX_INO, WARP_STATS_INO,
+    FixtureTree, Ino, KeptProposal, NodeContent, NodeKind, RECOVERY_SLOTS, RecoveryNode,
+    RecoveryPart, RecoveryStore, VirtualNode, WARP_LAST_INTENT_INO, WARP_RECOVERY_INDEX_INO,
+    WARP_STATS_INO,
 };
 
 use crate::locks::{HeldLock, LockKind, Locks};
@@ -248,6 +247,10 @@ struct CountedAperture<'a> {
 }
 
 impl Propose for CountedAperture<'_> {
+    fn content_limit(&self) -> Option<u64> {
+        self.sites.content_limit()
+    }
+
     fn propose(
         &self,
         attempt: Attempt,
@@ -268,8 +271,9 @@ impl FuseAdapter {
     ///
     /// # Errors
     ///
-    /// Returns the aperture's error if a content file cannot be observed.
-    pub(crate) fn new(tree: FixtureTree, stats: MountStats) -> Result<Self, FileApertureError> {
+    /// Returns an error if a content file cannot be observed, or the
+    /// operating system gives no random bytes to name the aperture with.
+    pub(crate) fn new(tree: FixtureTree, stats: MountStats) -> io::Result<Self> {
         let sites = ContentSites::observe(&tree)?;
         Ok(Self::with_sites(tree, stats, sites))
     }
@@ -308,20 +312,21 @@ impl FuseAdapter {
     }
 
     /// The same adapter with in-memory writes: everything [`Self::staging`]
-    /// gives it, and `fsync` proposes what a handle staged, as an operation
-    /// `ids` names. What is saved is gone when the mount is. A change that
-    /// is not saved is kept in `store`, and shown under `/.warp/intents/`.
+    /// gives it, and `fsync` proposes what a handle staged, as an operation in
+    /// a session opened here for this mount alone. What is saved is gone when
+    /// the mount is, and the session with it. A change that is not saved is
+    /// kept in `store`, and shown under `/.warp/intents/`.
     ///
     /// # Errors
     ///
-    /// Returns the tree's error when it cannot hold the recovery slots.
-    pub(crate) fn saving(
-        self,
-        ids: OperationIds,
-        store: impl RecoveryStore + 'static,
-    ) -> Result<Self, FixtureTreeError> {
+    /// Returns an error when the tree cannot hold the recovery slots, or the
+    /// aperture opens no session.
+    pub(crate) fn saving(self, store: impl RecoveryStore + 'static) -> io::Result<Self> {
+        let ids = self.sites.operation_ids()?;
         let mut adapter = self.staging();
-        adapter.tree = std::mem::take(&mut adapter.tree).with_recovery_slots()?;
+        adapter.tree = std::mem::take(&mut adapter.tree)
+            .with_recovery_slots()
+            .map_err(io::Error::other)?;
         if let Some(staging) = &mut adapter.staging {
             staging.saves = Some(Saves {
                 ids,
@@ -800,7 +805,7 @@ impl FuseAdapter {
         let saved = session.save(ids, &aperture);
         if let Some(receipt) = aperture.receipt.take() {
             let operation = receipt.operation();
-            let kept = recovery.answered(session, &self.path_of(ino), call, receipt);
+            let kept = recovery.answered(session, &self.path_of(ino), call, ids, receipt);
             if let Some(slot) = kept {
                 self.last.kept(operation, slot);
             }
@@ -835,9 +840,11 @@ impl FuseAdapter {
     /// Returns `EIO` for a session that holds a change with no decision, and
     /// so for every staged session of a mount that saves nothing. Returns
     /// `ESTALE` for a finished session, and what [`obstruction_errno`] names
-    /// for one that was obstructed for another reason. Returns `EIO` too
-    /// when the session table cannot be used. The session keeps what it
-    /// holds whatever the reply.
+    /// for one that was obstructed for another reason. Returns `EFBIG` for a
+    /// change longer than the aperture holds in one file, and `ENOSPC` when
+    /// a save that got no decision is too many saves back for the mount to
+    /// propose another. Returns `EIO` too when the session table cannot be
+    /// used. The session keeps what it holds whatever the reply.
     fn sync(&self, call: WriteCall, ino: Ino, handle: FileHandle) -> Result<(), Errno> {
         self.stats.record_write_call(call);
         let saved = self.session(ino, handle, |session| self.save(session, ino, call))?;
@@ -1360,6 +1367,14 @@ fn not_saved(reason: SaveError) -> Errno {
     match reason {
         SaveError::Stale => Errno::ESTALE,
         SaveError::Refused(kind) => obstruction_errno(kind),
+        SaveError::TooLarge => Errno::EFBIG,
+        SaveError::WindowFull => {
+            tracing::warn!(
+                "did not propose a save, because an earlier one got no decision and the session of \
+                 the mount has no room past it"
+            );
+            Errno::ENOSPC
+        }
         SaveError::Undecided => Errno::EIO,
     }
 }

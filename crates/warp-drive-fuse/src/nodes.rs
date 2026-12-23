@@ -74,8 +74,9 @@ pub(crate) enum OpenRefusal {
     /// process that mapped the file through this open would be ended when it
     /// read past that length, and no reply to an open can correct it.
     CutShort,
-    /// The node is open and shows an earlier reading of the file than the
-    /// one this open took. Its page cache can hold only one of them.
+    /// The node is open and shows an earlier reading of the file, with other
+    /// bytes than the one this open took. Its page cache can hold only one of
+    /// them.
     ShowsAnother,
     /// The table cannot be used.
     Unavailable,
@@ -204,10 +205,14 @@ impl Nodes {
     /// file when it says so. The node shows that reading from now on, if it
     /// was not showing one.
     ///
+    /// Two readings are compared by their bytes and not by their bases,
+    /// because a save to any other file gives this one a new basis. A node
+    /// shows bytes and proposes nothing: each write session keeps its own.
+    ///
     /// # Errors
     ///
     /// Returns [`OpenRefusal::ShowsAnother`] when the node is open already
-    /// and shows another reading. Returns [`OpenRefusal::CutShort`] when the
+    /// and shows other bytes. Returns [`OpenRefusal::CutShort`] when the
     /// file was saved longer after the kernel looked it up. The caller must
     /// then release the open it counted.
     pub(crate) fn show(
@@ -223,7 +228,7 @@ impl Nodes {
             return Ok(());
         };
         if let Some(shown) = &node.reading {
-            return if shown.basis == reading.basis {
+            return if shown.content_digest == reading.content_digest {
                 Ok(())
             } else {
                 Err(OpenRefusal::ShowsAnother)
@@ -295,7 +300,7 @@ impl Nodes {
             && node
                 .reading
                 .as_ref()
-                .is_some_and(|shown| shown.basis != reading.basis)
+                .is_some_and(|shown| shown.content_digest != reading.content_digest)
         {
             node.reading = Some(Arc::clone(reading));
             // While it was shared the kernel may have been told the older

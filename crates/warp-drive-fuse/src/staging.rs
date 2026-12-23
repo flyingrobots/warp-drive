@@ -31,12 +31,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use echo_file_aperture::{
-    FileBasisToken, FileCapabilityRef, FileContentDecision, FileContentIntentReceipt,
-    FileContentProjection, FileContentProposal, FileObstructionReason, FileOperationId,
-    FileProposalError, FileSiteId,
+    FileApertureError, FileBasisToken, FileCapabilityRef, FileContentDecision,
+    FileContentIntentReceipt, FileContentProjection, FileContentProposal, FileObstructionReason,
+    FileOperationId, FileProposalError, FileSiteId,
 };
 
-use crate::operations::OperationIds;
+use crate::operations::{NoOperation, OperationIds};
 use crate::receipt::{Attempt, Unanswered};
 use crate::recovering::Safekeeping;
 
@@ -61,7 +61,7 @@ const FIRST_HANDLE: u64 = 1;
 /// one has granted this mount anything, so the mount sends one fixed value
 /// that names no grant. A runtime that enforces capabilities has to be given
 /// a real one.
-const NO_GRANT: FileCapabilityRef = FileCapabilityRef::from_bytes([0; 32]);
+pub(crate) const NO_GRANT: FileCapabilityRef = FileCapabilityRef::from_bytes([0; 32]);
 
 /// Where a write goes in what a session holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +97,13 @@ pub(crate) enum SaveError {
     /// The save was obstructed for another reason. The session keeps what it
     /// staged.
     Refused(FileObstructionReason),
+    /// The aperture holds no content this long in one file. Nothing was
+    /// decided, and the session keeps what it staged.
+    TooLarge,
+    /// The mount has too many operations it is not finished with, so this
+    /// save was not proposed. The session keeps what it staged, and the same
+    /// call can save it once there is room.
+    WindowFull,
     /// There is no decision to report. Either none was asked for, or what
     /// was asked got no answer that says whether the save happened.
     Undecided,
@@ -105,6 +112,14 @@ pub(crate) enum SaveError {
 /// Where a session sends a proposal: Echo's file aperture, or a stand-in
 /// that a test controls.
 pub(crate) trait Propose {
+    /// The most bytes the aperture holds in one file, or `None` when it has
+    /// no limit of its own.
+    ///
+    /// Echo's contract names a limit only in the error for content past it,
+    /// and that error leaves the number of the operation undecided for good.
+    /// So whoever connects an aperture has to say its limit here.
+    fn content_limit(&self) -> Option<u64>;
+
     /// Ask for a decision on `proposal`, which is `attempt` at its operation.
     ///
     /// # Errors
@@ -128,6 +143,9 @@ enum State {
     /// What is staged was obstructed, for a reason that is not a stale
     /// basis, and nothing was staged since.
     Refused(FileObstructionReason),
+    /// What is staged is longer than the aperture holds in one file. A save
+    /// of it was asked for, and nothing was staged since.
+    TooLarge,
     /// What is staged was proposed under this ID and got no decision.
     Uncertain(FileOperationId),
     /// The retry of an uncertain proposal was obstructed. That does not say
@@ -245,7 +263,9 @@ impl WriteSession {
                 operation,
                 retry_answered,
             } => Some((operation, Some(retry_answered))),
-            State::Clean | State::Staged | State::Refused(_) | State::Stale => None,
+            State::Clean | State::Staged | State::Refused(_) | State::TooLarge | State::Stale => {
+                None
+            }
         }
     }
 
@@ -258,7 +278,7 @@ impl WriteSession {
     /// outcome.
     pub(crate) const fn takes_changes(&self) -> Result<(), StageError> {
         match self.state {
-            State::Clean | State::Staged | State::Refused(_) => Ok(()),
+            State::Clean | State::Staged | State::Refused(_) | State::TooLarge => Ok(()),
             State::Stale => Err(StageError::Stale),
             State::Uncertain(_) | State::Unresolved { .. } => Err(StageError::Undecided),
         }
@@ -325,6 +345,7 @@ impl WriteSession {
             State::Clean => Ok(()),
             State::Stale => Err(SaveError::Stale),
             State::Refused(reason) => Err(SaveError::Refused(reason)),
+            State::TooLarge => Err(SaveError::TooLarge),
             State::Staged | State::Uncertain(_) | State::Unresolved { .. } => {
                 Err(SaveError::Undecided)
             }
@@ -339,14 +360,20 @@ impl WriteSession {
     /// decision is retried under the ID it had, and since the session took
     /// no change in between, with the same site, basis and bytes.
     ///
+    /// This finishes no operation in `ids`. A refusal is not finished with
+    /// before its recovery record exists, and that is made after this.
+    ///
     /// # Errors
     ///
     /// Returns [`SaveError::Stale`] when the session is finished,
     /// [`SaveError::Refused`] when a first submission was obstructed for
-    /// another reason, and [`SaveError::Undecided`] when there is no
-    /// decision to report. That includes a retry that was obstructed for any
-    /// reason: the first submission may have been saved and forgotten, and
-    /// an obstruction may be its own work.
+    /// another reason, [`SaveError::TooLarge`] when the content is longer than
+    /// the aperture holds, [`SaveError::WindowFull`] when nothing was proposed
+    /// because `ids` has no room, and [`SaveError::Undecided`] when there is
+    /// no decision to report. That includes a retry that was obstructed for
+    /// any reason. The answer does not say whether it repeats what became of
+    /// the first submission or is an obstruction met while asking about it,
+    /// and only the first of these would settle the operation.
     pub(crate) fn save(
         &mut self,
         ids: &OperationIds,
@@ -354,8 +381,20 @@ impl WriteSession {
     ) -> Result<(), SaveError> {
         match self.state {
             State::Staged => {
-                let operation = ids.issue().ok_or(SaveError::Undecided)?;
-                let decision = self.submit(operation, Attempt::First, aperture)?;
+                // Before a number is given: the aperture would never decide
+                // it, and nothing could be acknowledged past it.
+                if aperture
+                    .content_limit()
+                    .is_some_and(|limit| self.byte_len() > limit)
+                {
+                    self.state = State::TooLarge;
+                    return Err(SaveError::TooLarge);
+                }
+                let operation = ids.issue().map_err(|none| match none {
+                    NoOperation::WindowFull => SaveError::WindowFull,
+                    NoOperation::UsedUp => SaveError::Undecided,
+                })?;
+                let decision = self.submit(operation, Attempt::First, ids, aperture)?;
                 match decision {
                     FileContentDecision::Committed { projection }
                     | FileContentDecision::Unchanged { projection } => self.settle(projection),
@@ -368,7 +407,7 @@ impl WriteSession {
                 }
             }
             State::Uncertain(operation) => {
-                let decision = self.submit(operation, Attempt::Retry, aperture)?;
+                let decision = self.submit(operation, Attempt::Retry, ids, aperture)?;
                 match decision {
                     FileContentDecision::Committed { projection }
                     | FileContentDecision::Unchanged { projection } => self.settle(projection),
@@ -380,24 +419,39 @@ impl WriteSession {
                     }
                 }
             }
-            State::Clean | State::Refused(_) | State::Unresolved { .. } | State::Stale => {}
+            State::Clean
+            | State::Refused(_)
+            | State::TooLarge
+            | State::Unresolved { .. }
+            | State::Stale => {}
         }
         self.saved()
     }
 
     /// Send what the session holds to `aperture` as `operation`, and give
-    /// the decision. The session is uncertain until there is one.
+    /// the decision. The session is uncertain until there is one. The
+    /// proposal acknowledges what `ids` is finished with.
     ///
     /// # Errors
     ///
-    /// Returns [`SaveError::Undecided`] when there is no decision. The
+    /// Returns [`SaveError::TooLarge`] when a first submission was longer than
+    /// the aperture holds although [`Propose::content_limit`] did not say so.
+    /// It is certain that nothing was saved, and a shorter change can be. The
+    /// operation is never finished with, because it was never decided, so an
+    /// aperture whose limit is stated wrongly uses up the window.
+    ///
+    /// Returns [`SaveError::Undecided`] when there is no decision otherwise. The
     /// session stays uncertain, whatever the error says: one that claims
     /// nothing was submitted means the mount broke a rule of the contract,
     /// and a mount that did that should not take more work on this handle.
+    /// An aperture that says it does not know the outcome is not saying that
+    /// it refused. The operation is asked about again under its own ID, which
+    /// an aperture never decides a second time.
     fn submit(
         &mut self,
         operation: FileOperationId,
         attempt: Attempt,
+        ids: &OperationIds,
         aperture: &impl Propose,
     ) -> Result<FileContentDecision, SaveError> {
         self.state = State::Uncertain(operation);
@@ -412,11 +466,24 @@ impl WriteSession {
             error: FileProposalError::MalformedRequest(error),
             sent: false,
         })
-        .and_then(|proposal| aperture.propose(attempt, proposal))
+        .and_then(|proposal| {
+            aperture.propose(attempt, proposal.acknowledging(ids.finished_through()))
+        })
         .map(|receipt| receipt.decision)
         .map_err(|Unanswered { error, sent }| {
             tracing::error!(%operation, %error, sent, "a proposal got no decision");
-            SaveError::Undecided
+            match (attempt, error) {
+                (
+                    Attempt::First,
+                    FileProposalError::MalformedRequest(FileApertureError::ContentTooLarge {
+                        ..
+                    }),
+                ) => {
+                    self.state = State::TooLarge;
+                    SaveError::TooLarge
+                }
+                _ => SaveError::Undecided,
+            }
         })
     }
 

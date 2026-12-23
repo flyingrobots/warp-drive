@@ -434,7 +434,8 @@ impl Answered {
     }
 
     /// The answer in `receipt`, an obstruction for `reason` that a retry got.
-    /// The first submission may have been saved and forgotten.
+    /// It may be an obstruction met while asking, and not what became of the
+    /// first submission, so the outcome stays unknown.
     fn obstructed_retry(receipt: &FileContentIntentReceipt, reason: FileObstructionReason) -> Self {
         let (runtime, tick) = runtime(&receipt.runtime);
         Self {
@@ -456,8 +457,14 @@ impl Answered {
                 ("InfrastructureFailure", unanswered.sent)
             }
             FileProposalError::IndeterminateSettlement { .. } => ("IndeterminateSettlement", true),
+            FileProposalError::OutcomeUnknown { .. } => ("OutcomeUnknown", false),
+            FileProposalError::WindowFull { .. } => ("WindowFull", false),
         };
-        let may_have_landed = sent || attempt == Attempt::Retry;
+        // Nothing was submitted for a proposal whose outcome the aperture
+        // does not know. An earlier submission of the operation may have been
+        // saved, also when the mount knows of none.
+        let is_forgotten = matches!(unanswered.error, FileProposalError::OutcomeUnknown { .. });
+        let may_have_landed = sent || attempt == Attempt::Retry || is_forgotten;
         Self {
             failure: format!(
                 "{{\"kind\":\"{kind}\",\"sent\":{sent},\
@@ -552,22 +559,31 @@ fn members(named: &Named, fields: &Answered, time: Option<SystemTime>) -> String
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use echo_file_aperture::{
-        FileApertureError, FileBasisToken, FileCommitId, FileContentDecision, FileContentDigest,
-        FileContentIntentReceipt, FileContentRevision, FileEvidence, FileEvidenceGap,
-        FileEvidenceRef, FileObstructionReason, FileOperationId, FileProposalError,
-        FileRuntimeEvidence, FileSettlementTick, FileSiteId, FileStateRoot, FileSubmissionId,
+        FileApertureError, FileApertureIncarnation, FileBasisToken, FileCommitId,
+        FileContentDecision, FileContentDigest, FileContentIntentReceipt, FileContentRevision,
+        FileEvidence, FileEvidenceGap, FileEvidenceRef, FileObstructionReason, FileOperationId,
+        FileProposalError, FileRuntimeEvidence, FileSessionId, FileSettlementTick, FileSiteId,
+        FileStateRoot, FileSubmissionId,
     };
 
     use super::{Asked, Attempt, LastReceipt, Unanswered, string};
+
+    /// The operation every receipt here is about: the third session of the
+    /// aperture named by sixteen ones, and the first number in it.
+    const fn operation() -> FileOperationId {
+        let aperture = FileApertureIncarnation::from_bytes([1; 16]);
+        FileOperationId::new(FileSessionId::from_parts(aperture, 2), NonZeroU64::MIN)
+    }
 
     /// What every receipt here answers.
     fn asked(attempt: Attempt) -> Asked {
         Asked {
             attempt,
-            operation: FileOperationId::from_bytes([1; 16]),
+            operation: operation(),
             site: FileSiteId::from_bytes([2; 32]),
             basis: FileBasisToken::from_bytes([3; 32]),
             input: FileContentDigest::from_bytes([4; 32]),
@@ -585,7 +601,7 @@ mod tests {
         runtime: FileRuntimeEvidence,
     ) -> Result<FileContentIntentReceipt, Unanswered> {
         Ok(FileContentIntentReceipt {
-            operation_id: FileOperationId::from_bytes([1; 16]),
+            operation_id: operation(),
             site_id: FileSiteId::from_bytes([2; 32]),
             previous_basis: FileBasisToken::from_bytes([3; 32]),
             input_digest: FileContentDigest::from_bytes([4; 32]),
@@ -644,7 +660,7 @@ mod tests {
         let expected = [
             "{\"schema_version\":1,\"disposition\":\"Obstructed\",\"obstruction\":\"StaleBasis\"",
             "\"answers\":\"first submission\"",
-            &format!("\"operation_id\":\"{}\"", "01".repeat(16)),
+            &format!("\"operation_id\":\"{}/2/1\"", "01".repeat(16)),
             &format!("\"site_id\":{}", hex(2)),
             &format!("\"previous_basis\":{}", hex(3)),
             &format!("\"updated_basis\":{gone}"),
@@ -701,6 +717,17 @@ mod tests {
             detail: "no answer".to_owned(),
         };
         let malformed = FileProposalError::MalformedRequest(FileApertureError::LengthOverflow);
+        let too_large = FileProposalError::MalformedRequest(FileApertureError::ContentTooLarge {
+            len: 9,
+            limit: 8,
+        });
+        let forgotten = FileProposalError::OutcomeUnknown {
+            operation_id: operation(),
+        };
+        let full = FileProposalError::WindowFull {
+            operation_id: operation(),
+            last: 0,
+        };
         let first = Attempt::First;
         for (error, was_sent, attempt, disposition, failure) in [
             (
@@ -737,6 +764,28 @@ mod tests {
                 Attempt::Retry,
                 "Unknown",
                 "\"InfrastructureFailure\",\"sent\":false,\"save_may_have_landed\":true",
+            ),
+            (
+                &too_large,
+                true,
+                first,
+                "NotSaved",
+                "\"MalformedRequest\",\"sent\":false,\"save_may_have_landed\":false",
+            ),
+            // An operation the aperture forgot may have been saved.
+            (
+                &forgotten,
+                true,
+                first,
+                "Unknown",
+                "\"OutcomeUnknown\",\"sent\":false,\"save_may_have_landed\":true",
+            ),
+            (
+                &full,
+                true,
+                first,
+                "NotSaved",
+                "\"WindowFull\",\"sent\":false,\"save_may_have_landed\":false",
             ),
         ] {
             let answered = Err(Unanswered {

@@ -38,7 +38,6 @@ use nix::unistd::{Gid, Uid};
 use warp_drive_core::{FixtureTree, InMemoryRecovery};
 
 use crate::adapter::{FuseAdapter, Presentation};
-use crate::operations::OperationIds;
 pub use crate::stats::{GateLabel, MountStats, RuntimeLabel};
 
 /// Whether a mount hands mutating calls to WARP DRIVE.
@@ -137,8 +136,9 @@ impl MountAccess {
 ///
 /// # Errors
 ///
-/// Returns an error if a content file cannot be observed into the aperture,
-/// and any error produced by `fuser::mount2`, including missing FUSE support
+/// Returns an error if a content file cannot be observed into the aperture, if
+/// the operating system gives no random bytes to name that aperture with, and
+/// any error produced by `fuser::mount2`, including missing FUSE support
 /// or mount permission failures.
 pub fn mount_tree(tree: FixtureTree, stats: MountStats, mount: &Path) -> std::io::Result<()> {
     mount_tree_with(tree, stats, mount, MountAccess::ReadOnly)
@@ -150,8 +150,9 @@ pub fn mount_tree(tree: FixtureTree, stats: MountStats, mount: &Path) -> std::io
 /// # Errors
 ///
 /// Returns an error if a content file cannot be observed into the aperture,
-/// if a mount that saves cannot draw the random bytes that name its saves,
-/// and any error produced by `fuser::mount2`, including missing FUSE support
+/// if the operating system gives no random bytes to name that aperture with,
+/// if a mount that saves is given no session to number its saves in, and any
+/// error produced by `fuser::mount2`, including missing FUSE support
 /// or mount permission failures.
 pub fn mount_tree_with(
     tree: FixtureTree,
@@ -159,13 +160,9 @@ pub fn mount_tree_with(
     mount: &Path,
     access: MountAccess,
 ) -> std::io::Result<()> {
-    let adapter = FuseAdapter::new(tree, stats)
-        .map_err(std::io::Error::other)?
-        .presenting(presentation(access));
+    let adapter = FuseAdapter::new(tree, stats)?.presenting(presentation(access));
     let adapter = if access.saves() {
-        adapter
-            .saving(OperationIds::for_new_mount()?, InMemoryRecovery::new())
-            .map_err(std::io::Error::other)?
+        adapter.saving(InMemoryRecovery::new())?
     } else if access.stages() {
         adapter.staging()
     } else {

@@ -19,26 +19,37 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io;
 use std::sync::Mutex;
 
 use echo_file_aperture::{
-    CausalSiteId, FileApertureError, FileBindingScope, FileContentIntentReceipt,
-    FileContentProjection, FileContentProposal, FileProposalError, FileSiteBinding, FileSiteId,
-    HostFileIdentity, HostFileSnapshot, InMemoryFileAperture,
+    CausalSiteId, FileApertureError, FileApertureIncarnation, FileBindingScope,
+    FileContentIntentReceipt, FileContentProjection, FileContentProposal, FileProposalError,
+    FileSessionLimits, FileSiteBinding, FileSiteId, HostFileIdentity, HostFileSnapshot,
+    InMemoryFileAperture,
 };
 use warp_drive_core::{ContentFile, FixtureTree, Ino};
 
+use crate::operations::{OperationIds, new_incarnation};
 use crate::receipt::{Attempt, Unanswered};
 use crate::staging::Propose;
 
 /// Prefix of the platform identity the mount assigns a content file.
 const SITE_IDENTITY_PREFIX: &str = "warp-drive.mount.ino:";
 
+/// How many sessions a mount's aperture holds, and how many operations each
+/// can have that the mount is not finished with. The mount opens the aperture
+/// with these, so it knows when a session has no room.
+pub(crate) const SESSION_LIMITS: FileSessionLimits = FileSessionLimits::DEFAULT;
+
 /// The mount's content files, each observed into Echo's in-memory aperture.
 pub(crate) struct ContentSites {
     /// Behind a lock, because a proposal changes it.
     aperture: Mutex<InMemoryFileAperture>,
     sites: HashMap<Ino, FileSiteId>,
+    /// The content limit a test has this state.
+    #[cfg(test)]
+    pub(crate) stated_limit: Option<u64>,
 }
 
 /// Why a content file has no projection to give.
@@ -91,6 +102,15 @@ fn causal_site(index: u64) -> CausalSiteId {
 }
 
 impl Propose for ContentSites {
+    /// The in-memory aperture has none. An aperture over Echo's runtime has.
+    fn content_limit(&self) -> Option<u64> {
+        #[cfg(test)]
+        if self.stated_limit.is_some() {
+            return self.stated_limit;
+        }
+        None
+    }
+
     fn propose(
         &self,
         _attempt: Attempt,
@@ -109,42 +129,92 @@ impl Propose for ContentSites {
     }
 }
 
+/// An aperture named `incarnation` that holds `files`, each bound to a causal
+/// site of its own, and the host file site of each in their order.
+///
+/// Nothing ends or moves one of these bindings while the mount runs, so the
+/// versions the aperture gives them are not kept.
+fn aperture_over(
+    files: impl IntoIterator<Item = (HostFileIdentity, Vec<u8>)>,
+    incarnation: FileApertureIncarnation,
+    limits: FileSessionLimits,
+) -> Result<(InMemoryFileAperture, Vec<FileSiteId>), FileApertureError> {
+    let mut aperture = InMemoryFileAperture::with_session_limits(MOUNT_SCOPE, incarnation, limits);
+    let mut sites = Vec::new();
+    for (index, (identity, bytes)) in (0_u64..).zip(files) {
+        aperture.declare_binding(FileSiteBinding {
+            scope: MOUNT_SCOPE,
+            host_site: identity.site_id()?,
+            causal_site: causal_site(index),
+        })?;
+        let observed = aperture.observe(HostFileSnapshot::new(identity, bytes)?)?;
+        sites.push(observed.site_id);
+    }
+    Ok((aperture, sites))
+}
+
 impl ContentSites {
     /// Observe every content file of `tree`.
     ///
     /// # Errors
     ///
     /// Returns the aperture's error if a file's identity or bytes cannot be
-    /// encoded.
-    pub(crate) fn observe(tree: &FixtureTree) -> Result<Self, FileApertureError> {
+    /// encoded, and the operating system's if it gives no random bytes to
+    /// name the aperture with.
+    pub(crate) fn observe(tree: &FixtureTree) -> io::Result<Self> {
         Self::observe_files(&tree.content_files())
     }
 
-    /// Observe `files`, giving each a site derived from its inode.
+    /// Observe `files` into a new aperture, giving each a site derived from
+    /// its inode.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::observe`].
+    pub(crate) fn observe_files(files: &[ContentFile<'_>]) -> io::Result<Self> {
+        Self::observe_as(files, new_incarnation()?).map_err(io::Error::other)
+    }
+
+    /// [`Self::observe_files`], into an aperture named `incarnation`.
     ///
     /// # Errors
     ///
     /// Returns the aperture's error if a file's identity or bytes cannot be
     /// encoded.
-    pub(crate) fn observe_files(files: &[ContentFile<'_>]) -> Result<Self, FileApertureError> {
-        let mut aperture = InMemoryFileAperture::new(MOUNT_SCOPE);
-        let mut sites = HashMap::with_capacity(files.len());
-        for (index, file) in (0_u64..).zip(files) {
-            let platform_identity = format!("{SITE_IDENTITY_PREFIX}{}", file.ino.0).into_bytes();
-            let identity = HostFileIdentity::new(file.path.clone(), Some(platform_identity))?;
-            aperture.declare_binding(FileSiteBinding {
-                scope: MOUNT_SCOPE,
-                host_site: identity.site_id()?,
-                causal_site: causal_site(index),
-            })?;
-            let observed =
-                aperture.observe(HostFileSnapshot::new(identity, file.bytes.to_vec())?)?;
-            sites.insert(file.ino, observed.site_id);
-        }
+    pub(crate) fn observe_as(
+        files: &[ContentFile<'_>],
+        incarnation: FileApertureIncarnation,
+    ) -> Result<Self, FileApertureError> {
+        let identified = files
+            .iter()
+            .map(|file| {
+                let platform_identity = format!("{SITE_IDENTITY_PREFIX}{}", file.ino.0);
+                let identity =
+                    HostFileIdentity::new(file.path.clone(), Some(platform_identity.into_bytes()))?;
+                Ok((identity, file.bytes.to_vec()))
+            })
+            .collect::<Result<Vec<_>, FileApertureError>>()?;
+        let (aperture, sites) = aperture_over(identified, incarnation, SESSION_LIMITS)?;
         Ok(Self {
             aperture: Mutex::new(aperture),
-            sites,
+            sites: files.iter().map(|file| file.ino).zip(sites).collect(),
+            #[cfg(test)]
+            stated_limit: None,
         })
+    }
+
+    /// The operation IDs of a mount that saves to this aperture, in sessions
+    /// opened now.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the aperture opened none.
+    pub(crate) fn operation_ids(&self) -> io::Result<OperationIds> {
+        let mut aperture = self
+            .aperture
+            .lock()
+            .map_err(|_| io::Error::other(ProjectionError::Poisoned.to_string()))?;
+        OperationIds::opened_in(&mut *aperture, SESSION_LIMITS.window).map_err(io::Error::other)
     }
 
     /// The site of `ino`, if it is a content file.
@@ -160,15 +230,25 @@ impl ContentSites {
     ///
     /// Each call copies the file's bytes, because the reference aperture
     /// returns an owned projection. Fixture files are small.
+    ///
+    /// The basis it names changes with every save to any file, although this
+    /// one was not written. The older basis stays valid then.
     pub(crate) fn projection(
         &self,
         ino: Ino,
     ) -> Option<Result<FileContentProjection, ProjectionError>> {
         let site = self.site(ino)?;
         Some(match self.aperture.lock() {
-            Ok(aperture) => aperture.projection(site).map_err(ProjectionError::Aperture),
+            Ok(mut aperture) => aperture.projection(site).map_err(ProjectionError::Aperture),
             Err(_) => Err(ProjectionError::Poisoned),
         })
+    }
+
+    /// How many decisions the aperture still holds for the mount.
+    #[cfg(test)]
+    pub(crate) fn remembered_operations(&self) -> Option<usize> {
+        let aperture = self.aperture.lock().ok()?;
+        Some(aperture.remembered_operations())
     }
 
     /// Sites that hold `ino` as a content file the aperture never observed,
@@ -176,8 +256,12 @@ impl ContentSites {
     #[cfg(test)]
     pub(crate) fn with_unobserved_site(ino: Ino) -> Self {
         Self {
-            aperture: Mutex::new(InMemoryFileAperture::new(MOUNT_SCOPE)),
+            aperture: Mutex::new(InMemoryFileAperture::new(
+                MOUNT_SCOPE,
+                FileApertureIncarnation::from_bytes([0; 16]),
+            )),
             sites: HashMap::from([(ino, FileSiteId::from_bytes([0x5a; 32]))]),
+            stated_limit: None,
         }
     }
 }
@@ -185,11 +269,48 @@ impl ContentSites {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::error::Error;
 
-    use echo_file_aperture::{FileContentDigest, FileContentProjection, FileSiteIdentityPosture};
+    use echo_file_aperture::conformance::{CaseFile, Subject, failures};
+    use echo_file_aperture::{
+        FileApertureIncarnation, FileCapabilityRef, FileContentDigest, FileContentProjection,
+        FileSessionLimits, FileSiteIdentityPosture, InMemoryFileAperture,
+    };
     use warp_drive_core::{ContentFile, FixtureTree, Ino, WARP_STATS_INO};
 
-    use super::ContentSites;
+    use super::{ContentSites, aperture_over};
+    use crate::staging::NO_GRANT;
+
+    /// The aperture as a mount opens and fills it, under the capability a
+    /// mount names.
+    struct MountsAperture;
+
+    impl Subject for MountsAperture {
+        type Aperture = InMemoryFileAperture;
+
+        fn open(
+            &self,
+            files: &[CaseFile],
+            limits: FileSessionLimits,
+        ) -> Result<Self::Aperture, Box<dyn Error>> {
+            let files = files
+                .iter()
+                .map(|file| (file.identity.clone(), file.bytes.clone()));
+            let incarnation = FileApertureIncarnation::from_bytes([7; 16]);
+            Ok(aperture_over(files, incarnation, limits)?.0)
+        }
+
+        fn capability(&self) -> FileCapabilityRef {
+            NO_GRANT
+        }
+    }
+
+    /// Echo's own cases for its contract, at the commit this repository pins,
+    /// over an aperture the mount's code opened.
+    #[test]
+    fn the_mounts_aperture_passes_every_case_of_echos_contract() {
+        assert_eq!(failures(&MountsAperture), []);
+    }
 
     /// The sites of `tree`'s content files, or `None` if observing failed —
     /// lets a test fail on an ordinary assertion instead of a banned

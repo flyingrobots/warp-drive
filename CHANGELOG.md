@@ -77,6 +77,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The Echo pin moved from `c9e54e578189` to `b8468ab7be7e`, which has version 2 of the file-aperture contract. A mount with `--experimental-in-memory-writes` opens one session when it starts and numbers every save in it, and each save tells the aperture which earlier ones the mount is finished with. **Breaking:** `operation_id` in `/.warp/intents/` is now `<aperture>/<session>/<number>` and no longer 32 hexadecimal digits.
+- A save whose outcome the aperture has forgotten stays unknown and returns `EIO`. It is asked about again under its own ID and never sent as a new save.
+- `fsync()` and `close()` have two new errors on that mount. `ENOSPC` means that too many saves followed one that got no decision, so this one was not proposed. `EFBIG` means that the content is longer than the aperture holds. It is found before the save is proposed, so it stops no other save. Neither loses the bytes, and the in-memory aperture causes neither by itself.
+- The receipt of a stale save now names the revision its basis stood for in `prior_revision`, where it said `UnverifiedBasis`.
 - The design records the owner's ruling on a production writable mount (#72). An unsaved change is private to a named workspace, beside a read-only committed view. A workspace takes in outside changes only through an explicit refresh, and nothing is rebased silently. Three invariants are new: WP-28, WP-29 and WP-30. Nothing of it is built, and `--writable` still refuses every open for writing.
 - `docs/design/workspace-namespace.md` records the owner's ruling on creating, replacing, renaming and removing files in a workspace, and defines which file keeps an identity when a file and its replacement both survive. The work is split into #90, #95 to #103, and flyingrobots/echo#1770 to flyingrobots/echo#1774.
 - CI lints test code. The `Clippy + fmt` check runs `cargo clippy --workspace --all-targets -- -D warnings`, where it had linted only library and binary code. The tests were already clean under it on Linux and macOS.

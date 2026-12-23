@@ -118,7 +118,7 @@ The receipt of the most recent proposal, as one line of JSON ([#43](https://gith
 {"schema_version":1,"disposition":"None","because":"nothing has been proposed on this mount"}
 ```
 
-This receipt is from a real mount on 2026-12-22, where another writer had saved first. It is laid out here for reading:
+This receipt is from a real mount on 2026-12-23, where another writer had saved first. It is laid out here for reading:
 
 ```json
 {
@@ -126,13 +126,13 @@ This receipt is from a real mount on 2026-12-22, where another writer had saved 
   "disposition": "Obstructed",
   "obstruction": "StaleBasis",
   "answers": "first submission",
-  "operation_id": "6020b4678ffb96c570b9000000000001",
+  "operation_id": "86741830c4e717e00359c224db3983f0/0/2",
   "site_id": "4f3201f1d573a88b9f9f7c554f4d4dce20727dc56141db33cb9ab86a59ea14f2",
-  "previous_basis": "3ce525c6e7869db16f789f423e0b6010cbb01d1d733712bb0e2763490e0a21ae",
+  "previous_basis": "da5aeb4075d571d98fe62aa62750d439c7e5a7a9523dfc9ea611ce0c3c4515b7",
   "updated_basis": {"unavailable": "Refused", "because": "the proposal was refused"},
-  "input_digest": "8d95ae9d00b33ab568496e87dc31c2a654b6838de2fd479a457ede9b3ba522fb",
+  "input_digest": "cb46da7993204ff0dcffcf2817850e3a0b02abbd0fa542f07d0463981dd2d2df",
   "result_digest": {"unavailable": "Refused", "because": "the proposal was refused"},
-  "prior_revision": {"unavailable": "UnverifiedBasis", "because": "the basis names no revision the aperture could verify"},
+  "prior_revision": "fd03f8de400fec02a771d57a4aeb6b420743b7f7c67d8c86b82dda795cb936b2",
   "settled_revision": {"unavailable": "Refused", "because": "the proposal was refused"},
   "runtime": {
     "reference": {"unavailable": "NoRuntime", "because": "the aperture has no runtime"},
@@ -142,7 +142,7 @@ This receipt is from a real mount on 2026-12-22, where another writer had saved 
     "state_root_after": {"unavailable": "NoRuntime", "because": "the aperture has no runtime"}
   },
   "tick": {"unavailable": "NoRuntime", "because": "the aperture has no runtime"},
-  "observed_at": {"clock": "host", "unix_ms": 1797971571681},
+  "observed_at": {"clock": "host", "unix_ms": 1798049692913},
   "failure": null,
   "retry_answer": null,
   "record": "/.warp/intents/000"
@@ -156,21 +156,21 @@ Every receipt has every one of these members. A value that nobody could supply i
 | `disposition` | `Committed`, `Unchanged` or `Obstructed`, as Echo's file aperture decided. `Unknown` when the operation's outcome is not known. `NotSaved` when the proposal failed before it was sent. `None` before anything is proposed. `NeverSubmitted` only in the receipt of a recovery record. |
 | `obstruction` | The contract's name for the obstruction, or `null`. Two obstructions that reach a program as one errno have different names here. |
 | `answers` | `first submission`, or `retry` when the operation was sent before and ended with no decision. |
-| `operation_id` | The logical identity of the save. A retry keeps it. |
+| `operation_id` | The logical identity of the save, as `<aperture>/<session>/<number>`. The aperture part is new with each mount, the session is `0`, and the number counts the mount's saves from one. A retry keeps the whole of it. In the record of a change that was never sent the session is `1`, in which nothing is ever sent. |
 | `site_id`, `previous_basis`, `input_digest` | What was asked: the file's site, the basis the handle held, and the digest of the proposed bytes. |
 | `updated_basis`, `result_digest`, `prior_revision`, `settled_revision` | What the aperture answered. |
 | `runtime` | The runtime's own identifiers. The in-memory aperture has no runtime. |
 | `tick` | The runtime's settlement position. It is not a time. |
 | `observed_at` | The host's wall clock when the answer arrived. Nothing orders, admits, identifies or replays by it. |
-| `failure` | `null`, or how the proposal ended with no decision: `kind`, `sent`, `save_may_have_landed` and `detail`. |
+| `failure` | `null`, or how the proposal ended with no decision: `kind`, `sent`, `save_may_have_landed` and `detail`. The kind is `MalformedRequest`, `InfrastructureFailure`, `IndeterminateSettlement`, `WindowFull`, or `OutcomeUnknown` for an operation the aperture has forgotten. |
 | `retry_answer` | `null`, or the obstruction a retry got, with its own `runtime` and `tick`. |
 | `record` | Where the [recovery record](../write-path-recovery/README.md#what-is-built) of the save is, as a path in the mount. `null` when the file was saved. Unavailable as `StillOpen` while the outcome is not known and the file is open. |
 
 Three things are easy to misread:
 
-- **A proposal that got no decision is not a refused one.** Its disposition is `Unknown` unless it failed before it was sent. The program was told `EIO`. `failure` says whether the save may have landed.
-- **An obstructed retry is not an obstructed save.** The first submission may have been committed and then forgotten, and the retry finds its own save in the way. The disposition stays `Unknown`, and the obstruction is under `retry_answer`.
-- **It is the last proposal only, by anyone.** A program that starts another process may cause a save: see [a `close()` of any copy](../fuse-method-surface/README.md). To see the receipts of two saves, read the file after each. There is no log.
+- **A proposal that got no decision is not a refused one.** Its disposition is `Unknown` unless it failed before it was sent. The program was told `EIO`, or `EFBIG` when the aperture turned the content away as too long. `failure` says whether the save may have landed. For an operation the aperture has forgotten it says that it may have, although nothing was sent this time.
+- **An obstructed retry is not reported as an obstructed save.** The mount does not take the answer to a retry for the answer to the first submission. The disposition stays `Unknown`, and the obstruction is under `retry_answer`.
+- **It is the last proposal only, by anyone.** A save that was not proposed, because [too many are unsettled or its content is too long](../fuse-method-surface/README.md#the-in-memory-writes-capability), leaves the receipt as it was. A program that starts another process may cause a save: see [a `close()` of any copy](../fuse-method-surface/README.md). To see the receipts of two saves, read the file after each. There is no log.
 
 The file is live in the way `/.warp/stats` is, by a zero attribute lifetime and direct I/O. Its length changes. A program that reads it in pieces can get the first piece of one receipt and the second of another when a save falls between them, so read it with one `read()` of 8 KiB or more.
 

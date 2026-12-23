@@ -17,12 +17,12 @@ Most of an `echo-rlib` mount does not come through the seam. The backend keeps t
 
 | | |
 | --- | --- |
-| Echo commit | `c9e54e578189` (`origin/main`, 2026-12-22) |
+| Echo commit | `b8468ab7be7e` (`origin/main`, 2026-12-23) |
 | Echo `ABI_VERSION` | 12 (`echo-wasm-abi/src/kernel_port.rs`) |
 | Echo `rust-version` | 1.96.0 |
 | WARP DRIVE toolchain | 1.100.1 (`rust-toolchain.toml`) |
 | Acceptance image | `rust:1.100.1-bookworm` |
-| Date | 2026-12-22 |
+| Date | 2026-12-23 |
 | Where the commit is pinned | Two places that name the same commit: `echo_ref` under the `echo-seam` job in `.github/workflows/ci.yml`, and the `rev` of `echo-file-aperture` in the root `Cargo.toml` |
 
 All three `echo-rlib` gates passed in the copy-in Docker runner at that commit, first by hand and then in CI:
@@ -40,6 +40,8 @@ From `b2c1cecc6c5f` to `c653ba6ca84d` is one change, [flyingrobots/echo#1754](ht
 From `c653ba6ca84d` to `94e49c8c5b4c` only `echo-file-aperture`, its tests and Echo's documents change. A proposal now carries an operation ID, a causal site bound to the host file site, a capability and a footprint, and a file has to be bound before it can be observed. This is the first move that changed source here: `crates/warp-drive-fuse/src/sites.rs` declares a binding for each content file at mount. The admission task, [#41](https://github.com/flyingrobots/warp-drive/issues/41), is the first to propose, and moved the pin.
 
 From `94e49c8c5b4c` to `c9e54e578189` only `echo-file-aperture`, its tests and Echo's documents change. A receipt now carries the operation, the digest of what was proposed, the revisions, and what a runtime retained, with a reason wherever it has none. [#43](https://github.com/flyingrobots/warp-drive/issues/43) shows it in `/.warp/intents/last`, and moved the pin.
+
+From `c9e54e578189` to `b8468ab7be7e` the contract becomes version 2, and Echo's runtime crates change too. This move changed more source here than any before it. An operation is named by a session the aperture issued and a number, the mount acknowledges what it is finished with, and an operation the aperture forgot is answered `OutcomeUnknown` and never decided again. A save to one file now gives every other file a new basis, and the older one stays valid. The seam's own source needed no change, and `ABI_VERSION` is still 12. Echo also has a new crate, `echo-file-aperture-runtime`, which puts its runtime behind the same contract. Nothing here uses it: that is [#30](https://github.com/flyingrobots/warp-drive/issues/30), which waits for flyingrobots/echo#1752.
 
 ## The build arrangement
 
@@ -82,7 +84,9 @@ When a mount starts, the adapter observes each content file of its tree into the
 
 This holds in both runtimes, because both mount through `warp_drive_fuse::mount_tree`. An `echo-rlib` mount therefore holds its fixture files in the in-memory reference, not in the Echo runtime it embeds. Binding the contract to that runtime is G4b ([#21](https://github.com/flyingrobots/warp-drive/issues/21)).
 
-The mount is still read-only. Nothing proposes content to the aperture yet; the write path that will is G4a ([#20](https://github.com/flyingrobots/warp-drive/issues/20)), designed in [`docs/design/echo-file-aperture-write-path.md`](../../design/echo-file-aperture-write-path.md).
+One kind of mount proposes content to the aperture: the one started with `--experimental-in-memory-writes`. It opens a session of the aperture when it starts and saves everything in it. What it saves is in memory and gone at the unmount, and so is the aperture that issued the session. Each mount names its aperture with sixteen random bytes, so no two mounts share a session. The write path is designed in [`docs/design/echo-file-aperture-write-path.md`](../../design/echo-file-aperture-write-path.md). Every other mount only observes and projects.
+
+The contract crate has the cases every implementation has to pass. A test here runs them over an aperture the mount's own code opened and filled.
 
 ## Moving the pin
 

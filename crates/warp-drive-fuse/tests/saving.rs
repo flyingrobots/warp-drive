@@ -760,11 +760,16 @@ fn a_committed_save_is_receipted_with_what_the_aperture_answered() -> Result<(),
     save(&writer)?;
     let second = receipt(&guard)?;
 
-    for (receipt, bytes) in [(&first, b"one\n"), (&second, b"two\n")] {
+    for (receipt, bytes, number) in [(&first, b"one\n", 1), (&second, b"two\n", 2)] {
         assert_eq!(text(receipt, "disposition")?, "Committed");
         assert!(receipt.contains("\"obstruction\":null,"), "{receipt}");
         assert_eq!(text(receipt, "answers")?, "first submission");
-        assert_eq!(text(receipt, "operation_id")?.len(), 32);
+        // The aperture, the first session opened in it, and the number.
+        let operation = text(receipt, "operation_id")?;
+        let (aperture, in_aperture) = operation.split_once('/').unwrap_or_default();
+        assert_eq!(aperture.len(), 32, "{operation}");
+        assert!(aperture.bytes().all(|digit| digit.is_ascii_hexdigit()));
+        assert_eq!(in_aperture, format!("0/{number}"));
         assert_eq!(text(receipt, "site_id")?.len(), 64);
         assert_eq!(text(receipt, "input_digest")?, digest(bytes));
         assert_eq!(text(receipt, "result_digest")?, digest(bytes));
