@@ -100,6 +100,8 @@ Each row of the fifth table is part of the owner's fourth ruling of 2026-12-22, 
 | A speculative effect must not disturb an established reading outside its declared speculative scope. This amends the ruling on flyingrobots/warp-drive#29. | WP-28 under [Invariants](#invariants) |
 | Writing under `--writable` stays off until conformance is demonstrated. | flyingrobots/warp-drive#91, then flyingrobots/warp-drive#73 |
 
+The owner's fifth ruling of 2026-12-22 is on names: creating, replacing, renaming and removing files in a workspace. [Names in a workspace](workspace-namespace.md) has its text and applies it.
+
 ## What was measured
 
 The witness binds the types of `echo-file-aperture` to a real Echo runtime. Each file site is a typed atom on its own node in one worldline. A projection keeps the evaluation basis Echo named at that read. A proposal is Echo's fixed compare-and-set Action submitted on that kept basis. The binding compares nothing itself.
@@ -565,7 +567,7 @@ No program is told that it holds a lock or a lease on a file that excludes nobod
 | The committed view | flyingrobots/warp-drive#87 |
 | Refresh | flyingrobots/warp-drive#88 |
 | The report of a partly settled workspace | flyingrobots/warp-drive#89 |
-| Creating, replacing, renaming and removing files | flyingrobots/warp-drive#90 |
+| Creating, replacing, renaming and removing files | [Names in a workspace](workspace-namespace.md#who-builds-what) lists the tasks, from flyingrobots/warp-drive#90 on |
 | Demonstrated conformance | flyingrobots/warp-drive#91 |
 | Saving under `--writable`, over the Echo runtime | flyingrobots/warp-drive#73 |
 
@@ -672,7 +674,7 @@ That amendment and the retry rule leave two things the admission task needs a ru
 - **How a file is refreshed while it is open or mapped.** To leave it behind and report it is the safe answer. flyingrobots/warp-drive#88 decides.
 - **What `copy_file_range` from a staged handle copies.** A workspace keeps one node for a file, and there the copy should be of the unsaved bytes, which flyingrobots/warp-drive#91 has to show. On both experimental mounts it copies the bytes the handle opened or last saved, with no error, while a `read()` of the same handle returns what it staged. The owner ruled on 2026-12-22 that this stays visible as an unresolved consistency concern for the production write path. A private mapping of the handle's own descriptor has the same difference. Nothing was tried against either.
 - **Recovery's retention.** How long a kept proposal lives, what bounds the space, and whether Echo should hold refused proposals as history. The investigation under [Recovery](#recovery) reported on 2026-12-22, in [the recovery topic](../topics/write-path-recovery/README.md). It found that a bound forces a choice between refusing new saves and dropping old records. The owner ruled on 2026-12-22: refuse, with capacity reserved before a change is accepted, and release only at unmount while records are volatile. What is still open is whether Echo should hold refused proposals as history, and how a durable record is released, for which the owner prefers a management command.
-- **Create, unlink and rename.** What each would propose, and what Echo lacks for each, is in [the research page](../research/namespace-operations.md) of #85. Nothing is decided or built.
+- **Create, unlink and rename.** The owner ruled on them on 2026-12-22, and [Names in a workspace](workspace-namespace.md) records it. Nothing is built. How Echo's contract holds names is open, in flyingrobots/echo#1770.
 - **Time in provenance.** Whether a kept proposal records when it was made. The membrane can read a clock, and Echo's deterministic paths may not. [The recovery topic](../topics/write-path-recovery/README.md#time) recommended a wall-clock time kept as host evidence and never used for ordering, and the owner approved it on 2026-12-22 as an optional field. Built: `the_hosts_time_changes_nothing_but_itself`.
 
 ## Not verified
