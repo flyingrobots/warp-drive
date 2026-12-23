@@ -12,8 +12,9 @@
 //!
 //! On a mount that saves, [`WriteSession::save`] proposes what is staged to
 //! a [`Propose`], and the decision moves the session to its next state. On a
-//! mount that only stages, nothing calls it. Either way a session is
-//! discarded when its handle is released, with whatever was not saved.
+//! mount that only stages, nothing calls it. A session ends when its handle
+//! is released. What it held unsaved is discarded on a mount that only
+//! stages, and kept as `recovering.rs` says on one that saves.
 //! `docs/design/echo-file-aperture-write-path.md` has the states and what
 //! moves a session between them.
 //!
@@ -37,6 +38,7 @@ use echo_file_aperture::{
 
 use crate::operations::OperationIds;
 use crate::receipt::{Attempt, Unanswered};
+use crate::recovering::Safekeeping;
 
 /// The most bytes one write session holds: 16 MiB.
 ///
@@ -139,13 +141,15 @@ enum State {
 }
 
 /// What one `open()` for writing holds.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct WriteSession {
     /// What the file held when the session last knew: at its `open()`, or
     /// at its last save.
     reading: Arc<FileContentProjection>,
     bytes: Vec<u8>,
     state: State,
+    /// What the mount holds so that nothing staged here is lost.
+    pub(crate) keeping: Safekeeping,
 }
 
 impl WriteSession {
@@ -170,6 +174,7 @@ impl WriteSession {
             bytes: reading.bytes.clone(),
             reading,
             state: State::Clean,
+            keeping: Safekeeping::default(),
         })
     }
 
@@ -181,7 +186,20 @@ impl WriteSession {
             reading: projection.into(),
             bytes: Vec::new(),
             state: State::Staged,
+            keeping: Safekeeping::default(),
         }
+    }
+
+    /// Everything the session holds. A clean session that holds no bytes is
+    /// left in its place.
+    fn taken(&mut self) -> Self {
+        let left = Self {
+            reading: Arc::clone(&self.reading),
+            bytes: Vec::new(),
+            state: State::Clean,
+            keeping: Safekeeping::default(),
+        };
+        std::mem::replace(self, left)
     }
 
     /// The site of the file this session's `open()` opened.
@@ -238,7 +256,7 @@ impl WriteSession {
     /// Returns [`StageError::Stale`] for a finished session, and
     /// [`StageError::Undecided`] for one whose last save has no known
     /// outcome.
-    const fn takes_changes(&self) -> Result<(), StageError> {
+    pub(crate) const fn takes_changes(&self) -> Result<(), StageError> {
         match self.state {
             State::Clean | State::Staged | State::Refused(_) => Ok(()),
             State::Stale => Err(StageError::Stale),
@@ -547,7 +565,7 @@ impl Sessions {
                 Ok(alone) => alone.into_inner().map_err(|_| Unavailable),
                 Err(shared) => shared
                     .lock()
-                    .map(|session| session.clone())
+                    .map(|mut session| session.taken())
                     .map_err(|_| Unavailable),
             })
             .transpose()

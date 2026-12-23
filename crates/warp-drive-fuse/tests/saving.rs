@@ -781,7 +781,7 @@ fn a_committed_save_is_receipted_with_what_the_aperture_answered() -> Result<(),
         }
         let observed = "\"observed_at\":{\"clock\":\"host\",\"unix_ms\":";
         assert!(receipt.contains(observed), "{receipt}");
-        assert!(receipt.contains("\"failure\":null,\"retry_answer\":null}"));
+        assert!(receipt.contains("\"failure\":null,\"retry_answer\":null,\"record\":null}"));
     }
     assert_eq!(text(&first, "site_id")?, text(&second, "site_id")?);
     assert_ne!(

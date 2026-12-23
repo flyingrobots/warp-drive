@@ -19,7 +19,8 @@
 //!
 //! `--experimental-in-memory-writes`, by itself, stages the same way and also
 //! saves: `fsync` proposes what a handle staged to Echo's in-memory file
-//! aperture. What is saved lasts until the mount ends.
+//! aperture. What is saved lasts until the mount ends, and so does the record
+//! of what was not.
 //!
 //! G2a/G2b/G3-echo Echo metadata acceptance uses the excluded
 //! `warp-drive-fuse-echo` binary through `cargo xtask acceptance --runtime
@@ -99,8 +100,10 @@ struct Cli {
     /// the file since it was opened. If someone did, fsync fails with ESTALE
     /// and the file is unchanged. A close saves what no fsync saved, and
     /// fails the same way. /.warp/intents/last has the receipt of the last
-    /// save. Nothing is written to disk: every save is gone
-    /// when the mount ends. Files that are open keep showing what they
+    /// save. What a refused save would have written is kept in a numbered
+    /// directory under /.warp/intents/, and a write is refused with ENOSPC
+    /// when there is no room to keep it. Nothing is written to disk: every
+    /// save and every kept record is gone when the mount ends. Files that are open keep showing what they
     /// showed when they were opened. No read is served from the page cache
     /// and no file can be mapped shared. A program that would wait for a
     /// file lock is refused. A file lease protects nothing, so a program

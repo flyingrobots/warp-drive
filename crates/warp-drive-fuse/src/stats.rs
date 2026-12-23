@@ -130,6 +130,11 @@ impl WriteCall {
         Self::Flush,
     ];
 
+    /// The callback's name, which its key in `/.warp/stats` starts with.
+    pub(crate) fn name(self) -> &'static str {
+        self.key().trim_end_matches("_count")
+    }
+
     /// The callback's key in `/.warp/stats`.
     pub(crate) const fn key(self) -> &'static str {
         match self {
