@@ -432,8 +432,7 @@ impl<N: Clone + Ord, S: Clone + Ord> WorkspaceNames<N, S> {
             }
             if all != only
                 && let Some(now) = self.replay(&all)
-                && let Some(holder) = now.sites.get(site).and_then(|site| site.file)
-                && holder != file
+                && now.sites.get(site).is_some_and(|site| site.file.is_some())
             {
                 return Some((all, now));
             }

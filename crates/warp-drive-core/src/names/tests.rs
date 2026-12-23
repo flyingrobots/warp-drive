@@ -449,6 +449,21 @@ fn a_later_new_identity_respects_an_earlier_one() -> TestResult {
     Ok(())
 }
 
+/// Edge: the new document's own backup was moved over another document since.
+/// It counts as new only until its replacement arrived, and keeps that site.
+#[test]
+fn a_backup_of_the_new_file_keeps_a_site_it_was_given_since() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"x", "y")?;
+    names.create("x")?;
+    vim_writes(&mut names, "x", "x~")?;
+    names.rename(&"x~", "b")?;
+    assert_eq!(sites(&names, ["x", "b", "y"]), [Some('X'), Some('B'), None]);
+    names.make_new(&"x")?;
+    assert_eq!(sites(&names, ["x", "b", "y"]), [None, Some('B'), Some('X')]);
+    Ok(())
+}
+
 /// Edge: a document that was removed by a move stays removed.
 #[test]
 fn a_new_identity_brings_back_no_document_that_was_replaced() -> TestResult {
