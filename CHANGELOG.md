@@ -10,6 +10,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The recovery topic is corrected: Keep can already write a blob durably through its public interface, and the workspace can link it with `rustix` at 1.1.6. The page had said that it could not write.
 - A save that is refused is kept (#46). On a mount with `--experimental-in-memory-writes`, `/.warp/intents/NNN/` holds the bytes the writer read, the bytes it proposed and the receipt, also after the file is closed and after a shell exited with success. A save whose outcome is not known, and a change that was never sent, are kept when the file is closed, and each record says which it is. `/.warp/intents/index` lists the records, and `last` has a new `record` member that names the one of the last save. **Unmounting destroys every record.** `/.warp/stats` says how many there are, and the process prints how many an unmount destroyed.
 - Room for a record is reserved before a change is accepted (#46). There is room for 64. A `write()`, `ftruncate()` or open with `O_TRUNC` that finds none fails with `ENOSPC` and changes nothing.
 - One CI check, `All required checks`, passes only when every other job of the workflow succeeded (#65). Branch protection on `main` requires it, so `Markdown lint` and `Dependency checks` now block a merge.

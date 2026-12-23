@@ -71,7 +71,7 @@ A commit gives the room back. A refusal turns it into the record. An unknown out
 | Does it survive a remount? | Not with the in-memory runtime. With the Echo runtime it can, and only if the mount keeps its own durable store. See [Durability](#durability). |
 | Does it record a time? | Yes: an optional wall-clock time kept as host evidence and never used for ordering. See [Time](#time). |
 | Can Echo return the bytes of a submission it obstructed? | Yes, as a whole invocation, before and after a restart. It cannot return the proposed bytes on their own. See [Can Echo return the bytes](#can-echo-return-the-bytes). |
-| What would Keep have to provide? | Durable ingestion, which it lists as a gap, and a way to reclaim space. See [Keep](#keep). |
+| What would Keep have to provide? | One call for a durable write, which a caller can put together from public steps today, and a way to reclaim space. See [Keep](#keep). |
 | What does the mount own? | A port for kept proposals, with an in-memory adapter first. See [The port](#the-port). |
 
 ## Exposure
@@ -218,19 +218,24 @@ The owner ruled on 2026-12-22, in [a comment on #39](https://github.com/flyingro
 
 | Gap | Keep issue | Why it matters here |
 | --- | --- | --- |
-| Bounded production ingestion through the durable store | [keep#82](https://github.com/flyingrobots/keep/issues/82) | A kept proposal has to be written. Today a caller can write only into the in-memory store, which survives a remount no better than a `Vec`. |
+| Bounded production ingestion through the durable store | [keep#82](https://github.com/flyingrobots/keep/issues/82) | There is no single call that writes a blob. A caller can write one durably from Keep's public steps, see below. |
 | Garbage collection and compaction | [keep#21](https://github.com/flyingrobots/keep/issues/21) | Releasing a record would publish a new generation and reclaim nothing, so the space bound could not hold. |
 | Encrypted representations | [keep#86](https://github.com/flyingrobots/keep/issues/86) | A refused save's bytes sit on disk in the clear. |
 
 Keep also says it does not claim secure deletion, and that its crash evidence is process death and not power loss.
 
-So until keep#82 lands, Keep can stand behind the port only as another in-memory adapter. It becomes worth linking when a record can be written durably and released.
+**Correction, 2026-12-23.** This page said that a caller can write only into the in-memory store, and that Keep could stand behind the port only as another in-memory adapter until keep#82 lands. That was read from the list of gaps and it is wrong. Keep's own tests write whole blobs to disk through its public interface, retain them, and read them back from a store opened again. They were run at Keep `a783487f` on macOS: `cargo test --locked --test catalog_writer`, 12 passed. What is missing is convenience and reclaiming space:
+
+- The steps are chunking, a segment, a catalog and a retention root. Keep's tests put them together in about 490 lines of shared support code. That code belongs in Keep, as one call, and not in the mount.
+- Releasing a record frees no space until keep#21. The port's bound has to count released records until then.
+
+A store of plain files in the state directory would have to earn the same evidence against killed processes that Keep already has.
 
 **What the mount would have to link and pin.**
 
 - **A revision.** Keep is version 0.0.0 and unpublished, so the mount would take it as a Git dependency pinned to one full revision, the way it takes `echo-file-aperture`, with the same check that CI builds that revision.
 - **Toolchain and license.** Keep needs Rust 1.96 and the workspace builds with 1.100.1. Keep is Apache-2.0.
-- **Exact dependency pins.** Keep pins `blake3 =1.8.9`, `rustix =1.1.6`, `cap-std =4.0.3` and `cap-fs-ext =4.0.3`. The workspace's lockfile already holds `blake3 1.8.9`. It holds `rustix 1.1.7`, and Cargo keeps one 1.x of a crate in a lockfile, so linking Keep moves the whole workspace to 1.1.6 or fails to resolve. `cargo tree -i rustix` on a branch that adds the dependency would say which. `cap-std` and `cap-fs-ext` would be new.
+- **Exact dependency pins.** Keep pins `blake3 =1.8.9`, `rustix =1.1.6`, `cap-std =4.0.3` and `cap-fs-ext =4.0.3`. The workspace's lockfile already holds `blake3 1.8.9`. It holds `rustix 1.1.7`, and Cargo keeps one 1.x of a crate in a lockfile, so linking Keep moves the whole workspace to 1.1.6 or fails to resolve. Tried on 2026-12-23 at Keep `a783487f`: Cargo refuses until `cargo update -p rustix --precise 1.1.6`, and then `warp-drive-core` and `warp-drive-fuse` compile. The lockfile gains twelve packages, `keep`, `cap-std` and `cap-fs-ext` among them.
 - **A filesystem Keep admits.** Keep's durable store admits non-casefolded Linux ext4 or local writable macOS APFS, with one writer. Whether the acceptance container's filesystem is one of those was not checked. `stat -f` on the state directory inside the container would settle it.
 
 Echo made the same decision about Keep for its own content, in `docs/architecture/echo-keep-physical-content-boundary.md`: an Echo-owned port, a Keep adapter behind it, and no production adoption until crash and migration evidence exists. That adapter lives in a separate workspace against a pinned Keep revision. The mount should follow the same arrangement.
@@ -256,7 +261,7 @@ Three adapters are in view:
 | --- | --- | --- |
 | In memory | No | First. It is all the in-memory runtime needs, and it lets the surface under `/.warp/` be built and tested. |
 | A directory on the host, each record written to a temporary name, synced and renamed | Yes, against process death | With the Echo runtime, if G4b needs durable records before Keep can hold them. |
-| Keep | Yes, with Keep's evidence | After keep#82 and keep#21. |
+| Keep | Yes, with Keep's evidence | It can be built today. It is simpler after keep#82, and it reclaims space only after keep#21. |
 
 ## Time
 
@@ -292,5 +297,5 @@ None of these needs a new issue. Each was a decision for the owner or belongs to
 - Whether an application-level handle can ask Echo for a witnessed envelope.
 - Whether Echo can return a site's content at a past coordinate.
 - Which filesystem the acceptance container gives a state directory.
-- Whether linking Keep resolves against the workspace's `rustix`.
-- The Keep statements come from reading its README and manifest, not from running it.
+- Whether the acceptance container's filesystem is one Keep admits.
+- Keep's durable write was run on macOS only, by Keep's own tests, and not from the mount.
