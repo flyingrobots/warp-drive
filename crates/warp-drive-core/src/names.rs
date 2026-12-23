@@ -33,8 +33,8 @@ pub enum NameError {
     NoSuchFile,
     /// A file has the name already.
     NameTaken,
-    /// The file is a document's identity to nobody yet, so nothing about it
-    /// can have been admitted.
+    /// The file is no document yet, so nothing about it can have been
+    /// admitted.
     NoSite,
     /// The document still has a file here, or was never known here.
     NotRemoved,
@@ -93,6 +93,8 @@ pub enum NameEvent<N, S> {
         name: N,
         /// The site it had, if it had one.
         site: Option<S>,
+        /// The name of the file that got the site back, if one did.
+        returned_to: Option<N>,
     },
     /// A save of a site's content was admitted.
     SaveAdmitted {
@@ -120,16 +122,6 @@ struct File<N, S> {
     /// The site this file had, or was made from, before the rule gave that
     /// site to another file.
     derived_from: Option<S>,
-    /// Somebody asked for this file to be a new document, so no site ever
-    /// returns to it.
-    independent: bool,
-}
-
-/// What a site was before the rule gave it to the file that has it now.
-#[derive(Debug, Clone)]
-struct Taken<N> {
-    from: FileObject,
-    left: BTreeMap<N, u64>,
 }
 
 /// One admitted document.
@@ -141,19 +133,24 @@ struct Site<N> {
     file: Option<FileObject>,
     /// The names it left with nothing admitted since, each with when.
     left: BTreeMap<N, u64>,
-    taken: Option<Taken<N>>,
+    /// The file it was when something about it was last admitted. That file
+    /// may be gone. `None` when somebody said the file is a new document.
+    original: Option<FileObject>,
 }
 
 /// The names of one workspace, and which document each file is.
 ///
 /// `N` is a name and `S` identifies a site. A site is on one file at most,
 /// and a file has one site at most, after any sequence of calls.
+///
+/// A decision has to be reported before the names it was about change again.
+/// Whoever proposes a change holds the names still until it knows.
 #[derive(Debug, Clone)]
 pub struct WorkspaceNames<N, S> {
     names: BTreeMap<N, FileObject>,
     files: BTreeMap<FileObject, File<N, S>>,
     sites: BTreeMap<S, Site<N>>,
-    /// Every call by a program, in order. It grows with each of them.
+    /// Every change, decision and admission, in order. Nothing bounds it.
     events: Vec<NameEvent<N, S>>,
     next_file: u64,
     /// Counts departures, to tell which site left a name last.
@@ -185,7 +182,7 @@ impl<N: Clone + Ord, S: Clone + Ord> WorkspaceNames<N, S> {
                     admitted_name: name,
                     file: Some(file),
                     left: BTreeMap::new(),
-                    taken: None,
+                    original: Some(file),
                 },
             );
         }
@@ -206,7 +203,8 @@ impl<N: Clone + Ord, S: Clone + Ord> WorkspaceNames<N, S> {
     }
 
     /// The site the file under `name` had until the rule gave that site to
-    /// another file. `None` for every other file.
+    /// another file. `None` for every other file, and so for one that
+    /// replaced a derived file.
     #[must_use]
     pub fn derived_from(&self, name: &N) -> Option<&S> {
         self.files.get(&self.file_at(name)?)?.derived_from.as_ref()
@@ -278,26 +276,35 @@ impl<N: Clone + Ord, S: Clone + Ord> WorkspaceNames<N, S> {
     /// Somebody says that the file under `name` is a new document, whatever
     /// the rule would say.
     ///
-    /// When the rule had taken the site from another file, and no save was
-    /// admitted since, that file gets it back. Otherwise the site is left
-    /// with no file, as if it had been removed.
+    /// No site returns to that name any more, unless it goes there and leaves
+    /// again. So the next save of the new document leaves it new.
+    ///
+    /// The site the file had goes back to its original: the file it was when
+    /// something about it was last admitted. That holds also when the
+    /// original has another site by now, which is then removed here, unless
+    /// something was admitted for that site in this file. When the original
+    /// is gone, or is the file declared new, the site is removed here.
     ///
     /// # Errors
     ///
     /// [`NameError::NoSuchFile`] when no file has the name.
     pub fn make_new(&mut self, name: &N) -> Result<(), NameError> {
         let file = self.file_at(name).ok_or(NameError::NoSuchFile)?;
-        let had = self.site_of(file).cloned();
-        if let Some(site) = &had {
-            self.give_back(site, name);
+        for state in self.sites.values_mut() {
+            state.left.remove(name);
+            if state.original == Some(file) {
+                state.original = None;
+            }
         }
         if let Some(new) = self.files.get_mut(&file) {
-            new.independent = true;
             new.derived_from = None;
         }
+        let site = self.site_of(file).cloned();
+        let returned_to = site.as_ref().and_then(|site| self.give_back(site));
         self.events.push(NameEvent::NewIdentity {
             name: name.clone(),
-            site: had,
+            site,
+            returned_to,
         });
         Ok(())
     }
@@ -313,25 +320,41 @@ impl<N: Clone + Ord, S: Clone + Ord> WorkspaceNames<N, S> {
         let site = self.settled_site(name)?;
         if let Some(state) = self.sites.get_mut(&site) {
             state.left.clear();
-            state.taken = None;
+            state.original = state.file;
         }
         self.events.push(NameEvent::SaveAdmitted { site });
         Ok(())
     }
 
     /// The name the file under `name` has was admitted for its site. The
-    /// names it left are free.
+    /// names it left are free. A site that had this name in the admitted
+    /// namespace, and was replaced here, has ended.
     ///
     /// # Errors
     ///
-    /// [`NameError::NoSuchFile`] when no file has the name, and
-    /// [`NameError::NoSite`] when it is no document yet.
+    /// [`NameError::NoSuchFile`] when no file has the name,
+    /// [`NameError::NoSite`] when it is no document yet, and
+    /// [`NameError::NameTaken`] when the site that has this name in the
+    /// admitted namespace is alive here under another one. Its rename comes
+    /// first.
     pub fn rename_admitted(&mut self, name: &N) -> Result<(), NameError> {
         let site = self.settled_site(name)?;
+        let replaced = self
+            .sites
+            .iter()
+            .find(|(other, state)| **other != site && state.admitted_name == *name)
+            .map(|(other, state)| (other.clone(), state.file));
+        match replaced {
+            Some((_, Some(_))) => return Err(NameError::NameTaken),
+            Some((ended, None)) => {
+                self.sites.remove(&ended);
+            }
+            None => {}
+        }
         if let Some(state) = self.sites.get_mut(&site) {
             state.admitted_name = name.clone();
             state.left.clear();
-            state.taken = None;
+            state.original = state.file;
         }
         self.events.push(NameEvent::RenameAdmitted {
             site,
@@ -370,10 +393,6 @@ impl<N: Clone + Ord, S: Clone + Ord> WorkspaceNames<N, S> {
                 return;
             };
             let loser = state.file.replace(file);
-            state.taken = loser.map(|from| Taken {
-                from,
-                left: state.left.clone(),
-            });
             self.reach(&site, &name);
             if let Some(winner) = self.files.get_mut(&file) {
                 winner.derived_from = None;
@@ -393,7 +412,7 @@ impl<N: Clone + Ord, S: Clone + Ord> WorkspaceNames<N, S> {
     /// The site that returns to `file` at the name it has, with that name.
     fn returning_to(&self, file: FileObject) -> Option<(S, N)> {
         let arrived = self.files.get(&file)?;
-        if arrived.independent || self.site_of(file).is_some() {
+        if self.site_of(file).is_some() {
             return None;
         }
         let name = &arrived.name;
@@ -436,43 +455,33 @@ impl<N: Clone + Ord, S: Clone + Ord> WorkspaceNames<N, S> {
             && let Some(state) = self.sites.get_mut(&site)
         {
             state.file = None;
-            state.taken = None;
         }
         self.names.remove(name);
         self.files.remove(&file);
         true
     }
 
-    /// Takes `site` from the file under `name` and returns it to the file it
-    /// was taken from, when there is one that can have it.
-    fn give_back(&mut self, site: &S, name: &N) {
-        let taken = self
-            .sites
-            .get_mut(site)
-            .and_then(|state| state.taken.take())
-            .filter(|taken| {
-                self.files
-                    .get(&taken.from)
-                    .is_some_and(|file| !file.independent)
-                    && self.site_of(taken.from).is_none()
-            });
-        self.departures += 1;
-        let now = self.departures;
-        let Some(state) = self.sites.get_mut(site) else {
-            return;
-        };
-        let Some(Taken { from, left }) = taken else {
-            state.file = None;
-            state.left.insert(name.clone(), now);
-            return;
-        };
-        state.file = Some(from);
-        state.left = left;
-        if let Some(original) = self.files.get_mut(&from) {
-            original.derived_from = None;
-            let at = original.name.clone();
-            self.reach(site, &at);
+    /// Takes `site` from the file it is on and returns it to its original,
+    /// when that file is there and can have it. Says under what name.
+    ///
+    /// The site forgets every name it left. Somebody has said which file it
+    /// is, so none of them calls it back.
+    fn give_back(&mut self, site: &S) -> Option<N> {
+        let state = self.sites.get_mut(site)?;
+        state.file = None;
+        state.left.clear();
+        let original = state.original?;
+        let name = self.files.get(&original)?.name.clone();
+        if let Some(other) = self.site_of(original).cloned() {
+            if self.sites.get(&other)?.original == Some(original) {
+                return None;
+            }
+            self.depart(original, &name);
+            self.sites.get_mut(&other)?.file = None;
         }
+        self.sites.get_mut(site)?.file = Some(original);
+        self.files.get_mut(&original)?.derived_from = None;
+        Some(name)
     }
 
     fn put_file(&mut self, name: N) -> FileObject {
@@ -484,7 +493,6 @@ impl<N: Clone + Ord, S: Clone + Ord> WorkspaceNames<N, S> {
             File {
                 name,
                 derived_from: None,
-                independent: false,
             },
         );
         file

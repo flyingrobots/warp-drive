@@ -5,6 +5,8 @@
 //! row that decides something, and a search for a sequence that breaks the
 //! invariants.
 
+use std::collections::BTreeSet;
+
 use super::{NameError, NameEvent, WorkspaceNames};
 
 type Names = WorkspaceNames<&'static str, char>;
@@ -137,9 +139,40 @@ fn a_file_made_after_an_admitted_rename_is_new() -> TestResult {
     names.rename_admitted(&"y")?;
     names.create("x")?;
     assert_eq!(sites(&names, ["x", "y"]), [None, Some('X')]);
-    // `y` is the admitted name now, so a save by replacement works there.
-    vim_writes(&mut names, "y", "y~")?;
-    assert_eq!(sites(&names, ["x", "y", "y~"]), [None, Some('X'), None]);
+    // `y` is the admitted name now: back there, nothing is pending, and a
+    // name it passed through does not call it.
+    names.rename(&"y", "m")?;
+    names.rename(&"m", "y")?;
+    names.create("m")?;
+    assert_eq!(sites(&names, ["m", "y"]), [None, Some('X')]);
+    Ok(())
+}
+
+/// A rename over another document that was admitted ended that document too.
+/// Its name is free once the renamed one has left it.
+#[test]
+fn an_admitted_rename_over_a_document_ends_the_replaced_one() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"x", "b")?;
+    names.rename_admitted(&"b")?;
+    assert_eq!(names.removal_admitted(&'B'), Err(NameError::NotRemoved));
+    names.rename(&"b", "c")?;
+    names.rename_admitted(&"c")?;
+    names.create("b")?;
+    assert_eq!(sites(&names, ["b", "c"]), [None, Some('X')]);
+    Ok(())
+}
+
+/// Edge: the document that has the name in the admitted namespace is alive
+/// here under another one. Nobody can have admitted the rename.
+#[test]
+fn a_rename_to_a_name_another_live_document_has_was_not_admitted() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"b", "q")?;
+    names.rename(&"x", "b")?;
+    assert_eq!(names.rename_admitted(&"b"), Err(NameError::NameTaken));
+    names.rename_admitted(&"q")?;
+    assert_eq!(names.rename_admitted(&"b"), Ok(()));
     Ok(())
 }
 
@@ -252,7 +285,7 @@ fn a_site_back_at_its_admitted_name_is_not_called_away() -> TestResult {
 }
 
 /// Somebody who meant two documents says so, and the original gets its site
-/// back. The new file never takes it, wherever it goes.
+/// back. The next save of the new one, by any editor, does not take it again.
 #[test]
 fn a_file_declared_new_has_no_site_and_the_original_gets_it_back() -> TestResult {
     let mut names = admitted();
@@ -261,10 +294,87 @@ fn a_file_declared_new_has_no_site_and_the_original_gets_it_back() -> TestResult
     names.make_new(&"x")?;
     assert_eq!(sites(&names, ["x", "y"]), [None, Some('X')]);
     assert_eq!(names.derived_from(&"y"), None);
+    assert_eq!(
+        names.events().last(),
+        Some(&NameEvent::NewIdentity {
+            name: "x",
+            site: Some('X'),
+            returned_to: Some("y"),
+        })
+    );
 
-    names.rename(&"x", "z")?;
-    names.rename(&"z", "x")?;
+    vim_writes(&mut names, "x", "x~")?;
+    assert_eq!(sites(&names, ["x", "x~", "y"]), [None, None, Some('X')]);
+    names.create("t")?;
+    names.rename(&"t", "x")?;
     assert_eq!(sites(&names, ["x", "y"]), [None, Some('X')]);
+    // The original is saved like any document.
+    vim_writes(&mut names, "y", "y~")?;
+    assert_eq!(sites(&names, ["y", "y~"]), [Some('X'), None]);
+    Ok(())
+}
+
+/// The original gets its site back however many replacements there were.
+#[test]
+fn the_original_gets_its_site_back_after_several_replacements() -> TestResult {
+    let replacements: [fn(&mut Names) -> TestResult; 3] = [
+        |names| {
+            names.create("t")?;
+            names.rename(&"t", "x")
+        },
+        |names| {
+            names.remove(&"x")?;
+            names.create("x").map(|_| ())
+        },
+        |names| vim_writes(names, "x", "x~"),
+    ];
+    for replace in replacements {
+        let mut names = admitted();
+        names.rename(&"x", "y")?;
+        names.create("x")?;
+        replace(&mut names)?;
+        names.make_new(&"x")?;
+        assert_eq!(sites(&names, ["x", "x~", "y"]), [None, None, Some('X')]);
+    }
+    Ok(())
+}
+
+/// Edge: the original was moved over another document. As if the new file
+/// had been new from the start, the original is the document it was and the
+/// other one is removed here. After a save of the other one it is too late.
+#[test]
+fn an_original_moved_over_another_document_gets_its_site_back() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"x", "b")?;
+    names.create("x")?;
+    assert_eq!(sites(&names, ["x", "b"]), [Some('X'), Some('B')]);
+    let mut saved = names.clone();
+
+    names.make_new(&"x")?;
+    assert_eq!(sites(&names, ["x", "b"]), [None, Some('X')]);
+    // `B` left the name `b`, as after any rename over it.
+    names.rename(&"b", "c")?;
+    names.save_admitted(&"c")?;
+    names.create("b")?;
+    assert_eq!(sites(&names, ["b", "c"]), [Some('B'), Some('X')]);
+
+    saved.save_admitted(&"b")?;
+    saved.make_new(&"x")?;
+    assert_eq!(sites(&saved, ["x", "b"]), [None, Some('B')]);
+    Ok(())
+}
+
+/// Edge: an admission in between settled who the document is, a rename as
+/// much as a save. The original does not get it back.
+#[test]
+fn an_original_gets_nothing_back_after_an_admission() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"x", "y")?;
+    names.create("x")?;
+    names.rename(&"x", "z")?;
+    names.rename_admitted(&"z")?;
+    names.make_new(&"z")?;
+    assert_eq!(sites(&names, ["y", "z"]), [None, None]);
     Ok(())
 }
 
@@ -278,7 +388,75 @@ fn an_original_declared_new_is_not_derived_from_anything() -> TestResult {
     names.make_new(&"y")?;
     assert_eq!(sites(&names, ["x", "y"]), [Some('X'), None]);
     assert_eq!(names.derived_from(&"y"), None);
+    // It said it is not the document, so it does not get the site later.
+    names.make_new(&"x")?;
+    assert_eq!(sites(&names, ["x", "y"]), [None, None]);
     Ok(())
+}
+
+/// Edge: two sites left the name. The file declared new is neither, and the
+/// next file there is neither too.
+#[test]
+fn a_name_declared_new_calls_back_no_site_at_all() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"x", "t")?;
+    names.rename(&"b", "x")?;
+    names.rename(&"x", "q")?;
+    names.create("x")?;
+    names.make_new(&"x")?;
+    names.remove(&"x")?;
+    names.create("x")?;
+    assert_eq!(sites(&names, ["x", "q", "t"]), [None, Some('B'), Some('X')]);
+    Ok(())
+}
+
+/// The evidence has every change in order, and what the rule decided.
+#[test]
+fn the_events_name_every_change_in_order() -> TestResult {
+    let mut names = admitted();
+    names.create("t")?;
+    names.rename(&"t", "x")?;
+    names.save_admitted(&"x")?;
+    names.rename(&"x", "y")?;
+    names.rename_admitted(&"y")?;
+    names.remove(&"y")?;
+    names.removal_admitted(&'X')?;
+    let site = 'X';
+    assert_eq!(
+        names.events(),
+        [
+            NameEvent::Created { name: "t" },
+            NameEvent::Renamed {
+                from: "t",
+                to: "x",
+                replaced: true,
+            },
+            NameEvent::SiteReturned {
+                site,
+                name: "x",
+                from: None,
+            },
+            NameEvent::SaveAdmitted { site },
+            NameEvent::Renamed {
+                from: "x",
+                to: "y",
+                replaced: false,
+            },
+            NameEvent::RenameAdmitted { site, name: "y" },
+            NameEvent::Removed { name: "y" },
+            NameEvent::RemovalAdmitted { site },
+        ]
+    );
+    Ok(())
+}
+
+/// Edge: an admitted namespace has a name and a site once. A second mention
+/// changes nothing.
+#[test]
+fn a_name_or_a_site_given_twice_counts_once() {
+    let names = WorkspaceNames::new([("x", 'X'), ("x", 'B'), ("y", 'X')]);
+    assert_eq!(sites(&names, ["x", "y"]), [Some('X'), None]);
+    assert_eq!(names.file_at(&"y"), None);
 }
 
 /// Edge: there is nobody to give the site back to. The site is then removed
@@ -357,6 +535,8 @@ fn assert_sound(names: &Names, calls: &[usize]) {
         );
     }
     assert_eq!(names.names.len(), names.files.len(), "{calls:?}");
+    let admitted: BTreeSet<_> = names.sites.values().map(|s| s.admitted_name).collect();
+    assert_eq!(admitted.len(), names.sites.len(), "{calls:?}");
     for (site, state) in &names.sites {
         let on: Vec<_> = NAMES
             .iter()
