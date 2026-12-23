@@ -161,7 +161,7 @@ That result says the feature builds and behaves on this toolchain. It does not s
 - A failed drift run is reported only as a failed scheduled workflow. It opens no issue. GitHub also stops scheduled workflows in a repository that has had no activity for 60 days.
 - The backend crate has no unit tests. Its consistency checks are exercised only through the acceptance scripts, and `cargo test` on both Echo-backed crates runs zero tests.
 - The embedded kernel is ephemeral: each mount starts a fresh one ([#30](https://github.com/flyingrobots/warp-drive/issues/30)).
-- Whether a mount is live or pinned to the coordinate it observed at startup is undecided ([#29](https://github.com/flyingrobots/warp-drive/issues/29)). Today it is pinned by construction.
+- The namespace is live by ruling ([#29](https://github.com/flyingrobots/warp-drive/issues/29)). An Echo mount is still pinned to the coordinate it observed at startup, by construction.
 - `experimental-warp-drive-g2b` is a scaffold on Echo's side, not a supported contract. Echo may remove it.
 - The backend's lockfiles are separate from Echo's. Echo's `Cargo.lock` does not govern the versions this seam resolves for Echo's dependencies.
 - The drift run moves only the checkout. It builds the runtime crates of Echo's `main` with the contract still at the pinned revision, so it reports a seam that Echo's `main` breaks and says nothing about a change to the contract.

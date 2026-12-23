@@ -3,7 +3,7 @@
 
 # What a proposal should be private to
 
-**Status:** findings of a bounded investigation, [#71](https://github.com/flyingrobots/warp-drive/issues/71), 2026-12-22. It recommends and decides nothing. The decision is [#72](https://github.com/flyingrobots/warp-drive/issues/72). No behavior of any mount changed.
+**Status:** findings of a bounded investigation, [#71](https://github.com/flyingrobots/warp-drive/issues/71), 2026-12-22. It recommends and decides nothing. The owner decided on 2026-12-22, in [#72](https://github.com/flyingrobots/warp-drive/issues/72), after this was written: a workspace, a read-only committed view, and an honest refusal of leases on the experimental mounts. The [design](../design/echo-file-aperture-write-path.md#workspaces) records it, and the text below is left as it stood. No behavior of any mount changed.
 **Tests:** `crates/warp-drive-fuse/tests/speculation_scope.rs`, on a filesystem made for them, `tests/support/scope_fs.rs`. It is not WARP DRIVE. Every test named on this page is in that file unless another is given.
 **Measured on:** kernel 7.2.12 (OrbStack, arm64), as root and as an ordinary user, and kernel 7.0.0-1021-aws (CI), as an ordinary user. Every result was the same on both. The 45-second test ran on the first only. Kernel source is cited at tag `v7.0` unless another is given.
 
