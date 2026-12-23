@@ -41,9 +41,9 @@ The `record` member of a receipt in a slot says `outcome`, `path`, `submitted_by
 | The save was refused | `Obstructed` | Before the refused call returns |
 | The save was sent, and its outcome is not known | `Unknown`, with the operation ID. An obstruction that answered a retry is under `retry_answer` | When the last copy of the descriptor is closed. Until then a retry can still settle it |
 | The change was never sent, also because the mount had too many unsettled saves or the content is longer than the aperture holds in one file | `NeverSubmitted`. The operation ID was issued for the record, in a session of its own, and no proposal carried it | When the last copy of the descriptor is closed |
-| The aperture turned the content away as too long, although the mount had been told no such limit | `NeverSubmitted`, with the operation ID the proposal had. `failure` in the receipt says why | Before the call returns |
+| The aperture turned the content away as too long the first time it was sent, although the mount had been told no such limit. The same answer to a retry leaves the outcome unknown, as in the second row | `NeverSubmitted`, with the operation ID the proposal had. `failure` in the receipt says why | Before the call returns |
 
-The mount tells the aperture that it is finished with a refused save only after the record exists. It never says so of a save with an unknown outcome, so the aperture still has the decision for whoever can ask.
+The mount tells the aperture that it is finished with a refused save only after the record exists. It never says so of a save with an unknown outcome, so the mount never allows the aperture to drop a decision that it may hold. That does not show that a decision exists: the aperture may never have made one, or may have forgotten it.
 
 `submitted_by` is the call that sent the save: `write`, `fsync` or `flush`, which is what a `close()` sends. It is `null` for a change that was never sent. For an unknown outcome it is the call that sent it first.
 
