@@ -294,10 +294,14 @@ Everything under [The staging capability](#the-staging-capability) holds here to
 | Obstructed, footprint conflict | `EBUSY` | The same |
 | Obstructed, unresolved site | `ENXIO` | The same |
 | Obstructed, unknown basis or missing evidence | `ENODATA` | The same |
-| No decision | `EIO` | Uncertain. It takes no change. The next `fsync()` or `close()` sends the same proposal under the same operation ID |
-| Any obstruction, to that second sending | `EIO` | Unresolved. The first may have been saved. Nothing more is sent, and no change is taken |
+| Content longer than it holds in one file | `EFBIG` | Open, with its bytes. Nothing is proposed again until something changes, and a shorter file can be saved |
+| No decision, or that it has forgotten the operation | `EIO` | Uncertain. It takes no change. The next `fsync()` or `close()` sends the same proposal under the same operation ID |
+| Any obstruction, to that second sending | `EIO` | Unresolved. The mount does not know what became of the first. Nothing more is sent, and no change is taken |
+| Nothing. The mount has too many unsettled saves and does not ask | `ENOSPC` | Open, with its bytes. It takes changes, and the next `fsync()` or `close()` tries again |
 
-Every refusal in the table leaves [a recovery record](../write-path-recovery/README.md#what-is-built) before the call returns ([#46](https://github.com/flyingrobots/warp-drive/issues/46)). The last two rows leave one when the last copy of the descriptor is closed.
+Every refusal in the table leaves [a recovery record](../write-path-recovery/README.md#what-is-built) before the call returns ([#46](https://github.com/flyingrobots/warp-drive/issues/46)), and so does content that is too long. The last three rows leave one when the last copy of the descriptor is closed.
+
+A mount numbers its saves in one session of the aperture, and acknowledges those it is finished with. It is never finished with one whose outcome is not known. The aperture takes numbers up to 64 past the last one acknowledged, so the last row begins when 63 more have followed such a save. An `ENOSPC` from `fsync()` or `close()` is this. From a `write()`, an `ftruncate()` or an open it is the room below, except on an `O_SYNC` descriptor, whose `write()` can return either.
 
 The mount sets room aside for that record before it takes a change. A `write()`, an `ftruncate()` or an open with `O_TRUNC` that finds no room fails with `ENOSPC` and stages nothing. Only an unmount frees a record, and it destroys all of them.
 
