@@ -31,7 +31,7 @@ warp-drive-core = { path = "crates/warp-drive-core" }
 # `.github/workflows/ci.yml` names the same commit for the read seam, and
 # `cargo test -p xtask` fails when the two differ. Move both in one pull
 # request: docs/topics/echo-observation-seam/README.md says how.
-echo-file-aperture = { git = "https://github.com/flyingrobots/echo", rev = "c9e54e578189cf8419bfcf826c56ae3358624735" }
+echo-file-aperture = { git = "https://github.com/flyingrobots/echo", rev = "b8468ab7be7e6ebcdd9919b37fb3b516eee0ee36" }
 
 clap               = { version = "4",    features = ["derive"] }
 fuser              = { version = "0.17" }

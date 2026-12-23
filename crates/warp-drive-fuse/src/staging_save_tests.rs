@@ -15,9 +15,9 @@ use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 use echo_file_aperture::{
-    FileContentDecision, FileContentDigest, FileContentIntentReceipt, FileContentProjection,
-    FileContentProposal, FileEvidence, FileEvidenceGap, FileObstructionReason, FileProposalError,
-    FileRuntimeEvidence,
+    FileApertureError, FileApertureIncarnation, FileContentDecision, FileContentDigest,
+    FileContentIntentReceipt, FileContentProjection, FileContentProposal, FileEvidence,
+    FileEvidenceGap, FileObstructionReason, FileProposalError, FileRuntimeEvidence, FileSessionId,
 };
 use warp_drive_core::{ContentFile, InMemoryRecovery, Ino, KeptOutcome, RecoveryFull};
 
@@ -25,7 +25,7 @@ use super::{Placement, Propose, SaveError, Sessions, StageError, WriteSession};
 use crate::operations::OperationIds;
 use crate::receipt::{Asked, Attempt, LastReceipt, Receipt, Unanswered};
 use crate::recovering::{ChangeError, Recovery};
-use crate::sites::ContentSites;
+use crate::sites::{ContentSites, SESSION_LIMITS};
 use crate::stats::WriteCall;
 
 /// The one file of these tests.
@@ -45,6 +45,29 @@ enum Answer {
     LoseTheProposal,
     /// Refuse it for this reason without looking at it.
     Obstruct(FileObstructionReason),
+    /// Say that the operation may have been decided and is forgotten.
+    Forget,
+    /// Say that the session has no room for the operation.
+    WindowFull,
+    /// Say that the content is longer than a file holds.
+    TooLarge,
+}
+
+/// The name of every aperture here. Each test has its own, and nothing
+/// passes between two.
+const INCARNATION: FileApertureIncarnation = FileApertureIncarnation::from_bytes([7; 16]);
+
+/// The aperture of a mount whose one file, [`FILE`], holds `bytes`. The two
+/// sessions that [`ids`] numbers in are open.
+fn sites_holding(bytes: &[u8]) -> Option<ContentSites> {
+    let files = [ContentFile {
+        ino: FILE,
+        path: b"/README.md".to_vec(),
+        bytes,
+    }];
+    let sites = ContentSites::observe_as(&files, INCARNATION).ok()?;
+    sites.operation_ids().ok()?;
+    Some(sites)
 }
 
 /// An aperture over a real one, which answers as a script says and remembers
@@ -54,6 +77,11 @@ struct Scripted {
     script: RefCell<VecDeque<Answer>>,
     sent: RefCell<Vec<FileContentProposal>>,
     last: LastReceipt,
+    /// The first operation this refused by itself. The real aperture never
+    /// heard of it, so it is not told that the mount is finished with it.
+    /// What a mount acknowledges after any other answer goes through as it
+    /// is, and the real aperture turns a wrong one away.
+    refused_here: RefCell<Option<u64>>,
     receipt: RefCell<Option<Receipt>>,
 }
 
@@ -61,17 +89,13 @@ impl Scripted {
     /// An aperture that holds [`FILE`] and answers as `script` says, or
     /// `None` if the file could not be observed.
     fn answering(script: &[Answer]) -> Option<Self> {
-        let sites = ContentSites::observe_files(&[ContentFile {
-            ino: FILE,
-            path: b"/README.md".to_vec(),
-            bytes: ORIGINAL,
-        }])
-        .ok()?;
+        let sites = sites_holding(ORIGINAL)?;
         Some(Self {
             sites,
             script: RefCell::new(script.iter().copied().collect()),
             sent: RefCell::new(Vec::new()),
             last: LastReceipt::new(|| None),
+            refused_here: RefCell::new(None),
             receipt: RefCell::new(None),
         })
     }
@@ -102,17 +126,36 @@ impl Scripted {
     fn count(&self) -> usize {
         self.sent.borrow().len()
     }
+
+    /// The number and the acknowledgement of every proposal that arrived.
+    fn acknowledged(&self) -> Vec<(u64, u64)> {
+        self.sent
+            .borrow()
+            .iter()
+            .map(|sent| (sent.operation_id.number().get(), sent.acknowledged_through))
+            .collect()
+    }
 }
 
 impl Propose for Scripted {
     fn propose(
         &self,
         attempt: Attempt,
-        proposal: FileContentProposal,
+        mut proposal: FileContentProposal,
     ) -> Result<FileContentIntentReceipt, Unanswered> {
         self.sent.borrow_mut().push(proposal.clone());
         let asked = Asked::by(&proposal, attempt);
         let answer = self.script.borrow_mut().pop_front();
+        let operation_id = proposal.operation_id;
+        let mut refused_here = self.refused_here.borrow_mut();
+        if let Some(refused) = *refused_here {
+            proposal.acknowledged_through =
+                proposal.acknowledged_through.min(refused.saturating_sub(1));
+        }
+        let unanswered = |error| Err(Unanswered { error, sent: true });
+        if matches!(answer, Some(Answer::Obstruct(_))) {
+            refused_here.get_or_insert(operation_id.number().get());
+        }
         let answered = match answer.unwrap_or(Answer::Decide) {
             Answer::Decide => self.sites.propose(attempt, proposal),
             Answer::LoseTheReply => self.sites.propose(attempt, proposal).and(Err(Unanswered {
@@ -137,6 +180,17 @@ impl Propose for Scripted {
                 settled_revision: FileEvidence::Unavailable(FileEvidenceGap::Refused),
                 runtime: FileRuntimeEvidence::unavailable(FileEvidenceGap::NoRuntime),
             }),
+            Answer::Forget => unanswered(FileProposalError::OutcomeUnknown { operation_id }),
+            Answer::WindowFull => unanswered(FileProposalError::WindowFull {
+                operation_id,
+                last: 0,
+            }),
+            Answer::TooLarge => unanswered(FileProposalError::MalformedRequest(
+                FileApertureError::ContentTooLarge {
+                    len: u64::try_from(proposal.bytes.len()).unwrap_or(u64::MAX),
+                    limit: 1,
+                },
+            )),
         };
         self.receipt
             .replace(Some(self.last.record(&asked, &answered)));
@@ -144,9 +198,11 @@ impl Propose for Scripted {
     }
 }
 
-/// The IDs of a mount whose issuer is all sevens.
+/// The IDs of a mount whose aperture is named by sevens, in the sessions
+/// [`sites_holding`] opened.
 fn ids() -> OperationIds {
-    OperationIds::issued_by([7; 10])
+    let session = |ordinal| FileSessionId::from_parts(INCARNATION, ordinal);
+    OperationIds::numbered_in(session(0), session(1), SESSION_LIMITS.window)
 }
 
 /// A save commits, the session is clean on what it saved, and its next save
@@ -445,13 +501,9 @@ fn a_save_that_waits_for_its_decision_holds_up_no_other_handle() {
 fn a_save_racing_a_write_proposes_whole_writes_only() {
     const BLOCK: usize = 64 * 1024;
     const ROUNDS: u8 = 60;
-    let sites = ContentSites::observe_files(&[ContentFile {
-        ino: FILE,
-        path: b"/README.md".to_vec(),
-        bytes: &[0; BLOCK],
-    }]);
-    assert!(sites.is_ok());
-    let Ok(sites) = sites else { return };
+    let sites = sites_holding(&[0; BLOCK]);
+    assert!(sites.is_some());
+    let Some(sites) = sites else { return };
     let session = sites
         .projection(FILE)
         .and_then(Result::ok)
@@ -507,7 +559,11 @@ fn says(receipt: &str, key: &str, value: &str) -> bool {
 }
 
 /// The first operation ID of [`ids`], as a receipt prints it.
-const FIRST_ID: &str = "\"07070707070707070707000000000000\"";
+const FIRST_ID: &str = "\"07070707070707070707070707070707/0/1\"";
+
+/// The first name [`ids`] gives a change that was never proposed, as a
+/// receipt prints it.
+const FIRST_UNSUBMITTED: &str = "\"07070707070707070707070707070707/1/1\"";
 
 /// A submission whose answer was lost has a receipt that says the save may
 /// have landed. The retry that is answered `Committed` replaces it, under
@@ -619,7 +675,7 @@ fn saved_by(
     let slot = aperture
         .receipt
         .take()
-        .and_then(|receipt| recovery.answered(session, PATH, call, receipt));
+        .and_then(|receipt| recovery.answered(session, PATH, call, ids, receipt));
     (answer, slot)
 }
 
@@ -836,7 +892,10 @@ fn a_retry_that_commits_gives_the_room_back() {
 /// no ID left keeps the record without one.
 #[test]
 fn a_change_that_was_never_submitted_is_kept_and_says_so() {
-    for (ids, named) in [(ids(), FIRST_ID), (OperationIds::used_up(), "null")] {
+    for (ids, named) in [
+        (ids(), FIRST_UNSUBMITTED),
+        (OperationIds::used_up(), "null"),
+    ] {
         let (aperture, recovery) = (Scripted::answering(&[]), records(4));
         let session = aperture.as_ref().and_then(Scripted::open);
         assert!(session.is_some());
@@ -890,7 +949,314 @@ fn the_hosts_time_changes_nothing_but_itself() {
             kept.push(recovery.released(&mut session, PATH, &ids, time));
         }
         let same = self::ids();
-        assert_eq!(kept, [Some((same.issue(), 0)), Some((same.issue(), 1))]);
+        assert_eq!(
+            kept,
+            [
+                Some((same.name_unsubmitted(), 0)),
+                Some((same.name_unsubmitted(), 1))
+            ]
+        );
         assert!(receipt_of(&recovery, 1).contains(said));
     }
+}
+
+// ── What the mount is finished with ─────────────────────────────────────
+
+/// An operation the aperture has forgotten is not refused, not saved and not
+/// a new attempt. The handle is frozen, every later save asks about the same
+/// operation, and the outcome is settled only by a decision.
+#[test]
+fn a_forgotten_operation_stays_unknown_and_is_asked_about_under_its_own_id() {
+    for script in [
+        [Answer::LoseTheReply, Answer::Forget, Answer::Forget],
+        [Answer::Forget, Answer::Forget, Answer::Forget],
+    ] {
+        let (aperture, recovery, ids) = (Scripted::answering(&script), records(4), ids());
+        let session = aperture.as_ref().and_then(Scripted::open);
+        assert!(session.is_some());
+        let (Some(aperture), Some(mut session)) = (aperture, session) else {
+            return;
+        };
+        assert_eq!(staged(&recovery, &mut session, b"CHANGED!"), Ok(()));
+
+        for _ in script {
+            let answer = saved_by(&recovery, &mut session, &ids, &aperture, WriteCall::Fsync);
+            assert_eq!(answer, (Err(SaveError::Undecided), None));
+            assert_eq!(session.takes_changes(), Err(StageError::Undecided));
+        }
+        let receipt = aperture.receipt();
+        for (key, value) in [
+            ("disposition", "\"Unknown\""),
+            ("obstruction", "null"),
+            ("kind", "\"OutcomeUnknown\""),
+            ("save_may_have_landed", "true"),
+        ] {
+            assert!(says(&receipt, key, value), "{key} in {receipt}");
+        }
+        assert_eq!(aperture.acknowledged(), [(1, 0); 3]);
+
+        let settled = saved_by(&recovery, &mut session, &ids, &aperture, WriteCall::Fsync);
+        assert_eq!(settled, (Ok(()), None));
+        assert_eq!(aperture.saved(), b"CHANGED!");
+        assert_eq!(aperture.acknowledged().last(), Some(&(1, 0)));
+    }
+}
+
+/// A handle released with a forgotten operation leaves its bytes in a record
+/// that says the outcome is unknown.
+#[test]
+fn a_forgotten_operation_is_kept_at_the_release_as_unknown() {
+    let aperture = Scripted::answering(&[Answer::LoseTheReply, Answer::Forget]);
+    let (recovery, ids) = (records(4), ids());
+    let session = aperture.as_ref().and_then(Scripted::open);
+    assert!(session.is_some());
+    let (Some(aperture), Some(mut session)) = (aperture, session) else {
+        return;
+    };
+    assert_eq!(staged(&recovery, &mut session, b"CHANGED!"), Ok(()));
+    for call in [WriteCall::Fsync, WriteCall::Flush] {
+        let (answer, _) = saved_by(&recovery, &mut session, &ids, &aperture, call);
+        assert_eq!(answer, Err(SaveError::Undecided));
+    }
+
+    assert!(recovery.released(&mut session, PATH, &ids, None).is_some());
+
+    let record = recovery.record(0);
+    assert_eq!(
+        record.map(|record| (record.outcome, record.proposed.clone())),
+        Some((KeptOutcome::Unknown, b"CHANGED!".to_vec()))
+    );
+    assert_eq!(ids.finished_through(), 0, "the record settles nothing");
+}
+
+/// Each proposal acknowledges the operations before it that are finished
+/// with: saved, or refused with the record already kept.
+#[test]
+fn a_decided_operation_is_acknowledged_by_the_next_proposal() {
+    let refused = Answer::Obstruct(FileObstructionReason::PolicyDenied);
+    let aperture = Scripted::answering(&[Answer::Decide, Answer::Decide, refused]);
+    let (recovery, ids) = (records(4), ids());
+    let session = aperture.as_ref().and_then(Scripted::open);
+    assert!(session.is_some());
+    let (Some(aperture), Some(mut session)) = (aperture, session) else {
+        return;
+    };
+    // The second save proposes the bytes the first one saved.
+    let denied = Err(SaveError::Refused(FileObstructionReason::PolicyDenied));
+    for (bytes, expected) in [
+        (b"ONE", (Ok(()), None)),
+        (b"ONE", (Ok(()), None)),
+        (b"TWO", (denied, Some(0))),
+        (b"SIX", (Ok(()), None)),
+    ] {
+        assert_eq!(staged(&recovery, &mut session, bytes), Ok(()));
+        let answer = saved_by(&recovery, &mut session, &ids, &aperture, WriteCall::Fsync);
+        assert_eq!(answer, expected);
+    }
+
+    assert_eq!(aperture.acknowledged(), [(1, 0), (2, 1), (3, 2), (4, 3)]);
+    assert_eq!(used(&recovery), (1, 0));
+    assert_eq!(ids.finished_through(), 4);
+}
+
+/// A refusal is finished with when its record exists and not before. A save
+/// alone, with nobody to keep the record, finishes nothing.
+#[test]
+fn a_refusal_is_not_acknowledged_before_its_record_is_kept() {
+    let (aperture, recovery, ids) = (Scripted::answering(&[]), records(4), ids());
+    let writers = aperture
+        .as_ref()
+        .and_then(|aperture| Some((aperture.open()?, aperture.open()?)));
+    assert!(writers.is_some());
+    let (Some(aperture), Some((mut winner, mut loser))) = (aperture, writers) else {
+        return;
+    };
+    assert_eq!(staged(&recovery, &mut winner, b"WINNER"), Ok(()));
+    assert_eq!(staged(&recovery, &mut loser, b"LOSER"), Ok(()));
+    let won = saved_by(&recovery, &mut winner, &ids, &aperture, WriteCall::Fsync);
+    assert_eq!(won, (Ok(()), None));
+
+    assert_eq!(loser.save(&ids, &aperture), Err(SaveError::Stale));
+    assert_eq!(ids.finished_through(), 1);
+
+    let receipt = aperture.receipt.take();
+    let kept = receipt
+        .and_then(|receipt| recovery.answered(&mut loser, PATH, WriteCall::Fsync, &ids, receipt));
+    assert_eq!(kept, Some(0));
+    assert_eq!(ids.finished_through(), 2);
+}
+
+/// One handle's outcome is unknown while others go on saving. Nothing at or
+/// after its operation is acknowledged, so the aperture can still answer it.
+/// Once the window is full no save is proposed, nothing is lost, and
+/// everything goes on when the operation is settled.
+#[test]
+fn an_unknown_outcome_holds_back_acknowledgement_until_the_window_is_full() {
+    let aperture = Scripted::answering(&[Answer::LoseTheReply]);
+    let (recovery, ids) = (records(4), ids());
+    let session = aperture.as_ref().and_then(Scripted::open);
+    assert!(session.is_some());
+    let (Some(aperture), Some(mut uncertain)) = (aperture, session) else {
+        return;
+    };
+    assert_eq!(staged(&recovery, &mut uncertain, b"UNKNOWN"), Ok(()));
+    let lost = saved_by(&recovery, &mut uncertain, &ids, &aperture, WriteCall::Fsync);
+    assert_eq!(lost, (Err(SaveError::Undecided), None));
+
+    let other = aperture.open();
+    assert!(other.is_some());
+    let Some(mut other) = other else { return };
+    let window = SESSION_LIMITS.window.get();
+    for number in 2..=window {
+        let bytes = number.to_be_bytes();
+        assert_eq!(staged(&recovery, &mut other, &bytes), Ok(()));
+        let saved = saved_by(&recovery, &mut other, &ids, &aperture, WriteCall::Fsync);
+        assert_eq!(saved, (Ok(()), None), "save {number}");
+    }
+    assert!(
+        aperture
+            .acknowledged()
+            .iter()
+            .all(|(_, through)| *through == 0)
+    );
+    let sent = aperture.count();
+    let before = aperture.saved();
+
+    assert_eq!(staged(&recovery, &mut other, b"WAITING!"), Ok(()));
+    for _ in 0..2 {
+        let full = saved_by(&recovery, &mut other, &ids, &aperture, WriteCall::Fsync);
+        assert_eq!(full, (Err(SaveError::WindowFull), None));
+    }
+    assert_eq!(aperture.count(), sent, "nothing was proposed");
+    assert_eq!(aperture.saved(), before);
+    assert_eq!(other.bytes(), b"WAITING!");
+    assert_eq!(other.takes_changes(), Ok(()));
+
+    let found = saved_by(&recovery, &mut uncertain, &ids, &aperture, WriteCall::Fsync);
+    assert_eq!(found, (Ok(()), None));
+    assert_eq!(aperture.saved(), before, "it was saved before the others");
+    let saved = saved_by(&recovery, &mut other, &ids, &aperture, WriteCall::Fsync);
+    assert_eq!(saved, (Ok(()), None));
+    assert_eq!(aperture.saved(), b"WAITING!");
+    assert_eq!(aperture.acknowledged().last(), Some(&(window + 1, window)));
+    assert_eq!(aperture.sites.remembered_operations(), Some(1));
+}
+
+/// A handle released while the window is full leaves its bytes in a record,
+/// which says that they were never submitted.
+#[test]
+fn a_change_released_while_the_window_is_full_is_kept() {
+    let (aperture, recovery) = (Scripted::answering(&[]), records(4));
+    let session = aperture.as_ref().and_then(Scripted::open);
+    assert!(session.is_some());
+    let (Some(aperture), Some(mut session)) = (aperture, session) else {
+        return;
+    };
+    let ids = ids();
+    for _ in 0..SESSION_LIMITS.window.get() {
+        assert!(ids.issue().is_ok());
+    }
+    assert_eq!(staged(&recovery, &mut session, b"CHANGED!"), Ok(()));
+    let full = saved_by(&recovery, &mut session, &ids, &aperture, WriteCall::Flush);
+    assert_eq!(full, (Err(SaveError::WindowFull), None));
+
+    assert!(recovery.released(&mut session, PATH, &ids, None).is_some());
+
+    let record = recovery.record(0);
+    assert_eq!(
+        record.map(|record| (record.outcome, record.proposed.clone())),
+        Some((KeptOutcome::NeverSubmitted, b"CHANGED!".to_vec()))
+    );
+    assert_eq!(aperture.count(), 0);
+}
+
+/// The mount asks for no more than the window it opened. An aperture that
+/// says otherwise is not believed to have refused: the save is asked for
+/// again whole and under its own ID, and nothing else is staged meanwhile.
+#[test]
+fn an_aperture_that_reports_a_full_window_is_asked_again_with_the_same_operation() {
+    let aperture = Scripted::answering(&[Answer::WindowFull]);
+    let (recovery, ids) = (records(4), ids());
+    let session = aperture.as_ref().and_then(Scripted::open);
+    assert!(session.is_some());
+    let (Some(aperture), Some(mut session)) = (aperture, session) else {
+        return;
+    };
+    assert_eq!(staged(&recovery, &mut session, b"CHANGED!"), Ok(()));
+
+    let full = saved_by(&recovery, &mut session, &ids, &aperture, WriteCall::Fsync);
+    assert_eq!(full, (Err(SaveError::Undecided), None));
+    assert_eq!(session.takes_changes(), Err(StageError::Undecided));
+    assert_eq!(aperture.saved(), ORIGINAL);
+    let saved = saved_by(&recovery, &mut session, &ids, &aperture, WriteCall::Fsync);
+    assert_eq!(saved, (Ok(()), None));
+
+    let sent = aperture.sent.borrow();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], sent[1]);
+}
+
+/// Content the aperture has no room for is not saved, for certain. Its bytes
+/// are kept at once, asking again sends nothing, and a shorter change is a
+/// new operation. The one that was turned away was never decided, so nothing
+/// is acknowledged past it.
+#[test]
+fn content_that_is_too_large_is_kept_and_a_shorter_change_is_a_new_operation() {
+    let aperture = Scripted::answering(&[Answer::TooLarge]);
+    let (recovery, ids) = (records(4), ids());
+    let session = aperture.as_ref().and_then(Scripted::open);
+    assert!(session.is_some());
+    let (Some(aperture), Some(mut session)) = (aperture, session) else {
+        return;
+    };
+    assert_eq!(staged(&recovery, &mut session, b"TOO LONG"), Ok(()));
+
+    let refused = saved_by(&recovery, &mut session, &ids, &aperture, WriteCall::Fsync);
+    assert_eq!(refused, (Err(SaveError::TooLarge), Some(0)));
+    let again = saved_by(&recovery, &mut session, &ids, &aperture, WriteCall::Fsync);
+    assert_eq!(again, (Err(SaveError::TooLarge), None));
+    assert_eq!(aperture.count(), 1);
+    assert_eq!(session.bytes(), b"TOO LONG");
+    assert_eq!(aperture.saved(), ORIGINAL);
+    let record = recovery.record(0);
+    assert_eq!(
+        record.map(|record| (record.outcome, record.proposed.clone())),
+        Some((KeptOutcome::NeverSubmitted, b"TOO LONG".to_vec()))
+    );
+    let receipt = receipt_of(&recovery, 0);
+    for (key, value) in [
+        ("disposition", "\"NotSaved\""),
+        ("operation_id", FIRST_ID),
+        ("save_may_have_landed", "false"),
+        ("submitted_by", "null"),
+    ] {
+        assert!(says(&receipt, key, value), "{key} in {receipt}");
+    }
+
+    let shorter = recovery.change(&mut session, |session| session.truncate(3));
+    assert_eq!(shorter, Ok(()));
+    let saved = saved_by(&recovery, &mut session, &ids, &aperture, WriteCall::Fsync);
+    assert_eq!(saved, (Ok(()), None));
+    assert_eq!(aperture.saved(), b"TOO");
+    assert_eq!(aperture.acknowledged(), [(1, 0), (2, 0)]);
+    assert_eq!(recovery.released(&mut session, PATH, &ids, None), None);
+    assert_eq!(used(&recovery), (1, 0));
+}
+
+/// Only a first submission can be known not to have been saved. A retry that
+/// is called too large leaves the first one's outcome unknown.
+#[test]
+fn a_retry_that_is_called_too_large_leaves_the_outcome_unknown() {
+    let aperture = Scripted::answering(&[Answer::LoseTheReply, Answer::TooLarge]);
+    let ids = ids();
+    let session = aperture.as_ref().and_then(Scripted::open);
+    assert!(session.is_some());
+    let (Some(aperture), Some(mut session)) = (aperture, session) else {
+        return;
+    };
+    assert_eq!(session.write(Placement::At(0), b"CHANGED!"), Ok(()));
+
+    assert_eq!(session.save(&ids, &aperture), Err(SaveError::Undecided));
+    assert_eq!(session.save(&ids, &aperture), Err(SaveError::Undecided));
+    assert_eq!(session.takes_changes(), Err(StageError::Undecided));
 }

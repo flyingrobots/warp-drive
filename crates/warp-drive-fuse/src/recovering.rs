@@ -131,33 +131,52 @@ impl Recovery {
     /// Act on what `submitted_by` proposed for `session`, a file at `path`,
     /// which was answered with `receipt`. The slot of the record is given
     /// when the answer made one.
+    ///
+    /// This is where `ids` finishes an operation, and so where the mount
+    /// lets the aperture forget it. A save that was made leaves nothing to
+    /// keep. A refusal is finished with once its record is kept. Whatever got
+    /// no decision is not finished with.
     pub(crate) fn answered(
         &self,
         session: &mut WriteSession,
         path: &[u8],
         submitted_by: WriteCall,
+        ids: &OperationIds,
         receipt: Receipt,
     ) -> Option<usize> {
+        let operation = receipt.operation();
+        let kept_as = |outcome, submitted_by, receipt| Keeping {
+            operation,
+            outcome,
+            submitted_by,
+            receipt,
+        };
         match session.saved() {
             Ok(()) => {
                 session.keeping.undecided = None;
                 self.give_back(session);
+                if let Some(operation) = operation {
+                    ids.finish(operation);
+                }
                 None
             }
             Err(SaveError::Stale | SaveError::Refused(_)) => {
                 session.keeping.undecided = None;
-                self.keep(
-                    session,
-                    path,
-                    Keeping {
-                        operation: receipt.operation(),
-                        outcome: KeptOutcome::Obstructed,
-                        submitted_by: Some(submitted_by),
-                        receipt,
-                    },
-                )
+                let refused = kept_as(KeptOutcome::Obstructed, Some(submitted_by), receipt);
+                let slot = self.keep(session, path, refused)?;
+                if let Some(operation) = operation {
+                    ids.finish(operation);
+                }
+                Some(slot)
             }
-            Err(SaveError::Undecided) => {
+            // The aperture turned it away before anything was submitted.
+            Err(SaveError::TooLarge) => {
+                let turned_away = kept_as(KeptOutcome::NeverSubmitted, None, receipt);
+                self.keep(session, path, turned_away)
+            }
+            // A session's own answer is never that the window is full, because
+            // nothing was proposed then.
+            Err(SaveError::Undecided | SaveError::WindowFull) => {
                 let submitted_by = session
                     .keeping
                     .undecided
@@ -177,7 +196,8 @@ impl Recovery {
     /// record are given when there was something to keep.
     ///
     /// A change that was never submitted has no operation. Its record gets
-    /// an identity from `ids`, which no proposal will ever carry.
+    /// a name from `ids`, which no proposal will ever carry. An operation
+    /// whose outcome is not known stays unfinished in `ids`.
     pub(crate) fn released(
         &self,
         session: &mut WriteSession,
@@ -190,7 +210,7 @@ impl Recovery {
             return None;
         }
         let unknown = session.unknown_outcome().map(|(operation, _)| operation);
-        let operation = unknown.or_else(|| ids.issue());
+        let operation = unknown.or_else(|| ids.name_unsubmitted());
         let outcome = if unknown.is_some() {
             KeptOutcome::Unknown
         } else {

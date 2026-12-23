@@ -18,7 +18,6 @@ use fuser::{Errno, FileHandle, FopenFlags, INodeNo, OpenFlags};
 use warp_drive_core::{FixtureTree, InMemoryRecovery, Ino, NodeKind, WARP_STATS_INO};
 
 use super::{ATTR_TTL, FuseAdapter, NO_SESSION, Presentation, not_saved};
-use crate::operations::OperationIds;
 use crate::staging::{SESSION_BYTE_LIMIT, SaveError};
 use crate::stats::{GateLabel, MountStats, RuntimeLabel, WriteCall};
 
@@ -48,6 +47,11 @@ fn writable_adapter() -> Option<FuseAdapter> {
 /// The adapter of a mount started with the staging capability.
 fn staging_adapter() -> Option<FuseAdapter> {
     writable_adapter().map(FuseAdapter::staging)
+}
+
+/// The adapter of a mount started with in-memory writes.
+fn saving_adapter() -> Option<FuseAdapter> {
+    writable_adapter()?.saving(InMemoryRecovery::new()).ok()
 }
 
 /// The bytes the fixture defines for `ino`, which are its saved bytes.
@@ -703,6 +707,8 @@ fn every_save_that_is_not_made_has_its_documented_errno() {
     for (reason, errno) in [
         (SaveError::Stale, libc::ESTALE),
         (SaveError::Undecided, libc::EIO),
+        (SaveError::TooLarge, libc::EFBIG),
+        (SaveError::WindowFull, libc::ENOSPC),
         (refused(FileObstructionReason::StaleBasis), libc::ESTALE),
         (refused(FileObstructionReason::PolicyDenied), libc::EACCES),
         (
@@ -724,11 +730,7 @@ fn every_save_that_is_not_made_has_its_documented_errno() {
 /// file saved longer then is not opened with the length the lookup gave.
 #[test]
 fn a_file_saved_longer_between_its_lookup_and_its_open_is_refused() {
-    let adapter = OperationIds::for_new_mount().ok().and_then(|ids| {
-        writable_adapter()?
-            .saving(ids, InMemoryRecovery::new())
-            .ok()
-    });
+    let adapter = saving_adapter();
     assert!(adapter.is_some());
     let Some(adapter) = adapter else { return };
     let look_up = || {
@@ -752,4 +754,83 @@ fn a_file_saved_longer_between_its_lookup_and_its_open_is_refused() {
 
     assert_eq!(opened(looked_up_before, libc::O_RDONLY), Err(libc::ESTALE));
     assert!(opened(look_up(), libc::O_RDONLY).is_ok());
+}
+
+// ── The session of a mount ──────────────────────────────────────────────
+
+/// A mount saves far more often than its session's window is wide, because
+/// each save acknowledges the ones before it. The aperture then holds one
+/// decision and not all of them.
+#[test]
+fn a_mount_saves_past_its_window_and_the_aperture_keeps_one_decision() {
+    let adapter = saving_adapter();
+    let handle = adapter
+        .as_ref()
+        .and_then(|adapter| opened(adapter, README, 0));
+    assert!(handle.is_some());
+    let (Some(adapter), Some(handle)) = (adapter, handle) else {
+        return;
+    };
+
+    for round in 0..=u8::MAX {
+        assert_eq!(write(&adapter, README, handle, 0, &[round], 0), Ok(1));
+        let saved = code(adapter.sync(WriteCall::Fsync, README, handle));
+        assert_eq!(saved, Ok(()), "save {round}");
+    }
+
+    assert_eq!(adapter.sites.remembered_operations(), Some(1));
+}
+
+/// The session of a saved operation, as `/.warp/intents/last` prints it.
+fn session_of_a_save(adapter: &FuseAdapter) -> Option<String> {
+    let handle = opened(adapter, README, 0)?;
+    write(adapter, README, handle, 0, b"saved", 0).ok()?;
+    adapter.sync(WriteCall::Fsync, README, handle).ok()?;
+    let receipt = String::from_utf8(adapter.last.bytes()).ok()?;
+    let (_, rest) = receipt.split_once("\"operation_id\":\"")?;
+    let (session, _) = rest.split_once('"')?.0.rsplit_once('/')?;
+    Some(session.to_owned())
+}
+
+/// Every handle of a mount saves in the mount's one session, and another
+/// mount of the same tree in another.
+#[test]
+fn a_mount_has_one_session_and_no_other_mount_has_it() {
+    let (one, other) = (saving_adapter(), saving_adapter());
+    assert!(one.is_some() && other.is_some());
+    let (Some(one), Some(other)) = (one, other) else {
+        return;
+    };
+    let sessions = [&one, &one, &other].map(session_of_a_save);
+
+    assert!(sessions.iter().all(Option::is_some));
+    assert_eq!(sessions[0], sessions[1]);
+    assert_ne!(sessions[0], sessions[2]);
+}
+
+/// A save to one file gives every other file a new basis and no new bytes.
+/// An open of a node that is open already, as `/proc/PID/fd/N` makes one, is
+/// refused when its own file was saved since and not when another was.
+#[test]
+fn a_save_to_another_file_does_not_keep_an_open_node_from_being_opened_again() {
+    let adapter = saving_adapter();
+    assert!(adapter.is_some());
+    let Some(adapter) = adapter else { return };
+    let node = adapter
+        .tree
+        .get(README)
+        .and_then(|node| adapter.looked_up(node, adapter.attr(node).ok()?).ok())
+        .map_or(INodeNo(0), |attr| attr.ino);
+    let open_again = || code(adapter.open_node(node, OpenFlags(libc::O_RDONLY))).map(|_| ());
+    let basis = || adapter.content(README).ok()?.map(|reading| reading.basis);
+    assert_eq!(open_again(), Ok(()));
+    let before = basis();
+
+    for (file, reopened) in [(PACKAGE, Ok(())), (README, Err(libc::ESTALE))] {
+        let handle = opened(&adapter, file, 0).unwrap_or(NEVER_OPENED);
+        assert_eq!(write(&adapter, file, handle, 0, b"SAVED", 0), Ok(5));
+        assert_eq!(code(adapter.sync(WriteCall::Fsync, file, handle)), Ok(()));
+        assert_ne!(basis(), before);
+        assert_eq!(open_again(), reopened);
+    }
 }
