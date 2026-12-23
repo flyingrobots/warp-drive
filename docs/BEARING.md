@@ -20,7 +20,9 @@ Branch `gate/g4a` is kept for reference. Its failing tests were written against 
 
 **Beside it:** Echo revises its `echo-file-aperture` contract to the criteria its owner accepted in flyingrobots/echo#719. Echo records them in its [file aperture topic](https://github.com/flyingrobots/echo/blob/main/docs/topics/FileAperture.md), and the work is the workstream flyingrobots/echo#1743. The parts of G4a that consume a decision waited for that revision. The four Echo tasks that admission and the receipt needed are done, and the pin here moved to `c9e54e578189`, which holds them, on 2026-12-22.
 
-**Next:** G4b ([#21](https://github.com/flyingrobots/warp-drive/issues/21)), a milestone of five tasks, puts the Echo runtime behind the same aperture. Recovery blocks it ([#46](https://github.com/flyingrobots/warp-drive/issues/46)): a proposal that Echo refuses has to stay readable after its handle is released. So do the mount's consistency policy ([#29](https://github.com/flyingrobots/warp-drive/issues/29)), its persistence ([#30](https://github.com/flyingrobots/warp-drive/issues/30)) and Echo's runtime binding (flyingrobots/echo#1752).
+**Next:** G4b ([#21](https://github.com/flyingrobots/warp-drive/issues/21)), a milestone of five tasks, puts the Echo runtime behind the same aperture. Recovery blocks it ([#46](https://github.com/flyingrobots/warp-drive/issues/46)): a proposal that Echo refuses has to stay readable after its handle is released. So do its persistence ([#30](https://github.com/flyingrobots/warp-drive/issues/30)) and Echo's runtime binding (flyingrobots/echo#1752).
+
+**After it:** a production writable mount ([#77](https://github.com/flyingrobots/warp-drive/issues/77)). The owner ruled on 2026-12-22 ([#72](https://github.com/flyingrobots/warp-drive/issues/72)) that a change on it is private to a named workspace, beside a read-only committed view. The [design](design/echo-file-aperture-write-path.md#workspaces) says what that promises. `--writable` refuses every open for writing until the promises are demonstrated ([#91](https://github.com/flyingrobots/warp-drive/issues/91)).
 
 ## What just shipped?
 
