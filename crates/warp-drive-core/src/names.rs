@@ -15,7 +15,7 @@
 //!
 //! **Layer:** core (no FUSE types, no Echo types, no clock).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
@@ -174,8 +174,9 @@ struct State<N, S> {
 /// A site that returned to a name, and the file it was taken from.
 type Returned<N, S> = (S, N, Option<N>);
 
-/// Returns that do not happen: in which call, and to which file.
-type Refused = BTreeSet<(usize, FileObject)>;
+/// Files somebody declared new, each with the call it was new until. In the
+/// calls before that one, no site returns to it.
+type Declared = BTreeMap<FileObject, usize>;
 
 /// The names of one workspace, and which document each file is.
 ///
@@ -191,8 +192,7 @@ pub struct WorkspaceNames<N, S> {
     now: State<N, S>,
     /// Every call that was not refused, in order. Nothing bounds it.
     calls: Vec<Call<N, S>>,
-    /// The returns somebody has said are none: which call, and which file.
-    refused_returns: Refused,
+    declared: Declared,
     /// Every change, decision and admission, in order. Nothing bounds it.
     events: Vec<NameEvent<N, S>>,
 }
@@ -208,7 +208,7 @@ impl<N: Clone + Ord, S: Clone + Ord> WorkspaceNames<N, S> {
             now: start.clone(),
             start,
             calls: Vec::new(),
-            refused_returns: BTreeSet::new(),
+            declared: BTreeMap::new(),
             events: Vec::new(),
         }
     }
@@ -292,14 +292,15 @@ impl<N: Clone + Ord, S: Clone + Ord> WorkspaceNames<N, S> {
     ///
     /// The answer is as if the file had been new when it arrived, and every
     /// other file is what it would be then. When the site had returned to the
-    /// same name several times in a row, all of those files count as new, as
-    /// far as that leaves the site with a file.
+    /// same name several times in a row, all of those files count as new,
+    /// unless that leaves the site with no file. Then only this one does.
     ///
     /// No site returns to the name it has now, unless it goes there and
     /// leaves again. So the next save of the new document leaves it new.
     ///
-    /// A site the file had by an admission, or has had one for since, is
-    /// removed here instead. What was admitted is not reconsidered.
+    /// What was admitted is not reconsidered. When the file has its site by an
+    /// admission, or another admission would have been about another document,
+    /// the site is removed here and nothing else moves.
     ///
     /// # Errors
     ///
@@ -307,8 +308,8 @@ impl<N: Clone + Ord, S: Clone + Ord> WorkspaceNames<N, S> {
     pub fn make_new(&mut self, name: &N) -> Result<(), NameError> {
         let file = self.file_at(name).ok_or(NameError::NoSuchFile)?;
         let before = self.now.clone();
-        while let Some((refused, now)) = self.without_last_return(file) {
-            self.refused_returns = refused;
+        if let Some((declared, now)) = self.with_new(file) {
+            self.declared = declared;
             self.now = now;
         }
         self.apply(Call::MakeNew(name.clone()));
@@ -401,59 +402,55 @@ impl<N: Clone + Ord, S: Clone + Ord> WorkspaceNames<N, S> {
 
     fn apply(&mut self, call: Call<N, S>) -> Vec<Returned<N, S>> {
         let number = self.calls.len();
-        let returned = self.now.apply(number, &call, &self.refused_returns);
+        let returned = self.now.apply(number, &call, &self.declared);
         self.calls.push(call);
         returned.unwrap_or_default()
     }
 
-    /// The workspace as it would be had the rule not given `file` the site it
-    /// gave it last. `None` when it gave it none, or when something admitted
-    /// since would then have been about another document.
-    fn without_last_return(&self, file: FileObject) -> Option<(Refused, State<N, S>)> {
-        let (site, at) = self
+    /// The workspace as it would be had `file` been new from the start.
+    /// `None` when something admitted would then be about another document.
+    fn with_new(&self, file: FileObject) -> Option<(Declared, State<N, S>)> {
+        let mut only = self.declared.clone();
+        only.insert(file, self.calls.len());
+
+        let last = self
             .now
             .sites
             .iter()
             .filter_map(|(site, state)| {
                 let at = state.returns.iter().rposition(|back| back.file == file)?;
-                Some((state.returns.get(at)?.call, site, at))
+                Some((state.returns.get(at)?, at, site, state))
             })
-            .max_by_key(|(call, _, _)| *call)
-            .map(|(_, site, at)| (site, at))?;
-        let returns = &self.now.sites.get(site)?.returns;
-        let name = &returns.get(at)?.name;
-        let run = returns
-            .iter()
-            .take(at + 1)
-            .rev()
-            .take_while(|back| back.name == *name)
-            .count();
-        let without = |count: usize| {
-            let mut refused = self.refused_returns.clone();
-            let undone = returns.iter().take(at + 1).rev().take(count);
-            refused.extend(undone.map(|back| (back.call, back.file)));
-            let state = self.replay(&refused)?;
-            Some((refused, state))
-        };
-        // The longest run that leaves the site a file, or else the last one.
-        (1..=run)
-            .rev()
-            .filter_map(without)
-            .find(|(_, state)| {
-                state
-                    .sites
-                    .get(site)
-                    .is_some_and(|site| site.file.is_some())
-            })
-            .or_else(|| without(1))
+            .max_by_key(|(back, ..)| back.call);
+        if let Some((last, at, site, state)) = last {
+            // The files before it that the site returned to at that name.
+            let mut all = only.clone();
+            let before = state.returns.iter().take(at).rev();
+            for back in before.take_while(|back| back.name == last.name) {
+                let until = all.entry(back.file).or_default();
+                *until = last.call.max(*until);
+            }
+            if all != only
+                && let Some(now) = self.replay(&all)
+                && let Some(holder) = now.sites.get(site).and_then(|site| site.file)
+                && holder != file
+            {
+                return Some((all, now));
+            }
+        }
+        let now = self.replay(&only)?;
+        Some((only, now))
     }
 
-    /// Makes every call again, with `refused` returns that do not happen.
-    /// `None` when something admitted would be about another document.
-    fn replay(&self, refused: &Refused) -> Option<State<N, S>> {
+    /// Makes every call again, with other files `declared` new. `None` when
+    /// something admitted would be about another document.
+    ///
+    /// This is every call there ever was, so a new identity costs more the
+    /// older the workspace is. Nothing else does.
+    fn replay(&self, declared: &Declared) -> Option<State<N, S>> {
         let mut state = self.start.clone();
         for (number, call) in self.calls.iter().enumerate() {
-            state.apply(number, call, refused)?;
+            state.apply(number, call, declared)?;
         }
         Some(state)
     }
@@ -498,7 +495,7 @@ impl<N: Clone + Ord, S: Clone + Ord> State<N, S> {
         &mut self,
         number: usize,
         call: &Call<N, S>,
-        refused: &Refused,
+        declared: &Declared,
     ) -> Option<Vec<Returned<N, S>>> {
         let arrived = match call {
             Call::Create(name) => self.put_file(name.clone()),
@@ -531,7 +528,7 @@ impl<N: Clone + Ord, S: Clone + Ord> State<N, S> {
                 return ended.file.is_none().then(Vec::new);
             }
         };
-        Some(self.arrive(number, arrived, refused))
+        Some(self.arrive(number, arrived, declared))
     }
 
     /// The rule. `file` has just arrived at its name. If it has no site, the
@@ -544,10 +541,10 @@ impl<N: Clone + Ord, S: Clone + Ord> State<N, S> {
         &mut self,
         call: usize,
         mut file: FileObject,
-        refused: &Refused,
+        declared: &Declared,
     ) -> Vec<Returned<N, S>> {
         let mut returned = Vec::new();
-        while !refused.contains(&(call, file))
+        while declared.get(&file).is_none_or(|until| call >= *until)
             && let Some((site, name)) = self.returning_to(file)
             && let Some(state) = self.sites.get_mut(&site)
         {

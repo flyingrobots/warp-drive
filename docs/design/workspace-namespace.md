@@ -85,9 +85,10 @@ What it gives for the sequences the owner named, and a few more:
 **What asking for a new identity does.** The answer is as if the file had been new when it arrived, and every other file is what it would be then:
 
 - No site returns to that name any more, unless one goes there and leaves again. So the next save of the new document, by any editor, leaves it a new document.
-- So the site goes back to the file it was taken from, and a site that was moved along goes back too. The model does this by making the same calls again without that return, and not by undoing steps.
-- When the site had returned to that name several times in a row, as when the new document was itself saved by an editor, all those files count as new. If that would leave the site with no file, fewer of them do.
+- So the site goes back to the file it was taken from, and a site that was moved along goes back too. The model does this by making the same calls again with that file new, and not by undoing steps.
+- When the site had returned to that name several times in a row, as when the new document was itself saved by an editor, all those files count as new. If that would leave the site with no file, only the last one does.
 - What was admitted is not reconsidered. A file that has its site by an admission can still be declared new, and then the site is removed here. So is one that cannot go back without changing what an admission was about.
+- It reads every call the workspace ever made, so it costs more in an old workspace. Nothing else does.
 
 **What the note of origin is.** It belongs to the file object. A program that saves `bar` by replacing it leaves a file with no note. The list of what happened to the names still has it.
 

@@ -410,6 +410,60 @@ fn a_file_declared_new_takes_no_other_site_instead() -> TestResult {
     Ok(())
 }
 
+/// Edge: the new file was moved on, and what came after it is not disturbed.
+/// A site that is on another file stays there.
+#[test]
+fn a_new_identity_leaves_the_files_that_came_after_as_they_are() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"b", "x")?;
+    names.create("b")?;
+    names.rename(&"b", "q")?;
+    names.rename(&"x", "b")?;
+    assert_eq!(sites(&names, ["b", "q"]), [Some('X'), Some('B')]);
+    names.make_new(&"b")?;
+    assert_eq!(sites(&names, ["b", "q"]), [None, Some('B')]);
+
+    let mut names = admitted();
+    names.rename(&"x", "b")?;
+    names.create("x")?;
+    names.rename(&"x", "p")?;
+    names.rename(&"b", "x")?;
+    assert_eq!(sites(&names, ["x", "p"]), [Some('B'), Some('X')]);
+    names.make_new(&"x")?;
+    assert_eq!(sites(&names, ["x", "p"]), [None, Some('X')]);
+    Ok(())
+}
+
+/// Edge: two files were declared new, the first when it was no document. The
+/// second answer does not make the first file one.
+#[test]
+fn a_later_new_identity_respects_an_earlier_one() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"x", "y")?;
+    names.create("x")?;
+    names.rename(&"y", "z")?;
+    names.create("y")?;
+    names.make_new(&"y")?;
+    names.make_new(&"x")?;
+    assert_eq!(sites(&names, ["x", "y", "z"]), [None, None, Some('X')]);
+    Ok(())
+}
+
+/// Edge: a document that was removed by a move stays removed.
+#[test]
+fn a_new_identity_brings_back_no_document_that_was_replaced() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"b", "p")?;
+    names.create("b")?;
+    names.remove(&"x")?;
+    names.create("x")?;
+    names.rename(&"x", "b")?;
+    names.make_new(&"b")?;
+    assert_eq!(sites(&names, ["b", "p"]), [None, None]);
+    assert_eq!(names.derived_from(&"p"), Some(&'B'));
+    Ok(())
+}
+
 /// Edge: the document was replaced once, then moved, then replaced again. Its
 /// first file is gone, and the moved one gets the site back.
 #[test]
@@ -690,6 +744,68 @@ fn declaring_a_file_new_is_as_if_it_had_been_new_when_it_arrived() {
         }
     }
     assert!(compared > 10_000, "{compared}");
+}
+
+/// Stress: a file is made, moved about among others, and declared new only
+/// then. The answer is what it would be had no site ever returned to it.
+#[test]
+fn a_file_declared_new_late_is_as_if_no_site_had_returned_to_it() {
+    let mut state = 0xA076_1D64_78BD_642F_u64;
+    let mut compared = 0;
+    for _ in 0..20_000 {
+        let mut late = admitted();
+        let mut calls = Vec::new();
+        for _ in 0..5 {
+            calls.push(next(&mut state));
+        }
+        for number in &calls {
+            call(&mut late, *number);
+        }
+        let new = NAMES[next(&mut state) % NAMES.len()];
+        let mut never_returned = late.clone();
+        never_returned
+            .declared
+            .insert(super::FileObject(late.now.next_file), usize::MAX);
+        let Ok(file) = late.create(new) else { continue };
+        assert_eq!(never_returned.create(new), Ok(file));
+        for _ in 0..4 {
+            let number = next(&mut state);
+            // Program calls only: an admission would settle what the file is.
+            if number < 36 && matches!(number % 9, 0 | 1 | 5..) {
+                calls.push(number);
+                call(&mut late, number);
+                call(&mut never_returned, number);
+            }
+        }
+        let Some(at) = NAMES
+            .into_iter()
+            .find(|name| late.file_at(name) == Some(file))
+        else {
+            continue;
+        };
+        // Then the answer is about several files, see above.
+        let several = [&late, &never_returned].into_iter().any(|names| {
+            names.now.sites.values().any(|site| {
+                let returns = &site.returns;
+                returns.iter().enumerate().any(|(index, back)| {
+                    back.file == file && index > 0 && returns[index - 1].name == back.name
+                })
+            })
+        });
+        if several {
+            continue;
+        }
+        assert_eq!(late.make_new(&at), Ok(()));
+        assert_eq!(never_returned.make_new(&at), Ok(()));
+        assert_sound(&late, &calls);
+        assert_eq!(
+            sites(&late, NAMES),
+            sites(&never_returned, NAMES),
+            "{new} made, then declared new at {at}: {calls:?}"
+        );
+        compared += 1;
+    }
+    assert!(compared > 2_000, "{compared}");
 }
 
 /// Stress: every sequence of three calls, and long generated ones. After each
