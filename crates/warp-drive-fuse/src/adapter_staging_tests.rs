@@ -781,6 +781,34 @@ fn a_mount_saves_past_its_window_and_the_aperture_keeps_one_decision() {
     assert_eq!(adapter.sites.remembered_operations(), Some(1));
 }
 
+/// The limit an aperture states reaches the save of a handle. Content past it
+/// is `EFBIG` and is not proposed, and the same handle saves once it is short
+/// enough.
+#[test]
+fn a_mount_keeps_to_the_content_limit_its_aperture_states() {
+    let adapter = saving_adapter().map(|mut adapter| {
+        adapter.sites.stated_limit = Some(4);
+        adapter
+    });
+    let handle = adapter
+        .as_ref()
+        .and_then(|adapter| opened(adapter, README, 0));
+    assert!(handle.is_some());
+    let (Some(adapter), Some(handle)) = (adapter, handle) else {
+        return;
+    };
+    let sync = || code(adapter.sync(WriteCall::Fsync, README, handle));
+
+    assert_eq!(truncate(&adapter, README, handle, 0), Ok(0));
+    assert_eq!(write(&adapter, README, handle, 0, b"12345", 0), Ok(5));
+    assert_eq!(sync(), Err(libc::EFBIG));
+    assert_eq!(adapter.sites.remembered_operations(), Some(0));
+
+    assert_eq!(truncate(&adapter, README, handle, 4), Ok(4));
+    assert_eq!(sync(), Ok(()));
+    assert_eq!(adapter.sites.remembered_operations(), Some(1));
+}
+
 /// The session of a saved operation, as `/.warp/intents/last` prints it.
 fn session_of_a_save(adapter: &FuseAdapter) -> Option<String> {
     let handle = opened(adapter, README, 0)?;

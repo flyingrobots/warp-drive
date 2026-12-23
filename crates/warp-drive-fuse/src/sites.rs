@@ -47,6 +47,9 @@ pub(crate) struct ContentSites {
     /// Behind a lock, because a proposal changes it.
     aperture: Mutex<InMemoryFileAperture>,
     sites: HashMap<Ino, FileSiteId>,
+    /// The content limit a test has this state.
+    #[cfg(test)]
+    pub(crate) stated_limit: Option<u64>,
 }
 
 /// Why a content file has no projection to give.
@@ -101,6 +104,10 @@ fn causal_site(index: u64) -> CausalSiteId {
 impl Propose for ContentSites {
     /// The in-memory aperture has none. An aperture over Echo's runtime has.
     fn content_limit(&self) -> Option<u64> {
+        #[cfg(test)]
+        if self.stated_limit.is_some() {
+            return self.stated_limit;
+        }
         None
     }
 
@@ -191,6 +198,8 @@ impl ContentSites {
         Ok(Self {
             aperture: Mutex::new(aperture),
             sites: files.iter().map(|file| file.ino).zip(sites).collect(),
+            #[cfg(test)]
+            stated_limit: None,
         })
     }
 
@@ -252,6 +261,7 @@ impl ContentSites {
                 FileApertureIncarnation::from_bytes([0; 16]),
             )),
             sites: HashMap::from([(ino, FileSiteId::from_bytes([0x5a; 32]))]),
+            stated_limit: None,
         }
     }
 }

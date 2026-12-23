@@ -1275,6 +1275,31 @@ fn content_past_the_limit_takes_no_number_and_stops_no_other_save() {
     assert_eq!(decided, (Err(SaveError::Stale), Some(0)), "it was decided");
 }
 
+/// A handle whose content was past the limit is made shorter and saves. It is
+/// the first operation, and nothing is left to keep.
+#[test]
+fn content_made_shorter_than_the_limit_is_saved() {
+    let (aperture, recovery, ids) = (Scripted::holding_at_most(8), records(4), ids());
+    let session = aperture.as_ref().and_then(Scripted::open);
+    assert!(session.is_some());
+    let (Some(aperture), Some(mut session)) = (aperture, session) else {
+        return;
+    };
+    assert_eq!(staged(&recovery, &mut session, b"NINE BYTE"), Ok(()));
+    let refused = saved_by(&recovery, &mut session, &ids, &aperture, WriteCall::Fsync);
+    assert_eq!(refused, (Err(SaveError::TooLarge), None));
+
+    let shorter = recovery.change(&mut session, |session| session.truncate(8));
+    assert_eq!(shorter, Ok(()));
+    let saved = saved_by(&recovery, &mut session, &ids, &aperture, WriteCall::Fsync);
+
+    assert_eq!(saved, (Ok(()), None));
+    assert_eq!(aperture.saved(), b"NINE BYT");
+    assert_eq!(aperture.acknowledged(), [(1, 0)]);
+    assert_eq!(recovery.released(&mut session, PATH, &ids, None), None);
+    assert_eq!(used(&recovery), (0, 0));
+}
+
 /// A handle released with content past the limit leaves its bytes in a
 /// record, although nothing was proposed.
 #[test]
