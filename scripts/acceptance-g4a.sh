@@ -115,6 +115,12 @@ receipt()   { cat "$SAVING/.warp/intents/last"; }
 proposals() { json_int_value "$(cat "$SAVING/.warp/stats")" proposal_count; }
 digest_of() { json_hex_value "$1" "$2"; }
 
+# The operation of a receipt, as aperture/session/number. Empty when it has
+# another form.
+operation_of() {
+    echo "$1" | sed -nE 's|.*"operation_id":"([0-9a-f]{32}/[0-9]+/[0-9]+)".*|\1|p'
+}
+
 # assert_unavailable RECEIPT MEMBER REASON
 assert_unavailable() {
     assert_contains "$1" "\"$2\":{\"unavailable\":\"$3\",\"because\":\"" \
@@ -176,7 +182,8 @@ assert_contains "$OBSTRUCTED" '"disposition":"Obstructed","obstruction":"StaleBa
     "the receipt names the obstruction's kind"
 assert_eq "$(digest_of "$OBSTRUCTED" previous_basis)" "$(digest_of "$COMMITTED" previous_basis)" \
     "both writers saved on one basis"
-assert_not_contains "$OBSTRUCTED" "$(digest_of "$COMMITTED" operation_id)" \
+COMMITTED_ID=$(operation_of "$COMMITTED")
+assert_eq "$(operation_of "$OBSTRUCTED")" "${COMMITTED_ID%/1}/2" \
     "the two saves are two operations"
 for MEMBER in updated_basis settled_revision result_digest; do
     assert_unavailable "$OBSTRUCTED" "$MEMBER" Refused
