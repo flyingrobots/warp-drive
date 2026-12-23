@@ -298,8 +298,7 @@ fn a_file_declared_new_has_no_site_and_the_original_gets_it_back() -> TestResult
         names.events().last(),
         Some(&NameEvent::NewIdentity {
             name: "x",
-            site: Some('X'),
-            returned_to: Some("y"),
+            moved: vec![('X', Some("y"))],
         })
     );
 
@@ -361,6 +360,78 @@ fn an_original_moved_over_another_document_gets_its_site_back() -> TestResult {
     saved.save_admitted(&"b")?;
     saved.make_new(&"x")?;
     assert_eq!(sites(&saved, ["x", "b"]), [None, Some('B')]);
+    Ok(())
+}
+
+/// Edge: giving one site back takes a file from another site, whose own file
+/// is still there. Each goes back to its own.
+#[test]
+fn sites_that_were_moved_along_all_go_back() -> TestResult {
+    let mut half_swapped = admitted();
+    half_swapped.rename(&"x", "t")?;
+    half_swapped.rename(&"b", "x")?;
+    half_swapped.create("b")?;
+    half_swapped.make_new(&"b")?;
+    assert_eq!(
+        sites(&half_swapped, ["x", "t", "b"]),
+        [Some('B'), Some('X'), None]
+    );
+    assert_eq!(
+        half_swapped.events().last(),
+        Some(&NameEvent::NewIdentity {
+            name: "b",
+            moved: vec![('B', Some("x")), ('X', Some("t"))],
+        })
+    );
+
+    let mut shifted = admitted();
+    shifted.rename(&"b", "c")?;
+    shifted.rename(&"x", "b")?;
+    shifted.create("x")?;
+    shifted.make_new(&"x")?;
+    assert_eq!(
+        sites(&shifted, ["b", "c", "x"]),
+        [Some('X'), Some('B'), None]
+    );
+    Ok(())
+}
+
+/// Edge: a new file was moved on to a name that another site had left. As a
+/// new file it would have been that document, and it is not that one either.
+#[test]
+fn a_file_declared_new_takes_no_other_site_instead() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"b", "c")?;
+    names.rename(&"x", "y")?;
+    names.create("x")?;
+    names.rename(&"x", "b")?;
+    names.make_new(&"b")?;
+    assert_eq!(sites(&names, ["b", "c", "y"]), [None, Some('B'), Some('X')]);
+    Ok(())
+}
+
+/// Edge: the document was replaced once, then moved, then replaced again. Its
+/// first file is gone, and the moved one gets the site back.
+#[test]
+fn the_oldest_file_that_is_still_there_gets_the_site_back() -> TestResult {
+    let mut names = admitted();
+    names.create("t")?;
+    names.rename(&"t", "x")?;
+    names.rename(&"x", "y")?;
+    names.create("x")?;
+    names.make_new(&"x")?;
+    assert_eq!(sites(&names, ["x", "y"]), [None, Some('X')]);
+    Ok(())
+}
+
+/// The answer is about one name. Another name the site left still calls it.
+#[test]
+fn a_new_identity_leaves_the_other_names_as_they_were() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"x", "y")?;
+    names.make_new(&"y")?;
+    names.create("x")?;
+    assert_eq!(sites(&names, ["x", "y"]), [Some('X'), None]);
     Ok(())
 }
 
@@ -442,7 +513,11 @@ fn the_events_name_every_change_in_order() -> TestResult {
                 to: "y",
                 replaced: false,
             },
-            NameEvent::RenameAdmitted { site, name: "y" },
+            NameEvent::RenameAdmitted {
+                site,
+                name: "y",
+                ended: None,
+            },
             NameEvent::Removed { name: "y" },
             NameEvent::RemovalAdmitted { site },
         ]
@@ -515,13 +590,14 @@ fn call(names: &mut Names, number: usize) {
 
 /// NS-01, and what the model's own bookkeeping needs.
 fn assert_sound(names: &Names, calls: &[usize]) {
-    for (name, file) in &names.names {
+    let now = &names.now;
+    for (name, file) in &now.names {
         assert_eq!(
-            names.files.get(file).map(|f| f.name),
+            now.files.get(file).map(|f| f.name),
             Some(*name),
             "{calls:?}"
         );
-        let held: Vec<_> = names
+        let held: Vec<_> = now
             .sites
             .iter()
             .filter(|(_, state)| state.file == Some(*file))
@@ -534,10 +610,10 @@ fn assert_sound(names: &Names, calls: &[usize]) {
             "{name} after {calls:?}"
         );
     }
-    assert_eq!(names.names.len(), names.files.len(), "{calls:?}");
-    let admitted: BTreeSet<_> = names.sites.values().map(|s| s.admitted_name).collect();
-    assert_eq!(admitted.len(), names.sites.len(), "{calls:?}");
-    for (site, state) in &names.sites {
+    assert_eq!(now.names.len(), now.files.len(), "{calls:?}");
+    let admitted: BTreeSet<_> = now.sites.values().map(|s| s.admitted_name).collect();
+    assert_eq!(admitted.len(), now.sites.len(), "{calls:?}");
+    for (site, state) in &now.sites {
         let on: Vec<_> = NAMES
             .iter()
             .filter(|name| names.site_at(name) == Some(site))
@@ -551,6 +627,69 @@ fn assert_sound(names: &Names, calls: &[usize]) {
             "{calls:?}"
         );
     }
+}
+
+/// The next number of a fixed sequence (xorshift), so a failure repeats.
+fn next(state: &mut u64) -> usize {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    usize::try_from(*state % CALLS as u64).unwrap_or(0)
+}
+
+/// Stress: a file is made anywhere and declared new. Every other name is what
+/// it was before, and calls back what it did before.
+///
+/// When the site had returned to that name already, the answer is about those
+/// files too, so what was there before is not what is wanted.
+/// `the_original_gets_its_site_back_after_several_replacements` is about that.
+#[test]
+fn declaring_a_file_new_is_as_if_it_had_been_new_when_it_arrived() {
+    let mut state = 0xD1B5_4A32_D192_ED03_u64;
+    let mut compared = 0;
+    for _ in 0..2_000 {
+        let mut before = admitted();
+        let mut calls = Vec::new();
+        for _ in 0..12 {
+            let number = next(&mut state);
+            calls.push(number);
+            call(&mut before, number);
+            for new in NAMES {
+                let mut after = before.clone();
+                if after.create(new).is_err() {
+                    continue;
+                }
+                let returned_before = after
+                    .site_at(&new)
+                    .and_then(|site| before.now.sites.get(site)?.returns.last())
+                    .is_some_and(|last| last.name == new);
+                if returned_before {
+                    continue;
+                }
+                assert_eq!(after.make_new(&new), Ok(()));
+                assert_sound(&after, &calls);
+                assert_eq!(after.site_at(&new), None, "{new} after {calls:?}");
+                for other in NAMES.into_iter().filter(|name| *name != new) {
+                    assert_eq!(
+                        after.site_at(&other),
+                        before.site_at(&other),
+                        "{other} when {new} is new after {calls:?}"
+                    );
+                    let (mut then, mut now) = (before.clone(), after.clone());
+                    if then.create(other).is_ok() {
+                        assert_eq!(now.create(other).map(|_| ()), Ok(()));
+                        assert_eq!(
+                            now.site_at(&other),
+                            then.site_at(&other),
+                            "a file made at {other} when {new} is new after {calls:?}"
+                        );
+                        compared += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(compared > 10_000, "{compared}");
 }
 
 /// Stress: every sequence of three calls, and long generated ones. After each
@@ -571,16 +710,12 @@ fn no_sequence_of_calls_leaves_one_site_on_two_files() {
         }
     }
 
-    // Xorshift, from a fixed start, so a failure can be repeated.
     let mut state = 0x9E37_79B9_7F4A_7C15_u64;
     for _ in 0..2_000 {
         let mut names = admitted();
         let mut calls = Vec::new();
         for _ in 0..40 {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            let number = usize::try_from(state % CALLS as u64).unwrap_or(0);
+            let number = next(&mut state);
             calls.push(number);
             call(&mut names, number);
             assert_sound(&names, &calls);

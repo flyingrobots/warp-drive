@@ -45,7 +45,7 @@ A file that loses its site this way becomes a new file, and counts as having jus
 
 **When several sites left one name**, the one that left it last returns, because its file was the last to be seen there. The others keep their files. They have still left the name, so the next file without a site to arrive there gets the next of them. A site whose file was saved since it left is passed over.
 
-**Names are forgotten** in three ways. A site forgets a name when it returns to it. It forgets all of them when it is back at its admitted name, because then nothing about its name is pending. And being moved by this rule is not leaving: only a call by a program makes a site leave a name. So every step of the rule uses up a name that was left, and it always comes to an end.
+**Names are forgotten.** A site forgets a name when it returns to it, and every site forgets a name when the file there is declared new. It forgets all of them when it is back at its admitted name, because then nothing about its name is pending. And being moved by this rule is not leaving: only a call by a program makes a site leave a name. So every step of the rule uses up a name that was left, and it always comes to an end.
 
 When a removal or a rename of the site is admitted, the names it left before are forgotten. A removed site has ended, so a file made under its name afterwards is new. A renamed one has a new admitted name, and its old name is free. A rename over another document, once admitted, ended that document too.
 
@@ -55,9 +55,8 @@ A decision is applied before the names it was about change again. Whoever propos
 flowchart TD
     A["A file without a site arrives at a name"] --> B{"Which sites left this name, and had<br/>no removal, rename or save<br/>admitted since?"}
     B -->|None| N["New file, no identity yet"]
-    B -->|One or more| D{"Did somebody ask<br/>for a new identity?"}
-    D -->|Yes| N
-    D -->|No| E["This file has the site that left last.<br/>The file that had it, if it is still there,<br/>is a new file derived from it"]
+    B -->|One or more| E["This file has the site that left last.<br/>The file that had it, if it is still there,<br/>is a new file derived from it"]
+    E -.->|"Somebody asks for<br/>a new identity"| N
 ```
 
 What it gives for the sequences the owner named, and a few more:
@@ -83,12 +82,12 @@ What it gives for the sequences the owner named, and a few more:
 
 **What that costs.** The person who did mean two documents gets the old history under the new `foo`, and `bar` starts again with only a note of where it came from. A save makes that permanent. So the workspace's report names every file whose identity this rule decided, and a new identity can be asked for. It has to be asked for before the save.
 
-**What asking for a new identity does.** The answer is as if the file had been new from the start:
+**What asking for a new identity does.** The answer is as if the file had been new when it arrived, and every other file is what it would be then:
 
 - No site returns to that name any more, unless one goes there and leaves again. So the next save of the new document, by any editor, leaves it a new document.
-- The site goes back to its *original*, the file it was when something about it was last admitted, however many replacements came between.
-- The original can have been moved over another document, and hold that one's site by the rule. It gets its own back, and the other document is removed here, as after any rename over it. If something was admitted for the other document in that file since, the file keeps that site.
-- When there is no original any more, the site is removed here.
+- So the site goes back to the file it was taken from, and a site that was moved along goes back too. The model does this by making the same calls again without that return, and not by undoing steps.
+- When the site had returned to that name several times in a row, as when the new document was itself saved by an editor, all those files count as new. If that would leave the site with no file, fewer of them do.
+- What was admitted is not reconsidered. A file that has its site by an admission can still be declared new, and then the site is removed here. So is one that cannot go back without changing what an admission was about.
 
 **What the note of origin is.** It belongs to the file object. A program that saves `bar` by replacing it leaves a file with no note. The list of what happened to the names still has it.
 
@@ -164,6 +163,7 @@ The owner asked for the ambiguous case to be defined. These are the answers of t
 - "A name the site has left" includes a name that was only ever given in the workspace. The admitted name alone would make a file that is renamed and then saved in Vim lose its site.
 
 - A new identity makes the name free of every site that left it. Marking only the file would let the next save undo the answer, because an editor's save makes another file.
+- `mv foo bar`, a new `foo`, `mv foo baz`, another new `foo`, and that one is declared new: `bar` gets the site and not `baz`. An editor that keeps a backup makes the same calls.
 
 ## Not settled
 
