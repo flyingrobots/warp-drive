@@ -19,12 +19,14 @@ use echo_file_aperture::{
     FileContentProposal, FileEvidence, FileEvidenceGap, FileObstructionReason, FileProposalError,
     FileRuntimeEvidence,
 };
-use warp_drive_core::{ContentFile, Ino};
+use warp_drive_core::{ContentFile, InMemoryRecovery, Ino, KeptOutcome, RecoveryFull};
 
 use super::{Placement, Propose, SaveError, Sessions, StageError, WriteSession};
 use crate::operations::OperationIds;
-use crate::receipt::{Asked, Attempt, LastReceipt, Unanswered};
+use crate::receipt::{Asked, Attempt, LastReceipt, Receipt, Unanswered};
+use crate::recovering::{ChangeError, Recovery};
 use crate::sites::ContentSites;
+use crate::stats::WriteCall;
 
 /// The one file of these tests.
 const FILE: Ino = Ino(2);
@@ -52,6 +54,7 @@ struct Scripted {
     script: RefCell<VecDeque<Answer>>,
     sent: RefCell<Vec<FileContentProposal>>,
     last: LastReceipt,
+    receipt: RefCell<Option<Receipt>>,
 }
 
 impl Scripted {
@@ -69,6 +72,7 @@ impl Scripted {
             script: RefCell::new(script.iter().copied().collect()),
             sent: RefCell::new(Vec::new()),
             last: LastReceipt::new(|| None),
+            receipt: RefCell::new(None),
         })
     }
 
@@ -134,7 +138,8 @@ impl Propose for Scripted {
                 runtime: FileRuntimeEvidence::unavailable(FileEvidenceGap::NoRuntime),
             }),
         };
-        self.last.record(&asked, &answered);
+        self.receipt
+            .replace(Some(self.last.record(&asked, &answered)));
         answered
     }
 }
@@ -579,4 +584,313 @@ fn an_obstructed_retry_is_not_receipted_as_a_refusal() {
     assert!(!outcome.contains("Refused"), "{receipt}");
     assert!(says(retry, "disposition", "\"Obstructed\""), "{receipt}");
     assert!(says(retry, "obstruction", "\"StaleBasis\""), "{receipt}");
+}
+
+// ── What is kept ────────────────────────────────────────────────────────
+
+/// The path of [`FILE`].
+const PATH: &[u8] = b"/README.md";
+
+/// Records with room for `slots`.
+fn records(slots: usize) -> Recovery {
+    Recovery::kept_in(InMemoryRecovery::bounded(slots, u64::MAX))
+}
+
+/// Write `bytes` over the start of `session`, with room reserved in
+/// `recovery`.
+fn staged(
+    recovery: &Recovery,
+    session: &mut WriteSession,
+    bytes: &[u8],
+) -> Result<(), ChangeError> {
+    recovery.change(session, |session| session.write(Placement::At(0), bytes))
+}
+
+/// Save `session` as `call`, and have `recovery` act on the answer as the
+/// adapter does. Gives the answer and the slot of the record it made.
+fn saved_by(
+    recovery: &Recovery,
+    session: &mut WriteSession,
+    ids: &OperationIds,
+    aperture: &Scripted,
+    call: WriteCall,
+) -> (Result<(), SaveError>, Option<usize>) {
+    let answer = session.save(ids, aperture);
+    let slot = aperture
+        .receipt
+        .take()
+        .and_then(|receipt| recovery.answered(session, PATH, call, receipt));
+    (answer, slot)
+}
+
+/// How many records `recovery` holds, and how many reservations.
+fn used(recovery: &Recovery) -> (u64, u64) {
+    let stats = recovery.stats_members();
+    let count = |key: &str| {
+        stats
+            .split_once(&format!("\"{key}\":"))
+            .and_then(|(_, rest)| rest.trim_start().split(',').next()?.parse().ok())
+            .unwrap_or(u64::MAX)
+    };
+    (
+        count("recovery_record_count"),
+        count("recovery_reserved_count"),
+    )
+}
+
+/// The receipt of the record in `slot`.
+fn receipt_of(recovery: &Recovery, slot: usize) -> String {
+    recovery.record(slot).map_or_else(String::new, |record| {
+        String::from_utf8_lossy(&record.receipt).into_owned()
+    })
+}
+
+/// Room is held from the first change until its save is decided. A commit
+/// gives it back, and so does a change that was refused.
+#[test]
+fn room_is_held_from_the_first_change_until_the_save_commits() {
+    let (aperture, recovery, ids) = (Scripted::answering(&[]), records(4), ids());
+    let session = aperture.as_ref().and_then(Scripted::open);
+    let (Some(aperture), Some(mut session)) = (aperture, session) else {
+        return;
+    };
+    let past_limit = recovery.change(&mut session, |session| session.truncate(u64::MAX));
+    assert_eq!(past_limit, Err(ChangeError::Session(StageError::PastLimit)));
+    assert_eq!(staged(&recovery, &mut session, b""), Ok(()));
+    assert_eq!(used(&recovery), (0, 0));
+
+    assert_eq!(staged(&recovery, &mut session, b"one"), Ok(()));
+    assert_eq!(staged(&recovery, &mut session, b"two"), Ok(()));
+    assert_eq!(used(&recovery), (0, 1));
+
+    let saved = saved_by(&recovery, &mut session, &ids, &aperture, WriteCall::Fsync);
+    assert_eq!(saved, (Ok(()), None));
+    assert_eq!(used(&recovery), (0, 0));
+    assert_eq!(recovery.released(&mut session, PATH, &ids, None), None);
+    assert_eq!(used(&recovery), (0, 0));
+}
+
+/// Without room nothing is staged, and the session is as it was.
+#[test]
+fn a_change_with_no_room_for_its_record_is_not_taken() {
+    let (aperture, recovery) = (Scripted::answering(&[]), records(1));
+    let first = aperture.as_ref().and_then(Scripted::open);
+    let second = aperture.as_ref().and_then(Scripted::open);
+    assert!(first.is_some() && second.is_some());
+    let (Some(mut first), Some(mut second)) = (first, second) else {
+        return;
+    };
+    let no_room = Err(ChangeError::NoRoom(RecoveryFull::Slots));
+
+    assert_eq!(staged(&recovery, &mut first, b"one"), Ok(()));
+    assert_eq!(staged(&recovery, &mut second, b"two"), no_room);
+    let cut = recovery.change(&mut second, |session| session.truncate(0));
+    assert_eq!(cut, no_room);
+    assert_eq!(recovery.opened_staged(&mut second), no_room);
+
+    assert!(!second.is_staged());
+    assert_eq!(second.bytes(), ORIGINAL);
+    assert_eq!(used(&recovery), (0, 1));
+    assert_eq!(staged(&recovery, &mut first, b"more"), Ok(()));
+}
+
+/// Every kind of refusal of a first submission leaves a record at once. One
+/// that lets the session go on lets the next change reserve again.
+#[test]
+fn a_refused_save_is_kept_and_the_next_change_reserves_again() {
+    for kind in OTHER_KINDS {
+        let aperture = Scripted::answering(&[Answer::Obstruct(kind)]);
+        let (recovery, ids) = (records(4), ids());
+        let session = aperture.as_ref().and_then(Scripted::open);
+        assert!(session.is_some());
+        let (Some(aperture), Some(mut session)) = (aperture, session) else {
+            return;
+        };
+        assert_eq!(staged(&recovery, &mut session, b"REFUSED!"), Ok(()));
+
+        let refused = saved_by(&recovery, &mut session, &ids, &aperture, WriteCall::Flush);
+        assert_eq!(refused, (Err(SaveError::Refused(kind)), Some(0)));
+        assert_eq!(used(&recovery), (1, 0));
+        let again = saved_by(&recovery, &mut session, &ids, &aperture, WriteCall::Flush);
+        assert_eq!(again, (Err(SaveError::Refused(kind)), None));
+
+        assert_eq!(staged(&recovery, &mut session, b"ACCEPTED"), Ok(()));
+        assert_eq!(used(&recovery), (1, 1));
+        let saved = saved_by(&recovery, &mut session, &ids, &aperture, WriteCall::Flush);
+        assert_eq!(saved, (Ok(()), None));
+
+        let record = recovery.record(0);
+        assert_eq!(used(&recovery), (1, 0));
+        assert_eq!(
+            record
+                .as_deref()
+                .map(|record| (&*record.original, &*record.proposed, record.outcome)),
+            Some((ORIGINAL, &b"REFUSED!"[..], KeptOutcome::Obstructed))
+        );
+    }
+}
+
+/// The aperture took the proposal and lost its answer. The room stays held
+/// while the outcome is unknown. At the release the record says "unknown",
+/// under the operation's own ID, and never "not submitted".
+#[test]
+fn a_lost_answer_is_kept_at_the_release_as_unknown() {
+    for lost in [Answer::LoseTheReply, Answer::LoseTheProposal] {
+        let (aperture, recovery, ids) = (Scripted::answering(&[lost]), records(4), ids());
+        let session = aperture.as_ref().and_then(Scripted::open);
+        assert!(session.is_some());
+        let (Some(aperture), Some(mut session)) = (aperture, session) else {
+            return;
+        };
+        assert_eq!(staged(&recovery, &mut session, b"CHANGED!"), Ok(()));
+
+        let answer = saved_by(&recovery, &mut session, &ids, &aperture, WriteCall::Fsync);
+        assert_eq!(answer, (Err(SaveError::Undecided), None));
+        assert_eq!(used(&recovery), (0, 1));
+
+        let kept = recovery.released(&mut session, PATH, &ids, None);
+        let sent = aperture.sent.borrow().first().map(|sent| sent.operation_id);
+        assert_eq!(kept, Some((sent, 0)));
+        assert_eq!(used(&recovery), (1, 0));
+        let receipt = receipt_of(&recovery, 0);
+        for (key, value) in [
+            ("disposition", "\"Unknown\""),
+            ("obstruction", "null"),
+            ("operation_id", FIRST_ID),
+            ("outcome", "\"Unknown\""),
+            ("submitted_by", "\"fsync\""),
+        ] {
+            assert!(says(&receipt, key, value), "{key} in {receipt}");
+        }
+        assert!(!receipt.contains("NeverSubmitted"), "{receipt}");
+        assert!(!receipt.contains("NotSubmitted"), "{receipt}");
+    }
+}
+
+/// The aperture forgot the operation and answered its retry as stale. The
+/// record gives that as the retry's answer. It carries the ID both
+/// submissions had, and names the callback that made the first.
+#[test]
+fn an_obstructed_retry_is_kept_as_unknown_with_the_retrys_answer() {
+    let stale = Answer::Obstruct(FileObstructionReason::StaleBasis);
+    let aperture = Scripted::answering(&[Answer::LoseTheReply, stale]);
+    let (recovery, ids) = (records(4), ids());
+    let session = aperture.as_ref().and_then(Scripted::open);
+    assert!(session.is_some());
+    let (Some(aperture), Some(mut session)) = (aperture, session) else {
+        return;
+    };
+    assert_eq!(staged(&recovery, &mut session, b"CHANGED!"), Ok(()));
+    for call in [WriteCall::Fsync, WriteCall::Flush] {
+        let answer = saved_by(&recovery, &mut session, &ids, &aperture, call);
+        assert_eq!(answer, (Err(SaveError::Undecided), None));
+    }
+    let sent: Vec<_> = aperture
+        .sent
+        .borrow()
+        .iter()
+        .map(|sent| sent.operation_id)
+        .collect();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent.first(), sent.last());
+
+    assert!(recovery.released(&mut session, PATH, &ids, None).is_some());
+
+    let record = recovery.record(0);
+    assert_eq!(
+        record.map(|record| (record.outcome, record.proposed.clone())),
+        Some((KeptOutcome::Unknown, b"CHANGED!".to_vec()))
+    );
+    let receipt = receipt_of(&recovery, 0);
+    let (outcome, retry) = receipt.split_once("\"retry_answer\":").unwrap_or_default();
+    assert!(says(outcome, "disposition", "\"Unknown\""), "{receipt}");
+    assert!(says(outcome, "obstruction", "null"), "{receipt}");
+    assert!(says(outcome, "operation_id", FIRST_ID), "{receipt}");
+    assert!(says(retry, "obstruction", "\"StaleBasis\""), "{receipt}");
+    assert!(says(retry, "outcome", "\"Unknown\""), "{receipt}");
+    assert!(says(retry, "submitted_by", "\"fsync\""), "{receipt}");
+}
+
+/// A retry that commits leaves nothing to keep.
+#[test]
+fn a_retry_that_commits_gives_the_room_back() {
+    let aperture = Scripted::answering(&[Answer::LoseTheReply]);
+    let (recovery, ids) = (records(4), ids());
+    let session = aperture.as_ref().and_then(Scripted::open);
+    assert!(session.is_some());
+    let (Some(aperture), Some(mut session)) = (aperture, session) else {
+        return;
+    };
+    assert_eq!(staged(&recovery, &mut session, b"CHANGED!"), Ok(()));
+    let lost = saved_by(&recovery, &mut session, &ids, &aperture, WriteCall::Fsync);
+    let found = saved_by(&recovery, &mut session, &ids, &aperture, WriteCall::Flush);
+
+    assert_eq!(lost.0, Err(SaveError::Undecided));
+    assert_eq!(found, (Ok(()), None));
+    assert_eq!(recovery.released(&mut session, PATH, &ids, None), None);
+    assert_eq!(used(&recovery), (0, 0));
+}
+
+/// A change reached the release and was never submitted. Its record says so.
+/// The ID it has names the record, and no proposal carried it. A mount with
+/// no ID left keeps the record without one.
+#[test]
+fn a_change_that_was_never_submitted_is_kept_and_says_so() {
+    for (ids, named) in [(ids(), FIRST_ID), (OperationIds::used_up(), "null")] {
+        let (aperture, recovery) = (Scripted::answering(&[]), records(4));
+        let session = aperture.as_ref().and_then(Scripted::open);
+        assert!(session.is_some());
+        let (Some(aperture), Some(mut session)) = (aperture, session) else {
+            return;
+        };
+        assert_eq!(staged(&recovery, &mut session, b"CHANGED!"), Ok(()));
+
+        assert!(recovery.released(&mut session, PATH, &ids, None).is_some());
+
+        assert_eq!(aperture.count(), 0);
+        assert_eq!(used(&recovery), (1, 0));
+        let receipt = receipt_of(&recovery, 0);
+        for (key, value) in [
+            ("disposition", "\"NeverSubmitted\""),
+            ("answers", "null"),
+            ("operation_id", named),
+            ("failure", "null"),
+            ("submitted_by", "null"),
+        ] {
+            assert!(says(&receipt, key, value), "{key} in {receipt}");
+        }
+        let record = recovery.record(0);
+        assert_eq!(
+            record.map(|record| (record.original.clone(), record.proposed.clone())),
+            Some((ORIGINAL.to_vec(), b"CHANGED!".to_vec()))
+        );
+    }
+}
+
+/// The host's time is in the record when it has one and says why when it has
+/// none. The operation, the outcome and the slots are the same either way,
+/// with a clock that runs backwards too.
+#[test]
+fn the_hosts_time_changes_nothing_but_itself() {
+    let at = |seconds| std::time::UNIX_EPOCH.checked_add(Duration::from_secs(seconds));
+    for (times, said) in [
+        ([None, None], "\"observed_at\":{\"unavailable\":\"NoTime\""),
+        (
+            [at(20), at(10)],
+            "\"observed_at\":{\"clock\":\"host\",\"unix_ms\":10000}",
+        ),
+    ] {
+        let (aperture, recovery, ids) = (Scripted::answering(&[]), records(4), ids());
+        let mut kept = Vec::new();
+        for time in times {
+            let session = aperture.as_ref().and_then(Scripted::open);
+            assert!(session.is_some());
+            let Some(mut session) = session else { return };
+            assert_eq!(staged(&recovery, &mut session, b"CHANGED!"), Ok(()));
+            kept.push(recovery.released(&mut session, PATH, &ids, time));
+        }
+        let same = self::ids();
+        assert_eq!(kept, [Some((same.issue(), 0)), Some((same.issue(), 1))]);
+        assert!(receipt_of(&recovery, 1).contains(said));
+    }
 }

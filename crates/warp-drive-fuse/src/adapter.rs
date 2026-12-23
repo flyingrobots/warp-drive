@@ -49,6 +49,7 @@
 //! [`ContentSites`], on Echo's `echo-file-aperture` contract).
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -67,13 +68,16 @@ use fuser::{
     ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 use warp_drive_core::{
-    FixtureTree, Ino, NodeContent, NodeKind, VirtualNode, WARP_LAST_INTENT_INO, WARP_STATS_INO,
+    FixtureTree, FixtureTreeError, Ino, KeptProposal, NodeContent, NodeKind, RECOVERY_SLOTS,
+    RecoveryNode, RecoveryPart, RecoveryStore, VirtualNode, WARP_LAST_INTENT_INO,
+    WARP_RECOVERY_INDEX_INO, WARP_STATS_INO,
 };
 
 use crate::locks::{HeldLock, LockKind, Locks};
 use crate::nodes::{Nodes, OpenRefusal};
 use crate::operations::OperationIds;
-use crate::receipt::{Asked, Attempt, LastReceipt, Unanswered, host_clock};
+use crate::receipt::{Asked, Attempt, LastReceipt, Receipt, Unanswered, host_clock};
+use crate::recovering::{ChangeError, Recovery, part_of};
 use crate::sites::ContentSites;
 use crate::staging::{
     Placement, Propose, SaveError, Sessions, StageError, Unavailable, WriteSession,
@@ -221,9 +225,16 @@ struct Staging {
     nodes: Nodes,
     /// The advisory locks held on each file.
     locks: Locks,
-    /// The identities of the saves this mount proposes, and `None` on a
-    /// mount that saves nothing.
-    saves: Option<OperationIds>,
+    /// What a mount that saves keeps, and `None` on one that saves nothing.
+    saves: Option<Saves>,
+}
+
+/// What a mount that saves keeps.
+struct Saves {
+    /// The identities of the saves it proposes.
+    ids: OperationIds,
+    /// The records of the changes it did not save.
+    recovery: Recovery,
 }
 
 /// The mount's file aperture, with each proposal and what came of it counted
@@ -232,6 +243,8 @@ struct CountedAperture<'a> {
     sites: &'a ContentSites,
     stats: &'a MountStats,
     last: &'a LastReceipt,
+    /// The receipt of what was proposed through this value, if anything was.
+    receipt: RefCell<Option<Receipt>>,
 }
 
 impl Propose for CountedAperture<'_> {
@@ -243,7 +256,8 @@ impl Propose for CountedAperture<'_> {
         let asked = Asked::by(&proposal, attempt);
         let answered = self.sites.propose(attempt, proposal);
         self.stats.record_proposal(&answered);
-        self.last.record(&asked, &answered);
+        self.receipt
+            .replace(Some(self.last.record(&asked, &answered)));
         answered
     }
 }
@@ -295,13 +309,26 @@ impl FuseAdapter {
 
     /// The same adapter with in-memory writes: everything [`Self::staging`]
     /// gives it, and `fsync` proposes what a handle staged, as an operation
-    /// `ids` names. What is saved is gone when the mount is.
-    pub(crate) fn saving(self, ids: OperationIds) -> Self {
+    /// `ids` names. What is saved is gone when the mount is. A change that
+    /// is not saved is kept in `store`, and shown under `/.warp/intents/`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the tree's error when it cannot hold the recovery slots.
+    pub(crate) fn saving(
+        self,
+        ids: OperationIds,
+        store: impl RecoveryStore + 'static,
+    ) -> Result<Self, FixtureTreeError> {
         let mut adapter = self.staging();
+        adapter.tree = std::mem::take(&mut adapter.tree).with_recovery_slots()?;
         if let Some(staging) = &mut adapter.staging {
-            staging.saves = Some(ids);
+            staging.saves = Some(Saves {
+                ids,
+                recovery: Recovery::kept_in(store),
+            });
         }
-        adapter
+        Ok(adapter)
     }
 
     /// Count a write-adjacent call and give the reply [`write_call_reply`]
@@ -416,11 +443,46 @@ impl FuseAdapter {
     }
 
     /// The bytes of `live` now.
-    fn live_bytes(&self, live: LiveFile) -> Vec<u8> {
+    fn live_bytes(&self, live: LiveFile) -> LiveBytes {
         match live {
-            LiveFile::Stats => self.snapshot(),
-            LiveFile::LastReceipt => self.last.bytes(),
+            LiveFile::Stats => LiveBytes::Made(self.snapshot()),
+            LiveFile::LastReceipt => LiveBytes::Made(self.last.bytes()),
+            LiveFile::RecoveryIndex => LiveBytes::Made(
+                self.recovery()
+                    .map_or_else(Vec::new, |recovery| recovery.index()),
+            ),
+            LiveFile::Record { slot, part } => self
+                .recovery()
+                .and_then(|recovery| recovery.record(slot))
+                .map_or_else(
+                    || LiveBytes::Made(Vec::new()),
+                    |record| LiveBytes::Kept(record, part),
+                ),
         }
+    }
+
+    /// The recovery records of a mount that saves.
+    fn recovery(&self) -> Option<&Recovery> {
+        self.saves().map(|saves| &saves.recovery)
+    }
+
+    /// Whether `ino` belongs to a recovery slot that holds no record, so
+    /// that it is neither listed nor found. A slot once shown stays.
+    fn is_hidden(&self, ino: Ino) -> bool {
+        RecoveryNode::of(ino).is_some_and(|node| {
+            self.recovery()
+                .is_none_or(|recovery| node.slot >= recovery.count())
+        })
+    }
+
+    /// How many nodes the mount shows.
+    fn shown_node_count(&self) -> u64 {
+        let hidden = self.recovery().map_or(0, |recovery| {
+            RECOVERY_SLOTS.saturating_sub(recovery.count()) * (1 + RecoveryPart::ALL.len())
+        });
+        self.tree
+            .node_count()
+            .saturating_sub(u64::try_from(hidden).unwrap_or(u64::MAX))
     }
 }
 
@@ -431,6 +493,32 @@ enum LiveFile {
     Stats,
     /// `/.warp/intents/last`.
     LastReceipt,
+    /// `/.warp/intents/index`.
+    RecoveryIndex,
+    /// A file of a recovery slot. Its bytes never change once it is shown.
+    Record {
+        /// The number of the slot.
+        slot: usize,
+        /// Which of its files.
+        part: RecoveryPart,
+    },
+}
+
+/// The bytes of a [`LiveFile`].
+enum LiveBytes {
+    /// Made for this read.
+    Made(Vec<u8>),
+    /// A part of a record, which is shared and not copied.
+    Kept(Arc<KeptProposal>, RecoveryPart),
+}
+
+impl AsRef<[u8]> for LiveBytes {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Made(bytes) => bytes,
+            Self::Kept(record, part) => part_of(record, *part),
+        }
+    }
 }
 
 /// What a mount with the staging capability does with a handle's write
@@ -492,8 +580,10 @@ impl FuseAdapter {
     /// writable. An open for reading that carries `O_TRUNC` has no session
     /// to stage the truncation on and is refused as unsupported. An open for
     /// writing without `O_TRUNC` of a file saved with more bytes than a
-    /// session may hold is refused with `EFBIG`. `EIO` means the file has no
-    /// projection or the session table cannot be used.
+    /// session may hold is refused with `EFBIG`. On a mount that saves, an
+    /// open with `O_TRUNC` is refused with `ENOSPC` when there is no room for
+    /// a recovery record of it. `EIO` means the file has no projection or the
+    /// session table cannot be used.
     fn open_file(&self, ino: Ino, flags: OpenFlags) -> Result<(FileHandle, FopenFlags), Errno> {
         let reading = self.content(ino)?.map(Arc::new);
         self.open_reading(ino, flags, reading.as_ref())
@@ -531,7 +621,11 @@ impl FuseAdapter {
             return Err(Errno::EACCES);
         };
         let session = if truncating {
-            WriteSession::truncated(Arc::clone(reading))
+            let mut session = WriteSession::truncated(Arc::clone(reading));
+            if let Some(recovery) = self.recovery() {
+                recovery.opened_staged(&mut session).map_err(not_changed)?;
+            }
+            session
         } else {
             WriteSession::clean(Arc::clone(reading)).map_err(not_staged)?
         };
@@ -590,8 +684,9 @@ impl FuseAdapter {
     /// # Errors
     ///
     /// Returns `EFBIG` when the write would pass the session's limit, `ESTALE`
-    /// when the session is finished and `EIO` when the outcome of its last
-    /// save is not known, and stages nothing. A handle with no session is
+    /// when the session is finished, `EIO` when the outcome of its last save
+    /// is not known and `ENOSPC` when there is no room for a recovery record
+    /// of the change, and stages nothing. A handle with no session is
     /// refused as [`write_call_reply`] says, which is every handle on a mount
     /// without the staging capability.
     ///
@@ -619,14 +714,15 @@ impl FuseAdapter {
         };
         let must_be_saved = synchronizes(flags) && !data.is_empty();
         let staged = self.session(ino, handle, |session| {
-            if !must_be_saved {
-                return session.write(placement, data).map_err(not_staged);
+            if must_be_saved && self.saves().is_none() {
+                return Err(Errno::EIO);
             }
-            let saves = self.saves().ok_or(Errno::EIO)?;
-            session.write(placement, data).map_err(not_staged)?;
-            session
-                .save(saves, &self.counted_aperture())
-                .map_err(not_saved)
+            self.change(session, |session| session.write(placement, data))?;
+            if must_be_saved {
+                self.save(session, ino, WriteCall::Write)
+                    .map_err(not_saved)?;
+            }
+            Ok(())
         })?;
         staged.map_or_else(
             || Err(refusal(WriteCall::Write)),
@@ -645,8 +741,9 @@ impl FuseAdapter {
     /// # Errors
     ///
     /// Returns `EFBIG` for a length past the session's limit, `ESTALE` for a
-    /// finished session and `EIO` for one whose last save has no known
-    /// outcome, and stages nothing. Every other `setattr` is refused as [`write_call_reply`]
+    /// finished session, `EIO` for one whose last save has no known outcome
+    /// and `ENOSPC` when there is no room for a recovery record of the
+    /// change, and stages nothing. Every other `setattr` is refused as [`write_call_reply`]
     /// says: one that names no size, one that changes more than the size,
     /// and a truncation with no session to stage it on. `truncate()` on a
     /// path sends the last of those, because it names no handle.
@@ -665,13 +762,61 @@ impl FuseAdapter {
             return Err(unsupported);
         };
         let staged = self.session(ino, handle, |session| {
-            session.truncate(size).map(|()| session.byte_len())
+            self.change(session, |session| session.truncate(size))
+                .map(|()| session.byte_len())
         })?;
-        match staged {
-            Some(Ok(length)) => Ok(self.node_attr(node, length)),
-            Some(Err(reason)) => Err(not_staged(reason)),
-            None => Err(unsupported),
+        staged.map_or(Err(unsupported), |length| Ok(self.node_attr(node, length?)))
+    }
+
+    /// Apply `change` to `session`. A mount that saves reserves room for the
+    /// change's recovery record first.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errno of a change that was not taken.
+    fn change(
+        &self,
+        session: &mut WriteSession,
+        change: impl FnOnce(&mut WriteSession) -> Result<(), StageError>,
+    ) -> Result<(), Errno> {
+        match self.recovery() {
+            Some(recovery) => recovery.change(session, change).map_err(not_changed),
+            None => change(session).map_err(not_staged),
         }
+    }
+
+    /// Save what `session` holds of `ino`, for `call`. A proposal that is
+    /// refused is kept as a recovery record before this returns.
+    ///
+    /// # Errors
+    ///
+    /// As [`WriteSession::save`]. A mount that saves nothing gives the answer
+    /// of [`WriteSession::saved`].
+    fn save(&self, session: &mut WriteSession, ino: Ino, call: WriteCall) -> Result<(), SaveError> {
+        let Some(Saves { ids, recovery }) = self.saves() else {
+            return session.saved();
+        };
+        let aperture = self.counted_aperture();
+        let saved = session.save(ids, &aperture);
+        if let Some(receipt) = aperture.receipt.take() {
+            let operation = receipt.operation();
+            let kept = recovery.answered(session, &self.path_of(ino), call, receipt);
+            if let Some(slot) = kept {
+                self.last.kept(operation, slot);
+            }
+        }
+        saved
+    }
+
+    /// The path of the content file `ino` from the mount root. It is empty
+    /// for an inode that is not a content file.
+    fn path_of(&self, ino: Ino) -> Vec<u8> {
+        self.tree
+            .content_files()
+            .into_iter()
+            .find(|file| file.ino == ino)
+            .map(|file| file.path)
+            .unwrap_or_default()
     }
 
     /// Count a `flush` or an `fsync` of `handle` and give its reply.
@@ -695,16 +840,12 @@ impl FuseAdapter {
     /// holds whatever the reply.
     fn sync(&self, call: WriteCall, ino: Ino, handle: FileHandle) -> Result<(), Errno> {
         self.stats.record_write_call(call);
-        let saved = self.session(ino, handle, |session| match self.saves() {
-            Some(ids) => session.save(ids, &self.counted_aperture()),
-            None => session.saved(),
-        })?;
+        let saved = self.session(ino, handle, |session| self.save(session, ino, call))?;
         saved.map_or_else(|| write_call_reply(call), |saved| saved.map_err(not_saved))
     }
 
-    /// The identities this mount gives its saves, or `None` when it saves
-    /// nothing.
-    fn saves(&self) -> Option<&OperationIds> {
+    /// What a mount that saves keeps, or `None` when it saves nothing.
+    fn saves(&self) -> Option<&Saves> {
         self.staging.as_ref()?.saves.as_ref()
     }
 
@@ -714,21 +855,28 @@ impl FuseAdapter {
             sites: &self.sites,
             stats: &self.stats,
             last: &self.last,
+            receipt: RefCell::new(None),
         }
     }
 
     /// Forget the write session of `handle` and give it back, or `None` if
     /// the handle had none.
     ///
-    /// What the session staged is discarded with it. Nothing keeps bytes past
-    /// `release` yet.
+    /// A mount that saves keeps a record of what the session held with no
+    /// decision. A mount that only stages discards it.
     fn release_session(&self, ino: Ino, handle: FileHandle) -> Option<WriteSession> {
         let staging = self.staging.as_ref()?;
-        let session = staging
+        let mut session = staging
             .sessions
             .close(handle.0)
             .map_err(sessions_unavailable)
             .ok()??;
+        if let Some(Saves { ids, recovery }) = &staging.saves
+            && let Some((operation, slot)) =
+                recovery.released(&mut session, &self.path_of(ino), ids, self.last.now())
+        {
+            self.last.kept(operation, slot);
+        }
         if let Some((operation, retry_answered)) = session.unknown_outcome() {
             tracing::warn!(
                 ino = ino.0,
@@ -737,7 +885,7 @@ impl FuseAdapter {
                 ?retry_answered,
                 "released a handle whose save has no known outcome"
             );
-        } else if session.is_staged() {
+        } else if staging.saves.is_none() && session.is_staged() {
             tracing::debug!(
                 ino = ino.0,
                 handle = handle.0,
@@ -1117,8 +1265,9 @@ impl FuseAdapter {
             let known = staging.nodes.count().unwrap_or(usize::MAX);
             json.truncate(json.len().saturating_sub("}\n".len()));
             json.extend_from_slice(format!(",\"kernel_node_count\":{known:>20}").as_bytes());
-            if staging.saves.is_some() {
+            if let Some(saves) = &staging.saves {
                 json.extend_from_slice(self.stats.proposal_members().as_bytes());
+                json.extend_from_slice(saves.recovery.stats_members().as_bytes());
             }
             json.extend_from_slice(b"}\n");
         }
@@ -1189,6 +1338,20 @@ fn not_staged(reason: StageError) -> Errno {
         StageError::PastLimit => Errno::EFBIG,
         StageError::Stale => Errno::ESTALE,
         StageError::Undecided => Errno::EIO,
+    }
+}
+
+/// The errno for a change a mount that saves did not take.
+fn not_changed(reason: ChangeError) -> Errno {
+    match reason {
+        ChangeError::Session(reason) => not_staged(reason),
+        ChangeError::NoRoom(bound) => {
+            tracing::warn!(
+                ?bound,
+                "refused a change, because there is no room for its recovery record"
+            );
+            Errno::ENOSPC
+        }
     }
 }
 
@@ -1275,6 +1438,11 @@ impl LiveFile {
         match (ino, kind) {
             (WARP_STATS_INO, Some(NodeKind::RegularFile)) => Some(Self::Stats),
             (WARP_LAST_INTENT_INO, Some(NodeKind::RegularFile)) => Some(Self::LastReceipt),
+            (WARP_RECOVERY_INDEX_INO, Some(NodeKind::RegularFile)) => Some(Self::RecoveryIndex),
+            (_, Some(NodeKind::RegularFile)) => {
+                let RecoveryNode { slot, part } = RecoveryNode::of(ino)?;
+                part.map(|part| Self::Record { slot, part })
+            }
             _ => None,
         }
     }
@@ -1360,13 +1528,14 @@ impl fuser::Filesystem for FuseAdapter {
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         self.stats.record_lookup();
-        let Some(node) = self.tree.lookup(Ino(parent.0), name.as_bytes()) else {
+        let found = self.tree.lookup(Ino(parent.0), name.as_bytes());
+        let Some(node) = found.filter(|node| !self.is_hidden(node.ino)) else {
             tracing::debug!(parent = parent.0, name = ?name, "lookup miss");
             reply.error(Errno::ENOENT);
             return;
         };
         let (ttl, attr) = if let Some((live, live_node)) = self.live_node(node.ino) {
-            let size = self.live_bytes(live).len() as u64;
+            let size = self.live_bytes(live).as_ref().len() as u64;
             (LIVE_TTL, Ok(self.node_attr(live_node, size)))
         } else {
             (self.ttl(node.kind), self.attr(node))
@@ -1402,7 +1571,7 @@ impl fuser::Filesystem for FuseAdapter {
             }
         };
         if let Some((live, live_node)) = self.live_node(ino) {
-            let attr = self.node_attr(live_node, self.live_bytes(live).len() as u64);
+            let attr = self.node_attr(live_node, self.live_bytes(live).as_ref().len() as u64);
             reply.attr(&LIVE_TTL, &attr);
             return;
         }
@@ -1478,7 +1647,7 @@ impl fuser::Filesystem for FuseAdapter {
             // Diagnostic self-read: intentionally does not bump read_count —
             // otherwise acceptance could pass by observing the counter
             // instead of proving that ordinary file reads are counted.
-            reply.data(slice_bytes(&self.live_bytes(live), offset, size));
+            reply.data(slice_bytes(self.live_bytes(live).as_ref(), offset, size));
             return;
         }
         self.stats.record_read();
@@ -1555,7 +1724,9 @@ impl fuser::Filesystem for FuseAdapter {
 
         // Named children
         for (child_ino, child_name) in children {
-            if idx >= skip {
+            // A child that is not shown keeps its place, so that a listing
+            // under way neither repeats nor skips one when it appears.
+            if idx >= skip && !self.is_hidden(child_ino) {
                 let kind = self
                     .tree
                     .get(child_ino)
@@ -1579,8 +1750,9 @@ impl fuser::Filesystem for FuseAdapter {
 
     /// Release an open regular file.
     ///
-    /// A handle with a write session gives it up here, and whatever the
-    /// session staged is discarded: nothing keeps bytes past `release` yet.
+    /// A handle with a write session gives it up here. A mount that saves
+    /// keeps a record of what it held with no decision, and a mount that only
+    /// stages discards it.
     /// Every other handle holds no session. Locks taken through one end with it.
     /// The kernel ignores the reply, so it is always success. A failure to
     /// release was logged.
@@ -1700,7 +1872,15 @@ impl fuser::Filesystem for FuseAdapter {
     /// because this mount has no write path yet, so there truthfully is no
     /// free space to report.
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
-        reply.statfs(0, 0, 0, self.tree.node_count(), 0, 4096, 255, 0);
+        reply.statfs(0, 0, 0, self.shown_node_count(), 0, 4096, 255, 0);
+    }
+
+    /// The mount ended. Whatever recovery records it held in memory end
+    /// with it, and the log says how many.
+    fn destroy(&mut self) {
+        if let Some(recovery) = self.recovery() {
+            recovery.report_loss();
+        }
     }
 
     // ── Write-adjacent calls ────────────────────────────────────────────

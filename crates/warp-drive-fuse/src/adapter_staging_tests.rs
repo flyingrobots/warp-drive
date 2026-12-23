@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use echo_file_aperture::FileObstructionReason;
 use fuser::{Errno, FileHandle, FopenFlags, INodeNo, OpenFlags};
-use warp_drive_core::{FixtureTree, Ino, NodeKind, WARP_STATS_INO};
+use warp_drive_core::{FixtureTree, InMemoryRecovery, Ino, NodeKind, WARP_STATS_INO};
 
 use super::{ATTR_TTL, FuseAdapter, NO_SESSION, Presentation, not_saved};
 use crate::operations::OperationIds;
@@ -724,9 +724,11 @@ fn every_save_that_is_not_made_has_its_documented_errno() {
 /// file saved longer then is not opened with the length the lookup gave.
 #[test]
 fn a_file_saved_longer_between_its_lookup_and_its_open_is_refused() {
-    let adapter = OperationIds::for_new_mount()
-        .ok()
-        .and_then(|ids| Some(writable_adapter()?.saving(ids)));
+    let adapter = OperationIds::for_new_mount().ok().and_then(|ids| {
+        writable_adapter()?
+            .saving(ids, InMemoryRecovery::new())
+            .ok()
+    });
     assert!(adapter.is_some());
     let Some(adapter) = adapter else { return };
     let look_up = || {

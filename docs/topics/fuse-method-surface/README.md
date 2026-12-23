@@ -44,7 +44,7 @@ unexamined inheritance, and so each has a place to say what changes it:
 
 | Method | Current behavior | What would make this stop being a no-op |
 | --- | --- | --- |
-| `release` | `reply.ok()`. On a read-only or a writable mount there is nothing to release, because `open()` allocates no per-handle state. With the staging capability it discards the write session of the handle and whatever that staged, the locks of the open, and the node if nothing else has it. | [#46](https://github.com/flyingrobots/warp-drive/issues/46): staged bytes are kept past `release` for recovery, where today they are discarded. |
+| `release` | `reply.ok()`. On a read-only or a writable mount there is nothing to release, because `open()` allocates no per-handle state. With the staging capability it discards the write session of the handle, the locks of the open, and the node if nothing else has it. What the session staged is discarded too on a mount that saves nothing. A mount that saves keeps [a recovery record](../write-path-recovery/README.md#what-is-built) of what has no decision. | It has stopped. |
 | `opendir` | `reply.opened(FileHandle(0), …)` unconditionally — mirrors `open()`'s pattern; existence/kind validation is `readdir()`'s job, not this method's. | A future gate that gives directory handles their own state (e.g. a cursor). |
 | `releasedir` | `reply.ok()` — same rationale as `release`. | Same trigger as `opendir`. |
 | `statfs` | Reports the real fixture node count (`FixtureTree::node_count()`) for `files`; `blocks`/`bfree`/`bavail` are genuinely `0` — there is no write path, so there truthfully is no free space. | G4a: once writes exist, `blocks`/`bfree`/`bavail` need real values instead of an honest zero. |
@@ -296,6 +296,10 @@ Everything under [The staging capability](#the-staging-capability) holds here to
 | Obstructed, unknown basis or missing evidence | `ENODATA` | The same |
 | No decision | `EIO` | Uncertain. It takes no change. The next `fsync()` or `close()` sends the same proposal under the same operation ID |
 | Any obstruction, to that second sending | `EIO` | Unresolved. The first may have been saved. Nothing more is sent, and no change is taken |
+
+Every refusal in the table leaves [a recovery record](../write-path-recovery/README.md#what-is-built) before the call returns ([#46](https://github.com/flyingrobots/warp-drive/issues/46)). The last two rows leave one when the last copy of the descriptor is closed.
+
+The mount sets room aside for that record before it takes a change. A `write()`, an `ftruncate()` or an open with `O_TRUNC` that finds no room fails with `ENOSPC` and stages nothing. Only an unmount frees a record, and it destroys all of them.
 
 The in-memory aperture as the mount uses it is expected to give only the first three. The rest are tested in `src/staging_save_tests.rs`, over an aperture that is told what to answer, and the errno of each row in `src/adapter_staging_tests.rs`. The errnos of the middle rows are this mount's choice. `EINVAL`, `EROFS` and `ENOTSUP` were passed over because programs ignore those from `fsync()`, taking them for a file that cannot be synchronized.
 

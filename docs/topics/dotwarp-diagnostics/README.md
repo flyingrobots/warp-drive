@@ -9,7 +9,7 @@
 (historical — describes the plan, not necessarily today's exact shape).
 **Test plan:** [`test-plan.md`](test-plan.md).
 
-Every WARP DRIVE mount, regardless of gate or runtime, serves three diagnostic files: `/.warp/stats`, `/.warp/runtime` and `/.warp/intents/last`. All are synthesized from in-process state. Nothing under `/.warp/` today is backed by persisted bytes on disk.
+Every WARP DRIVE mount, regardless of gate or runtime, serves three diagnostic files: `/.warp/stats`, `/.warp/runtime` and `/.warp/intents/last`. A mount that saves also has `/.warp/intents/index` and a numbered directory for each save it refused, which are in [the recovery topic](../write-path-recovery/README.md#what-is-built). All are synthesized from in-process state. Nothing under `/.warp/` today is backed by persisted bytes on disk.
 
 ## `/.warp/stats`
 
@@ -38,7 +38,7 @@ Counter semantics:
 | `getattr_count` | Every `GETATTR`. |
 | `readdir_count` | Every `READDIR`. |
 | `open_count` | Every `OPEN`, both accepted read-only opens and rejected write opens. |
-| `read_count` | Every `READ` **except** a read of `/.warp/stats` or of `/.warp/intents/last`. |
+| `read_count` | Every `READ` **except** a read of `/.warp/stats` or of a file in `/.warp/intents/`. |
 | `readlink_count` | Every `READLINK`. |
 | `runtime_observe_count` | Successful `warp_wasm::observe_cbor()` calls the Echo backend made during mount startup. Always `0` for `in-memory`; `2` for the current `echo-rlib` gates (one head observation, one query-projected `/echo/head.json` observation). Does not increment after mount — there is no live refresh yet. |
 | `runtime_observe_error_count` | Always `0` for any mount you can observe: an Echo observation error aborts startup before a mount exists to report from. Not a durable record of failed attempts. |
@@ -66,6 +66,16 @@ A mount started with `--experimental-in-memory-writes` adds six more ([#41](http
 | `proposal_obstructed_stale_count` | A proposal refused because its basis was stale. The writer was told `ESTALE`, or `EIO` when this answered a retry. |
 | `proposal_obstructed_other_count` | A proposal refused for another reason. |
 | `proposal_undecided_count` | A proposal that ended with no decision. |
+
+The same mount then says what its recovery records use ([#46](https://github.com/flyingrobots/warp-drive/issues/46)). These are amounts now and not counters. All of them come from one look at the store.
+
+| Field | What it is |
+| --- | --- |
+| `recovery_record_count` | How many records there are. **An unmount destroys them.** |
+| `recovery_reserved_count` | How many open files hold a change that is not decided, each with room set aside for its record. An unmount destroys those changes too. |
+| `recovery_slot_limit` | How many records and reservations there can be together. |
+| `recovery_bytes`, `recovery_byte_limit` | What the records and reservations take, and may take. |
+| `recovery_survives_unmount` | Whether the records outlive the mount. `false`. |
 
 The `read_count` exemption is deliberate, not an oversight: if reading
 `/.warp/stats` counted as an ordinary read, the acceptance proof could pass
@@ -134,7 +144,8 @@ This receipt is from a real mount on 2026-12-22, where another writer had saved 
   "tick": {"unavailable": "NoRuntime", "because": "the aperture has no runtime"},
   "observed_at": {"clock": "host", "unix_ms": 1797971571681},
   "failure": null,
-  "retry_answer": null
+  "retry_answer": null,
+  "record": "/.warp/intents/000"
 }
 ```
 
@@ -142,7 +153,7 @@ Every receipt has every one of these members. A value that nobody could supply i
 
 | Member | What it is |
 | --- | --- |
-| `disposition` | `Committed`, `Unchanged` or `Obstructed`, as Echo's file aperture decided. `Unknown` when the operation's outcome is not known. `NotSaved` when the proposal failed before it was sent. `None` before anything is proposed. |
+| `disposition` | `Committed`, `Unchanged` or `Obstructed`, as Echo's file aperture decided. `Unknown` when the operation's outcome is not known. `NotSaved` when the proposal failed before it was sent. `None` before anything is proposed. `NeverSubmitted` only in the receipt of a recovery record. |
 | `obstruction` | The contract's name for the obstruction, or `null`. Two obstructions that reach a program as one errno have different names here. |
 | `answers` | `first submission`, or `retry` when the operation was sent before and ended with no decision. |
 | `operation_id` | The logical identity of the save. A retry keeps it. |
@@ -153,6 +164,7 @@ Every receipt has every one of these members. A value that nobody could supply i
 | `observed_at` | The host's wall clock when the answer arrived. Nothing orders, admits, identifies or replays by it. |
 | `failure` | `null`, or how the proposal ended with no decision: `kind`, `sent`, `save_may_have_landed` and `detail`. |
 | `retry_answer` | `null`, or the obstruction a retry got, with its own `runtime` and `tick`. |
+| `record` | Where the [recovery record](../write-path-recovery/README.md#what-is-built) of the save is, as a path in the mount. `null` when the file was saved. Unavailable as `StillOpen` while the outcome is not known and the file is open. |
 
 Three things are easy to misread:
 
@@ -203,7 +215,7 @@ who's mounting right now?).
   and [`GATE_stats-snapshot-seq.md`](../../method/backlog/cool-ideas/GATE_stats-snapshot-seq.md)
   for related deferred ideas (historical backlog location; new ideas go to
   GitHub issues).
-- `/.warp/intents/last` is lost at unmount, and only the most recent receipt is kept. Keeping refused proposals is [#46](https://github.com/flyingrobots/warp-drive/issues/46).
+- `/.warp/intents/last` is lost at unmount, and only the most recent receipt is kept. The receipts of refused saves are in their records, which are lost at unmount too.
 - `mmap` of `/.warp/stats` is unsupported — direct I/O disables shared
   `mmap` by default for that inode.
 - Snapshots are per-read, not per-open: two reads within the same open can

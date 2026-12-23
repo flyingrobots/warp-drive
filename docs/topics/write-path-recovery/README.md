@@ -3,11 +3,63 @@
 
 # Recovering a kept proposal
 
-**Status:** findings of an investigation ([#40](https://github.com/flyingrobots/warp-drive/issues/40)), 2026-12-22, and the owner's rulings of the same day on the four questions it left open. Nothing on this page is built. Each section says what was found, and then what was ruled.
+> **Unmounting destroys every record.** Records are in the memory of the mount's process. Copy what you want to keep out of `/.warp/intents/` before you unmount. `/.warp/stats` says how many records there are, and the process prints how many an unmount destroyed.
+
+**Status:** built for the experimental in-memory mount ([#46](https://github.com/flyingrobots/warp-drive/issues/46)), 2026-12-22. [What is built](#what-is-built) describes it. The sections after that are the findings of the investigation before it ([#40](https://github.com/flyingrobots/warp-drive/issues/40)) and the owner's rulings of the same day. They describe the mount as it was then.
 **Read against:** WARP DRIVE `main` at `d2becef`, Echo's witness package with the test named under [Can Echo return the bytes](#can-echo-return-the-bytes), and Keep at `56db0407`.
 **Design:** [Recovery](../../design/echo-file-aperture-write-path.md#recovery) in the write-path design says what a kept proposal is and why recovery blocks G4b.
 
 A save that the aperture refuses is not thrown away. The mount keeps a record of it: the bytes the writer read, the bytes the writer proposed, the basis, the obstruction and the provenance. The same record is kept for staged bytes that reach `release()` with no decision. This page is about where that record lives, how a person gets it back, and what limits it.
+
+## What is built
+
+A mount started with `--experimental-in-memory-writes` keeps records. A mount with `--experimental-staging-saves-nothing` keeps none: it saves nothing, says so in its name, and fails every `fsync` and `close` of a changed file.
+
+### Getting bytes back
+
+```sh
+cat /mnt/.warp/intents/index          # every record: slot, operation, outcome, path, lengths
+cat /mnt/.warp/intents/last           # the last save, and where its record is
+cp  /mnt/.warp/intents/000/proposed ~/rescued.txt
+```
+
+| File | What it holds |
+| --- | --- |
+| `NNN/original` | The bytes the writer's handle last read or saved: its basis |
+| `NNN/proposed` | The bytes the writer staged |
+| `NNN/receipt` | The receipt of the save, as [`last` has it](../dotwarp-diagnostics/README.md#warpintentslast), with a `record` member added |
+| `index` | One entry for each record, in the order they were kept |
+
+The number is an address. The operation ID in the receipt and in the index is the record's identity. A slot that holds no record is not listed and not found. One that holds a record keeps it until the unmount, so a slot is never used twice and an open descriptor never moves to another record.
+
+The `record` member of a receipt in a slot says `outcome`, `path`, `submitted_by`, `original_digest`, `original_bytes`, `proposed_bytes` and `survives_unmount`.
+
+### When a record is made
+
+| What happened | `outcome` | When the record appears |
+| --- | --- | --- |
+| The save was refused | `Obstructed` | Before the refused call returns |
+| The save was sent, and its outcome is not known | `Unknown`, with the operation ID. An obstruction that answered a retry is under `retry_answer` | When the last copy of the descriptor is closed. Until then a retry can still settle it |
+| The change was never sent | `NeverSubmitted`. The operation ID was issued for the record, and no proposal carried it | When the last copy of the descriptor is closed |
+
+`submitted_by` is the call that sent the save: `write`, `fsync` or `flush`, which is what a `close()` sends. It is `null` for a change that was never sent. For an unknown outcome it is the call that sent it first.
+
+### Room
+
+The first change on a handle reserves one slot, and room for the original bytes, 16 MiB of proposed bytes and 64 KiB of metadata. There are 64 slots and 1.5 GiB. A `write()`, an `ftruncate()` or an open with `O_TRUNC` that finds no room fails with `ENOSPC`, and nothing is staged. So a save that is refused always has its record.
+
+A commit gives the room back. A refusal turns it into the record. An unknown outcome holds it. A later change on the same handle reserves again.
+
+**Nothing frees a record but an unmount.** After 64 refused saves the mount takes no more changes, by the owner's ruling: it refuses where the writer can see it, and does not drop an old record where nobody can. `unlink` in `/.warp/intents/` is refused.
+
+### Where it is in the code
+
+`crates/warp-drive-core/src/recovery.rs` has the port, `RecoveryStore`, and its in-memory adapter. `crates/warp-drive-fuse/src/recovering.rs` decides when a record is made. The tests are `crates/warp-drive-fuse/tests/recovery.rs`, on a real mount, and the last part of `crates/warp-drive-fuse/src/staging_save_tests.rs`, for the answers a mounted process cannot be made to lose.
+
+### What differs from the investigation
+
+- It said that a name that appears while the mount runs is out of reach. Hiding a slot until it holds a record was enough, because the inodes are fixed. A real-mount test lists the directory and looks the name up before and after, which also settles the first point under [Not checked](#not-checked).
+- It asked what an empty slot should read as. There is none to read.
 
 ## Summary
 
@@ -15,7 +67,7 @@ A save that the aperture refuses is not thrown away. The mount keeps a record of
 | --- | --- |
 | How does a kept proposal appear under `/.warp/`? | In fixed numbered slots, for G4b. A directory named by operation ID is the eventual target and needs something the mount cannot do today. See [Exposure](#exposure). |
 | How long is it kept? | Until the mount is unmounted, while records are volatile. Unmounting destroys them. See [Retention and space](#retention-and-space). |
-| What bounds the space? | Nothing today. Ruled: capacity for a record is reserved before a change is accepted, and a change that cannot be reserved for is refused with `ENOSPC`. See [Retention and space](#retention-and-space). |
+| What bounds the space? | 64 slots and 1.5 GiB. Capacity for a record is reserved before a change is accepted, and a change that cannot be reserved for is refused with `ENOSPC`. See [Room](#room) and [Retention and space](#retention-and-space). |
 | Does it survive a remount? | Not with the in-memory runtime. With the Echo runtime it can, and only if the mount keeps its own durable store. See [Durability](#durability). |
 | Does it record a time? | Yes: an optional wall-clock time kept as host evidence and never used for ordering. See [Time](#time). |
 | Can Echo return the bytes of a submission it obstructed? | Yes, as a whole invocation, before and after a restart. It cannot return the proposed bytes on their own. See [Can Echo return the bytes](#can-echo-return-the-bytes). |
@@ -236,7 +288,7 @@ None of these needs a new issue. Each was a decision for the owner or belongs to
 
 ## Not checked
 
-- What the Linux kernel does with a changing directory on this mount. The statements under [Exposure](#exposure) come from the FUSE protocol.
+- What the Linux kernel does with a changing directory on this mount. The statements under [Exposure](#exposure) come from the FUSE protocol. Settled since for names that appear: `a_new_record_appears_in_a_listing_and_by_name`.
 - Whether an application-level handle can ask Echo for a witnessed envelope.
 - Whether Echo can return a site's content at a past coordinate.
 - Which filesystem the acceptance container gives a state directory.

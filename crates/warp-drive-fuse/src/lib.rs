@@ -26,6 +26,7 @@ mod locks;
 mod nodes;
 mod operations;
 mod receipt;
+mod recovering;
 mod sites;
 mod staging;
 mod stats;
@@ -34,7 +35,7 @@ use std::path::Path;
 
 use fuser::MountOption;
 use nix::unistd::{Gid, Uid};
-use warp_drive_core::FixtureTree;
+use warp_drive_core::{FixtureTree, InMemoryRecovery};
 
 use crate::adapter::{FuseAdapter, Presentation};
 use crate::operations::OperationIds;
@@ -84,7 +85,13 @@ pub enum MountAccess {
     /// nothing.
     ///
     /// An open made before a save goes on reading what it read. A `close()`
-    /// of a handle with an unsaved change fails and saves nothing.
+    /// of a handle with an unsaved change saves it as `fsync()` does.
+    ///
+    /// A change that is not saved is kept, with the bytes its writer read,
+    /// in a numbered directory under `/.warp/intents/`. These records are in
+    /// memory, and unmounting destroys them. Room for a record is reserved
+    /// before a change is accepted, and a change with no room is refused with
+    /// `ENOSPC`.
     ///
     /// Everything the staging setting costs is true here too, and a lease
     /// still excludes nobody, on a mount whose files now change. The owner
@@ -156,7 +163,9 @@ pub fn mount_tree_with(
         .map_err(std::io::Error::other)?
         .presenting(presentation(access));
     let adapter = if access.saves() {
-        adapter.saving(OperationIds::for_new_mount()?)
+        adapter
+            .saving(OperationIds::for_new_mount()?, InMemoryRecovery::new())
+            .map_err(std::io::Error::other)?
     } else if access.stages() {
         adapter.staging()
     } else {

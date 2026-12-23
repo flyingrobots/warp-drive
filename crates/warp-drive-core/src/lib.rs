@@ -16,6 +16,13 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 
+mod recovery;
+
+pub use recovery::{
+    InMemoryRecovery, KeptOutcome, KeptProposal, RECOVERY_BYTE_LIMIT, RECOVERY_METADATA_BYTES,
+    RECOVERY_SLOTS, RecoveryFull, RecoveryStore, RecoveryUsage, Reservation,
+};
+
 /// A stable inode number.
 ///
 /// FUSE reserves inode `1` for the root directory. All other inodes in the
@@ -37,6 +44,74 @@ pub const WARP_STATS_INO: Ino = Ino(13);
 /// Inode of `/.warp/intents/last`, which the FUSE adapter serves live as it
 /// does [`WARP_STATS_INO`].
 pub const WARP_LAST_INTENT_INO: Ino = Ino(17);
+
+/// Inode of `/.warp/intents/`.
+const WARP_INTENTS_INO: Ino = Ino(16);
+
+/// Inode of `/.warp/intents/index`, which the FUSE adapter serves live on a
+/// mount that keeps recovery records.
+pub const WARP_RECOVERY_INDEX_INO: Ino = Ino(18);
+
+/// The inode of the first recovery slot. Each slot has four: its directory
+/// and the three files of [`RecoveryPart`].
+const FIRST_RECOVERY_INO: u64 = 1024;
+
+/// One file of a recovery slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryPart {
+    /// What the file held at the proposal's basis.
+    Original,
+    /// What the writer proposed.
+    Proposed,
+    /// The receipt.
+    Receipt,
+}
+
+impl RecoveryPart {
+    /// Every part, in the order a slot lists them.
+    pub const ALL: [Self; 3] = [Self::Original, Self::Proposed, Self::Receipt];
+
+    /// The part's file name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Original => "original",
+            Self::Proposed => "proposed",
+            Self::Receipt => "receipt",
+        }
+    }
+}
+
+/// A node of a recovery slot: which slot, and which of its files, or `None`
+/// for its directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryNode {
+    /// The number of the slot.
+    pub slot: usize,
+    /// The file, or `None` for the directory.
+    pub part: Option<RecoveryPart>,
+}
+
+impl RecoveryNode {
+    /// The node of a recovery slot that `ino` names, if it names one.
+    #[must_use]
+    pub fn of(ino: Ino) -> Option<Self> {
+        let index = usize::try_from(ino.0.checked_sub(FIRST_RECOVERY_INO)?).ok()?;
+        let (slot, within) = (index / 4, index % 4);
+        (slot < RECOVERY_SLOTS).then(|| Self {
+            slot,
+            part: within
+                .checked_sub(1)
+                .and_then(|part| RecoveryPart::ALL.get(part).copied()),
+        })
+    }
+}
+
+/// The name of recovery slot `slot`.
+#[must_use]
+pub fn recovery_slot_name(slot: usize) -> String {
+    format!("{slot:03}")
+}
 
 /// Schema version shared by the `/.warp/runtime`, `/.warp/stats` and
 /// `/.warp/intents/last` diagnostic surfaces. A single source of truth —
@@ -543,6 +618,66 @@ impl FixtureTree {
         Ok(tree)
     }
 
+    /// The same tree with the index and every slot of the recovery records
+    /// under `/.warp/intents/`. A slot's node is there before a record is,
+    /// and whoever serves the tree shows only the slots that hold one.
+    ///
+    /// The bytes of each file are a sentinel, for the reason `/.warp/stats`
+    /// has one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FixtureTreeError`] if `/.warp/intents/` is missing or is
+    /// not a directory, or if the tree has these nodes already.
+    pub fn with_recovery_slots(mut self) -> Result<Self, FixtureTreeError> {
+        if self.nodes.contains_key(&WARP_RECOVERY_INDEX_INO) {
+            return Err(FixtureTreeError::DuplicateFixtureInode(
+                WARP_RECOVERY_INDEX_INO,
+            ));
+        }
+        let mut listed = vec![(WARP_RECOVERY_INDEX_INO, b"index".to_vec())];
+        let mut added = vec![(WARP_RECOVERY_INDEX_INO, WARP_INTENTS_INO, None)];
+        for (directory, slot) in (FIRST_RECOVERY_INO..).step_by(4).zip(0..RECOVERY_SLOTS) {
+            let files: Vec<(Ino, Vec<u8>)> = (directory + 1..)
+                .map(Ino)
+                .zip(RecoveryPart::ALL)
+                .map(|(ino, part)| (ino, part.name().as_bytes().to_vec()))
+                .collect();
+            added.extend(files.iter().map(|(ino, _)| (*ino, Ino(directory), None)));
+            added.push((Ino(directory), WARP_INTENTS_INO, Some(files)));
+            listed.push((Ino(directory), recovery_slot_name(slot).into_bytes()));
+        }
+        match self
+            .nodes
+            .get_mut(&WARP_INTENTS_INO)
+            .map(|node| &mut node.content)
+        {
+            Some(NodeContent::Children(children)) => children.extend(listed),
+            Some(NodeContent::Bytes(_) | NodeContent::Link(_)) => {
+                return Err(FixtureTreeError::DirectoryInodeNotDirectory(
+                    WARP_INTENTS_INO,
+                ));
+            }
+            None => return Err(FixtureTreeError::MissingDirectoryInode(WARP_INTENTS_INO)),
+        }
+        for (ino, parent_ino, children) in added {
+            let (kind, content) = children.map_or_else(
+                || (NodeKind::RegularFile, NodeContent::Bytes(b"{}".to_vec())),
+                |children| (NodeKind::Directory, NodeContent::Children(children)),
+            );
+            self.nodes.insert(
+                ino,
+                VirtualNode {
+                    ino,
+                    parent_ino,
+                    kind,
+                    content,
+                },
+            );
+        }
+        Ok(self)
+    }
+
     /// Look up a child of `parent` by raw name bytes.
     ///
     /// Returns `None` if `parent` does not exist, is not a directory, or has
@@ -693,7 +828,10 @@ impl Default for FixtureTree {
 
 #[cfg(test)]
 mod tests {
-    use super::{FixtureTree, Ino, NodeContent, NodeKind, WARP_STATS_INO};
+    use super::{
+        FixtureTree, Ino, NodeContent, NodeKind, RECOVERY_SLOTS, RecoveryNode, RecoveryPart,
+        WARP_LAST_INTENT_INO, WARP_RECOVERY_INDEX_INO, WARP_STATS_INO, recovery_slot_name,
+    };
 
     fn long_payload() -> Vec<u8> {
         (0_u8..80).collect()
@@ -707,6 +845,40 @@ mod tests {
             Some(NodeContent::Bytes(bytes)) => bytes.clone(),
             _ => Vec::new(),
         }
+    }
+
+    /// Every slot's nodes are found by name, name their slot and part by
+    /// inode, and collide with nothing the tree had.
+    #[test]
+    fn the_recovery_slots_are_added_beside_the_last_receipt() {
+        let before = FixtureTree::new().node_count();
+        let tree = FixtureTree::new().with_recovery_slots();
+        assert!(tree.is_ok());
+        let Ok(tree) = tree else { return };
+        let slots = u64::try_from(RECOVERY_SLOTS).unwrap_or(0);
+        assert_eq!(tree.node_count(), before + 1 + 4 * slots);
+
+        let find = |parent: Ino, name: &str| tree.lookup(parent, name.as_bytes()).map(|n| n.ino);
+        let intents = find(Ino(10), "intents").unwrap_or(Ino(0));
+        assert_eq!(find(intents, "last"), Some(WARP_LAST_INTENT_INO));
+        assert_eq!(find(intents, "index"), Some(WARP_RECOVERY_INDEX_INO));
+        for slot in 0..RECOVERY_SLOTS {
+            let directory = find(intents, &recovery_slot_name(slot)).unwrap_or(Ino(0));
+            assert_eq!(
+                RecoveryNode::of(directory),
+                Some(RecoveryNode { slot, part: None })
+            );
+            for part in RecoveryPart::ALL {
+                let file = find(directory, part.name()).unwrap_or(Ino(0));
+                let part = Some(part);
+                assert_eq!(RecoveryNode::of(file), Some(RecoveryNode { slot, part }));
+            }
+        }
+        assert_eq!(find(intents, &recovery_slot_name(RECOVERY_SLOTS)), None);
+        for other in [0, 1, 18, 1023, 1024 + 4 * slots, u64::MAX] {
+            assert_eq!(RecoveryNode::of(Ino(other)), None);
+        }
+        assert!(tree.with_recovery_slots().is_err());
     }
 
     #[test]
