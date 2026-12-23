@@ -204,7 +204,7 @@ Two more things bear on using Echo's log for recovery, and neither was tested:
 
 ## Keep
 
-The owner ruled on 2026-12-22, in [a comment on #39](https://github.com/flyingrobots/warp-drive/issues/39#issuecomment-7948640263), that [Keep](https://github.com/flyingrobots/keep) is an appropriate candidate for holding kept proposals, and that no hard dependency is introduced yet.
+**Ruled, 2026-12-23.** [Keep](https://github.com/flyingrobots/keep) is the durable store behind the port. Keep owns the storage of the bytes and freeing it. WARP DRIVE owns reservations, manifests, recovery records, receipts and what is released when. Echo alone admits. The ruling is quoted on [#76](https://github.com/flyingrobots/warp-drive/issues/76), which builds it. Until then the only adapter is the one in memory. The owner had ruled on 2026-12-22, in [a comment on #39](https://github.com/flyingrobots/warp-drive/issues/39#issuecomment-7948640263), that Keep was a candidate and no dependency yet.
 
 **What Keep provides today**, from its README at `56db0407`:
 
@@ -236,7 +236,7 @@ A store of plain files in the state directory would have to earn the same eviden
 - **A revision.** Keep is version 0.0.0 and unpublished, so the mount would take it as a Git dependency pinned to one full revision, the way it takes `echo-file-aperture`, with the same check that CI builds that revision.
 - **Toolchain and license.** Keep needs Rust 1.96 and the workspace builds with 1.100.1. Keep is Apache-2.0.
 - **Exact dependency pins.** Keep pins `blake3 =1.8.9`, `rustix =1.1.6`, `cap-std =4.0.3` and `cap-fs-ext =4.0.3`. The workspace's lockfile already holds `blake3 1.8.9`. It holds `rustix 1.1.7`, and Cargo keeps one 1.x of a crate in a lockfile, so linking Keep moves the whole workspace to 1.1.6 or fails to resolve. Tried on 2026-12-23 at Keep `a783487f`: Cargo refuses until `cargo update -p rustix --precise 1.1.6`, and then `warp-drive-core` and `warp-drive-fuse` compile. The lockfile gains thirteen packages, `keep`, `cap-std` and `cap-fs-ext` among them.
-- **A filesystem Keep admits.** Keep's durable store admits non-casefolded Linux ext4 or local writable macOS APFS, with one writer. Whether the acceptance container's filesystem is one of those was not checked. `stat -f` on the state directory inside the container would settle it.
+- **A filesystem Keep admits.** Keep's durable store admits non-casefolded Linux ext4 or local writable macOS APFS, with one writer. Checked on 2026-12-23 with `stat -f` in the acceptance container on the development Mac: its root is overlayfs and a mounted host directory is FUSE, so Keep refuses both, and ext4 is not in that kernel's `/proc/filesystems`. So the durable store can be tested on the Mac itself, and in a container only with an ext4 directory from the host. Keep's own suite passes on the hosted `ubuntu-latest` runner. Whether that runner's disk, mounted into the container, is admitted was not run.
 
 Echo made the same decision about Keep for its own content, in `docs/architecture/echo-keep-physical-content-boundary.md`: an Echo-owned port, a Keep adapter behind it, and no production adoption until crash and migration evidence exists. That adapter lives in a separate workspace against a pinned Keep revision. The mount should follow the same arrangement.
 
@@ -260,8 +260,8 @@ Three adapters are in view:
 | Adapter | Survives a remount | When |
 | --- | --- | --- |
 | In memory | No | First. It is all the in-memory runtime needs, and it lets the surface under `/.warp/` be built and tested. |
-| A directory on the host, each record written to a temporary name, synced and renamed | Yes, against process death | With the Echo runtime, if G4b needs durable records before Keep can hold them. |
-| Keep | Yes, with Keep's evidence | It can be built today. It is simpler after keep#82, and it reclaims space only after keep#21. |
+| A directory on the host, each record written to a temporary name, synced and renamed | Yes, against process death | Not built. The owner chose Keep instead. |
+| Keep | Yes, with Keep's evidence | [#76](https://github.com/flyingrobots/warp-drive/issues/76). It waits for one call in Keep that writes a blob and retains it. Keep frees space only after keep#21, so until then what was released counts against the bound. |
 
 ## Time
 
@@ -296,6 +296,6 @@ None of these needs a new issue. Each was a decision for the owner or belongs to
 - What the Linux kernel does with a changing directory on this mount. The statements under [Exposure](#exposure) come from the FUSE protocol. Settled since for names that appear: `a_new_record_appears_in_a_listing_and_by_name`.
 - Whether an application-level handle can ask Echo for a witnessed envelope.
 - Whether Echo can return a site's content at a past coordinate.
-- Which filesystem the acceptance container gives a state directory.
-- Whether the acceptance container's filesystem is one Keep admits.
+
+- Whether an ext4 directory of a hosted runner, mounted into the acceptance container, is admitted by Keep.
 - Keep's durable write was run on macOS only, by Keep's own tests, and not from the mount.
