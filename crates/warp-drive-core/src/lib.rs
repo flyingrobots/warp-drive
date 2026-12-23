@@ -16,8 +16,10 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 
+mod names;
 mod recovery;
 
+pub use names::{FileObject, NameError, NameEvent, WorkspaceNames};
 pub use recovery::{
     InMemoryRecovery, KeptOutcome, KeptProposal, RECOVERY_BYTE_LIMIT, RECOVERY_METADATA_BYTES,
     RECOVERY_SLOTS, RecoveryFull, RecoveryStore, RecoveryUsage, Reservation,

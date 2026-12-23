@@ -3,7 +3,7 @@
 
 # Names in a workspace
 
-**Status:** the owner's rulings of 2026-12-22 on the questions of [#85](https://github.com/flyingrobots/warp-drive/issues/85), and the rules the mount derives from them. Nothing here is built. Every mount refuses to create, rename and remove.
+**Status:** the owner's rulings of 2026-12-22 on the questions of [#85](https://github.com/flyingrobots/warp-drive/issues/85), and the rules the mount derives from them. The naming rule is built as a model that no mount uses. Every mount refuses to create, rename and remove.
 **Rests on:** [what these calls would propose](../research/namespace-operations.md), and [workspaces](echo-file-aperture-write-path.md#workspaces) in the write-path design.
 **Not here:** how Echo's file-aperture contract holds names. That is Echo's design, in flyingrobots/echo#1770.
 
@@ -45,17 +45,18 @@ A file that loses its site this way becomes a new file, and counts as having jus
 
 **When several sites left one name**, the one that left it last returns, because its file was the last to be seen there. The others keep their files. They have still left the name, so the next file without a site to arrive there gets the next of them. A site whose file was saved since it left is passed over.
 
-**Names are forgotten** in three ways. A site forgets a name when it returns to it. It forgets all of them when it is back at its admitted name, because then nothing about its name is pending. And being moved by this rule is not leaving: only a call by a program makes a site leave a name. So every step of the rule uses up a name that was left, and it always comes to an end.
+**Names are forgotten.** A site forgets a name when it returns to it, and every site forgets a name when the file there is declared new. It forgets all of them when it is back at its admitted name, because then nothing about its name is pending. And being moved by this rule is not leaving: only a call by a program makes a site leave a name. So every step of the rule uses up a name that was left, and it always comes to an end.
 
-When a removal or a rename of the site is admitted, the names it left before are forgotten. A removed site has ended, so a file made under its name afterwards is new. A renamed one has a new admitted name, and its old name is free.
+When a removal or a rename of the site is admitted, the names it left before are forgotten. A removed site has ended, so a file made under its name afterwards is new. A renamed one has a new admitted name, and its old name is free. A rename over another document, once admitted, ended that document too.
+
+A decision is applied before the names it was about change again. Whoever proposes a change to names holds them still until it knows.
 
 ```mermaid
 flowchart TD
     A["A file without a site arrives at a name"] --> B{"Which sites left this name, and had<br/>no removal, rename or save<br/>admitted since?"}
     B -->|None| N["New file, no identity yet"]
-    B -->|One or more| D{"Did somebody ask<br/>for a new identity?"}
-    D -->|Yes| N
-    D -->|No| E["This file has the site that left last.<br/>The file that had it, if it is still there,<br/>is a new file derived from it"]
+    B -->|One or more| E["This file has the site that left last.<br/>The file that had it, if it is still there,<br/>is a new file derived from it"]
+    E -.->|"Somebody asks for<br/>a new identity"| N
 ```
 
 What it gives for the sequences the owner named, and a few more:
@@ -80,6 +81,16 @@ What it gives for the sequences the owner named, and a few more:
 **Why the name wins the ambiguous case.** When Vim saves, both files exist: the original under `x~` and the new one under `x`. The save of the new one is decided at its `fsync` or `close()`, before Vim removes the other. At that moment nothing tells Vim from a person who moved a file away and began an unrelated one. If the moved file kept the site, every save in Vim would begin a new history, and two people who use Vim would never hear that they overwrote each other.
 
 **What that costs.** The person who did mean two documents gets the old history under the new `foo`, and `bar` starts again with only a note of where it came from. A save makes that permanent. So the workspace's report names every file whose identity this rule decided, and a new identity can be asked for. It has to be asked for before the save.
+
+**What asking for a new identity does.** The answer is as if the file had been new when it arrived, and every other file is what it would be then:
+
+- No site returns to that name any more, unless one goes there and leaves again. So the next save of the new document, by any editor, leaves it a new document.
+- So the site goes back to the file it was taken from, and a site that was moved along goes back too. The model does this by making the same calls again with that file new, and not by undoing steps.
+- When the site had returned to that name several times in a row, as when the new document was itself saved by an editor, all those files count as new. If that would leave the site with no file, only the last one does.
+- What was admitted is not reconsidered. A file that has its site by an admission can still be declared new, and then the site is removed here. So is one that cannot go back without changing what an admission was about.
+- It reads every call the workspace ever made, so it costs more in an old workspace. Nothing else does.
+
+**What the note of origin is.** It belongs to the file object. A program that saves `bar` by replacing it leaves a file with no note. The list of what happened to the names still has it.
 
 **What can never happen** is one site on two files. Each step of the rule moves a site and none copies it.
 
@@ -120,9 +131,9 @@ An open of a file that lost its site keeps working on its own bytes. They are no
 
 | ID | Invariant | Asserted by |
 | --- | --- | --- |
-| NS-01 | No sequence of calls leaves one site on two files | Planned: #95 |
-| NS-02 | A common editor's save of an existing file is a revision of its site, and is refused on a stale basis | Planned: #95, #97 |
-| NS-03 | A file made under a name whose removal was admitted has no site until it is proposed | Planned: #95, #101 |
+| NS-01 | No sequence of calls leaves one site on two files | `no_sequence_of_calls_leaves_one_site_on_two_files`, in the model |
+| NS-02 | A common editor's save of an existing file is a revision of its site, and is refused on a stale basis | In the model: `a_save_in_vim_leaves_the_site_with_the_new_file_under_the_name`, `sed_leaves_the_site_with_the_file_it_renamed_over_the_name`, `a_file_removed_and_made_again_has_the_site`. On a mount, planned: #97 |
+| NS-03 | A file made under a name whose removal was admitted has no site until it is proposed | `a_file_made_after_an_admitted_removal_is_new`, in the model. On a mount, planned: #101 |
 | NS-04 | A new file is never proposed by a `close()`, an `fsync()` or a rename to a free name | Planned: #90, #96, #100 |
 | NS-05 | A refused replacement or rename has a readable record before its caller is answered, and never fails for want of room after its bytes were accepted | Planned: #90, #97, #102 |
 | NS-06 | Every name a workspace has not saved is in its report | Planned: #98 |
@@ -132,7 +143,7 @@ An open of a file that lost its site keeps working on its own bytes. They are no
 
 | Part | Task |
 | --- | --- |
-| The rule, as a model without a mount | #95 |
+| The rule, as a model without a mount | #95. Built: `WorkspaceNames` in `crates/warp-drive-core/src/names.rs`. No mount uses it yet |
 | Create and remove, privately | #90 |
 | Rename, privately | #96 |
 | Save by replacement | #97 |
@@ -152,8 +163,12 @@ The owner asked for the ambiguous case to be defined. These are the answers of t
 - A site that is back at its admitted name has nothing pending, and a new file elsewhere cannot take it from there.
 - "A name the site has left" includes a name that was only ever given in the workspace. The admitted name alone would make a file that is renamed and then saved in Vim lose its site.
 
+- A new identity makes the name free of every site that left it. Marking only the file would let the next save undo the answer, because an editor's save makes another file.
+- `mv foo bar`, a new `foo`, `mv foo baz`, another new `foo`, and that one is declared new: `bar` gets the site and not `baz`. An editor that keeps a backup makes the same calls.
+
 ## Not settled
 
+- Two documents that swapped names cannot be saved one rename at a time, because each rename needs the other's name to be free. A third name in between works. Doing it in one step waits for a proposal of several changes.
 - Modes, directories and symbolic links in Echo: flyingrobots/echo#1770.
 - Whether derivation is ever admitted, or stays in the workspace's evidence.
 - Which paths besides `.git` stay local by default. The owner said that deserves separate consideration.
