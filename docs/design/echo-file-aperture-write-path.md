@@ -87,6 +87,19 @@ Each row of the fourth table is part of the owner's third ruling of 2026-12-22, 
 | A forgotten operation is never evaluated afresh merely because its record expired. When the original decision cannot be established the answer is `OutcomeUnknown`. Ruled in flyingrobots/echo#1756. | [Identifiers](#identifiers), [Not settled](#not-settled) |
 | A site's binding is versioned and has a witnessed lifetime. Replacing a file or upgrading its identity is an explicit transition that invalidates the bases it affects. Two names share a site only on demonstrated coherent content authority. Ruled in flyingrobots/echo#1760. | [Identity](#identity) |
 
+Each row of the fifth table is part of the owner's fourth ruling of 2026-12-22, on what a production mount promises. It was made in flyingrobots/warp-drive#72, which has its full text, on the evidence of the [speculation research](../research/speculation-scope.md).
+
+| Ruling | Applied in |
+| --- | --- |
+| A change is private to a workspace. A read-only committed view stands beside the workspaces. A workspace is an environment that cooperating processes share. It is not by itself a worldline, a Kitten or an authority boundary. | [Workspaces](#workspaces) |
+| Content admitted elsewhere appears in the committed view. A workspace takes it in through an explicit refresh. A successful save advances the basis of the file it saved. Unsaved changes keep their bytes and their original basis. Nothing is rebased silently. | [Workspaces](#workspaces) |
+| A workspace is selected explicitly. The identity of a workspace, the identity of a Kitten, delegated authority, causal coordinate and target worldline are independent of each other. Several Kittens may take part in one worldline. | [Workspaces](#workspaces) |
+| A proposal is one file at first. The recovery guarantees hold, and a partly settled workspace is reported as one. Creation, atomic replacement, rename and removal are investigated before the complete production workspace is built. | [Workspaces](#workspaces) |
+| The experimental mounts must refuse file leases honestly. They do not yet: a lease is still granted and excludes nobody. | flyingrobots/warp-drive#84 |
+| Forking is an explicit semantic operation, and copy-on-write is an optimization. Ordinary filesystem activity never forks a worldline by implication. Historical recordings stay immutable. | WP-29 under [Invariants](#invariants) |
+| A speculative effect must not disturb an established reading outside its declared speculative scope. This amends the ruling on flyingrobots/warp-drive#29. | WP-28 under [Invariants](#invariants) |
+| Writing under `--writable` stays off until conformance is demonstrated. | flyingrobots/warp-drive#91, then flyingrobots/warp-drive#73 |
+
 ## What was measured
 
 The witness binds the types of `echo-file-aperture` to a real Echo runtime. Each file site is a typed atom on its own node in one worldline. A projection keeps the evaluation basis Echo named at that read. A proposal is Echo's fixed compare-and-set Action submitted on that kept basis. The binding compares nothing itself.
@@ -514,6 +527,50 @@ The task had to settle five things this record left to it.
 
 Two differences from the staging mount are worth stating. After a save, the bytes a staged handle's private mapping and `copy_file_range` give are the ones it last saved, no longer the ones it opened. And the lock on a mount's table of sessions is not held while the aperture decides. Each session has its own, which is held, so the table makes a write on a handle wait for that handle's save and for no other's. `a_save_that_waits_for_its_decision_holds_up_no_other_handle` asserts that for the table. It is not yet true of a mount. `fuser` serves one call at a time unless it is given more threads, and the in-memory aperture is behind one lock. Both have to change before a slow decision holds up only its own handle.
 
+### Workspaces
+
+Nothing in this section is built. It says what the ruling in flyingrobots/warp-drive#72 asks for, and which task builds each part.
+
+**The unit of speculation is the workspace.** A workspace is a named directory over the content files. Inside it each file has one kernel node, so the processes that work there share unsaved changes as they would in any directory. Beside the workspaces is a committed view that nobody can write to. It shows what Echo has admitted.
+
+**What moves a file's basis.** A workspace holds a basis for each file. Two things move it: a save of that file from that workspace that Echo admits, and a refresh that somebody asked for. A refresh moves only files with nothing unsaved. A file with an unsaved change keeps its bytes and its original basis, the refresh reports it, and its next save is refused if the admitted file has moved. No other event moves a basis.
+
+**Identities that stay apart.** The mount knows a workspace by its name. It does not derive a worldline, a Kitten, an authority or a coordinate from that name, and does not derive the name from any of them. Two workspaces can propose to one worldline, and making a workspace forks nothing.
+
+**What a program is promised.** The first two columns of evidence come from the [research](../research/speculation-scope.md), on a filesystem built for it. flyingrobots/warp-drive#91 has to show each row on the mount before `--writable` saves anything.
+
+| Guarantee | Inside a workspace | Between workspaces, and in the committed view | Measured |
+| --- | --- | --- | --- |
+| Isolation of an unsaved change | None. Every open sees it, and a truncation can end a process that has the file mapped | Complete | Yes |
+| Inode number | One for a file | A different one in each workspace | Yes |
+| `flock()` and `fcntl()` locks | Exclude, independently of each other | Do not exclude: these are different files | Yes |
+| Waiting for a lock | Works | Does not apply | Yes |
+| File leases | The kernel's own. A competing open waits for the holder | A lease covers the file it was taken on. In the committed view a new version does not tell the holder, as when an ordinary file is replaced by `rename()` | Yes |
+| Path of an open descriptor in `/proc` | Valid | In the committed view, reads as deleted once a newer version has the name | In a workspace |
+| Page cache and shared `mmap` | Shared between the processes of the workspace | Separate. A mapping in the committed view keeps the version it opened | Yes |
+| `copy_file_range` from a file with unsaved changes | Copies the unsaved bytes | Does not apply | No |
+| Modification times | Ordinary | The host's time at admission, marked as the host's. Nothing in Echo reads it | No |
+| `truncate()` on a path | A change like any other | Refused in the committed view | No |
+
+No program is told that it holds a lock or a lease on a file that excludes nobody from that file.
+
+**What sharing costs.** Echo sees one proposer for a workspace, so two writers who share one can overwrite each other and no conflict is reported. Writers who need to be kept apart need workspaces of their own.
+
+**One file for each proposal.** A set of changes can therefore settle in part. The workspace reports which of its files were admitted, refused, undecided or never proposed, and names the recovery record of each one that was refused or is undecided.
+
+| Part | Task |
+| --- | --- |
+| What creating, replacing, renaming and removing a file would propose | flyingrobots/warp-drive#85 |
+| Named workspaces over existing files | flyingrobots/warp-drive#86 |
+| The committed view | flyingrobots/warp-drive#87 |
+| Refresh | flyingrobots/warp-drive#88 |
+| The report of a partly settled workspace | flyingrobots/warp-drive#89 |
+| Creating, replacing, renaming and removing files | flyingrobots/warp-drive#90 |
+| Demonstrated conformance | flyingrobots/warp-drive#91 |
+| Saving under `--writable`, over the Echo runtime | flyingrobots/warp-drive#73 |
+
+Still to be designed in flyingrobots/warp-drive#86: which `close()` proposes when several processes have one file open, and what the others see when that proposal is refused.
+
 ## What changes in G4a
 
 | G4a record | Outcome |
@@ -544,11 +601,11 @@ The owner's blocker list for G4b, from the August comment on #21, stands as foll
 
 | Blocker | State |
 | --- | --- |
-| #20 (G4a) | Open. |
+| #20 (G4a) | Passed on 2026-12-22. |
 | Echo-side file-intent artifact, handler and runtime binding | The handler exists: the fixed compare-and-set. The artifact is the contract, which is being revised. The binding is prototyped in the witness and has no Echo-owned home yet. |
 | Recovery of obstructed proposals | New. Required by the owner on 2026-12-21. |
 | [#30](https://github.com/flyingrobots/warp-drive/issues/30) (durable persistence) | Echo's filesystem log works. Reopening rebuilds the same genesis and replays the log, so the mount must build an identical genesis on every start. Ruled on 2026-12-22: an explicit state directory, initialized deliberately, checked for compatibility, owned by one runtime, and never reinitialized silently. That ties #30 to [#6](https://github.com/flyingrobots/warp-drive/issues/6). |
-| [#29](https://github.com/flyingrobots/warp-drive/issues/29) (mount consistency) | Ruled on 2026-12-22: a live namespace, with each open a coherent reading. Built for file opens in #41. Coherent directory enumeration, and a tree that changes while the mount runs, remain. |
+| [#29](https://github.com/flyingrobots/warp-drive/issues/29) (mount consistency) | Ruled on 2026-12-22: a live namespace, with each open a coherent reading. Built for file opens in #41. Amended the same day: in a workspace the reading belongs to the workspace and moves by refresh. It no longer blocks G4b. What remains of it is coherent directory enumeration, flyingrobots/warp-drive#74, which matters once a tree changes while the mount runs. That waits for flyingrobots/warp-drive#22 and belongs to the production milestone. |
 
 Issues #21 and #30 describe "another process advancing the worldline". One live host owns a log, so the second writer is another handle or another process saving through the same mount.
 
@@ -586,7 +643,10 @@ Each rule the write path must keep, and the assertion that checks it. "Echo" nam
 | WP-24 | An uncertain outcome is never reported as a refusal. When the retry of a submission that ended with no decision is answered with an obstruction, the call returns `EIO` and not the obstruction's errno, the handle takes no new change, nothing more is sent for it, and its receipt and its recovery record say the outcome is unknown. | Session: `crates/warp-drive-fuse/src/staging_save_tests.rs`, `a_stale_answer_to_a_retry_leaves_the_outcome_unknown` and `any_obstruction_of_a_retry_leaves_the_outcome_unknown`. Receipt: `an_obstructed_retry_is_not_receipted_as_a_refusal` in the same file. The recovery task ([#46](https://github.com/flyingrobots/warp-drive/issues/46)) asserts its half over the same aperture. | Asserted for the session and the receipt, without a mount. The record is planned. |
 | WP-25 | Only an obstruction for a stale basis ends a handle. After an obstruction of another kind, answered to a submission that was not the retry of an uncertain one, the handle still reads its staged bytes, a `flush()` or `fsync()` with nothing new staged submits nothing and returns that kind's errno, and a change staged afterwards is submitted as a new operation. An obstruction answered to the retry of an uncertain submission is WP-24's case and not this one. | Session: `crates/warp-drive-fuse/src/staging_save_tests.rs`, `another_obstruction_keeps_the_session_and_what_it_staged`. | Asserted, without a mount. |
 | WP-26 | Bytes staged on one `open()` are read by that open and its duplicated descriptors only. Every other open reads the file's saved content until a decision commits them, through `read()` and through a mapping, and after a failed `write()`, truncation or synchronization the session holds exactly what it held before. | Mount: `crates/warp-drive-fuse/tests/staging.rs`. Two independent opens: `two_opens_each_read_back_their_own_bytes_and_neither_reads_the_others` and `a_handle_reads_back_what_it_wrote_and_every_other_open_reads_the_saved_bytes`. A duplicated descriptor: `a_duplicated_descriptor_shares_the_session_of_its_original`. A mapping: `a_private_mapping_of_any_open_holds_the_saved_bytes` and `a_shared_mapping_is_refused_as_no_such_device`. A failed change: `a_write_past_the_limit_is_refused_and_changes_nothing`, `an_ftruncate_past_the_limit_is_refused_and_changes_nothing` and `fsync_of_a_staged_handle_fails_and_keeps_what_it_staged`. Kernel: `crates/warp-drive-fuse/tests/kernel_probe.rs` asserts what the kernel does to a filesystem that keeps bytes for each handle, and that the five rules under [Staging before admission](#staging-before-admission) answer it. | Mount asserted, behind the experimental capability and one call at a time, for bytes that are never committed. For bytes that are, and for bytes that are refused: `a_refused_change_is_never_read_by_anyone_else`. By the third ruling a commit is read by new opens and by the writer, and an open that existed keeps its reading: `an_open_made_before_a_save_keeps_what_it_read`. Kernel asserted, on a probe filesystem. |
-| WP-27 | A staged change does not invalidate another process's existing mapping of committed content. | Mount: `a_staged_truncation_to_nothing_leaves_another_process_its_mapping`, `a_staged_truncation_leaves_a_process_that_reopened_the_descriptor_its_mapping`. Probe, for why: `a_node_for_each_open_keeps_every_guarantee_at_once` and `a_shared_node_ends_the_process_unless_the_mount_guards_it`. | Kept on the staging mount, and on the mount that saves, which stages through the same code. There a committed truncation does not end a mapping either: `an_open_made_before_a_save_keeps_what_it_read`. |
+| WP-27 | A staged change does not invalidate another process's existing mapping of committed content. | Mount: `a_staged_truncation_to_nothing_leaves_another_process_its_mapping`, `a_staged_truncation_leaves_a_process_that_reopened_the_descriptor_its_mapping`. Probe, for why: `a_node_for_each_open_keeps_every_guarantee_at_once` and `a_shared_node_ends_the_process_unless_the_mount_guards_it`. | Kept on the staging mount, and on the mount that saves, which stages through the same code. There a committed truncation does not end a mapping either: `an_open_made_before_a_save_keeps_what_it_read`. In a workspace the unrelated reader is one outside it, by WP-28. |
+| WP-28 | A speculative effect does not disturb an established reading outside its declared speculative scope. The scope is one `open()` on the experimental mounts and the workspace on a production mount. | For an open: the tests of WP-26 and WP-27. For a workspace: planned, flyingrobots/warp-drive#86 and flyingrobots/warp-drive#87. | Kept on the experimental mounts. Nothing has a workspace yet. |
+| WP-29 | Ordinary filesystem activity never forks a worldline. A fork is an explicit operation, and a recording of the past is never changed. | Planned: flyingrobots/warp-drive#86. | No code here forks a worldline. No test says so. |
+| WP-30 | The basis of a staged change moves only when its own proposal is admitted. A refresh leaves a staged change and its basis as they are. | Planned: flyingrobots/warp-drive#88. For an open today: the gate `g4a`, whose second writer keeps its basis past the first one's save and is refused for it. | An open's basis is fixed when it opens and moves only with its own save. Refresh does not exist. |
 
 ## Ambyte
 
@@ -608,10 +668,11 @@ That amendment and the retry rule leave two things the admission task needs a ru
 - **Which obstructions are terminal and which may be retried.** A stale basis is terminal, by ruling. For unknown basis, footprint conflict, policy denial, missing evidence and unresolved site, nothing is established. Each kind's rule is fixed by the task that first produces it, with the owner's ruling where the answer is a policy and not a fact. Until then the default under [Choices made here](#choices-made-here) applies.
 - **What reconciles an uncertain outcome once the aperture has forgotten it.** The rule is settled, in flyingrobots/echo#1756: the aperture returns the original decision when it can establish it and `OutcomeUnknown` when it cannot, and it never evaluates a forgotten operation afresh. How it tells a forgotten operation from a new one is under investigation there. Until that is built an unresolved handle stays unresolved, and its record carries the operation ID so that the outcome can be looked up when something can answer.
 - **Whether readers keep the page cache on a mount that saves.** A staging mount gives every open direct I/O, which is this record's choice under [Staging before admission](#staging-before-admission). Direct I/O on the writing open alone kept every `read()` apart in every sequence the probe ran, and would give readers the page cache and shared `mmap` back. With saved bytes for every read that names no lock owner, that cache could hold no staged byte. What the alternative lacks is evidence about lengths under racing calls. The first save kept the cost. A production mount decides it with that evidence.
-- **Whether a production mount gives each open a node of its own.** The volatile experimental mount does, by ruling. Production is a decision of its own, with an investigation before it. If it does not, `fstat` misreports a staged handle on a kernel that names no handle, and a staged truncation has to be refused to keep WP-27. If it does, the questions left are the ones the topic lists under [Locks](../topics/fuse-method-surface/README.md#locks) and [What is still asked of `fuser`](../topics/fuse-method-surface/README.md#what-is-still-asked-of-fuser).
-- **What `copy_file_range` from a staged handle copies on a production mount.** On both experimental mounts it copies the bytes the handle opened or last saved, with no error, while a `read()` of the same handle returns what it staged. The owner ruled on 2026-12-22 that this stays visible as an unresolved consistency concern for the production write path. A private mapping of the handle's own descriptor has the same difference. Nothing was tried against either.
+- **What a refusal does to the neighbours in a workspace.** One process saves a file that another has open in the same workspace, and Echo refuses. Whether the other's next save is refused too, and what a descriptor that nobody told reads, is designed in flyingrobots/warp-drive#86.
+- **How a file is refreshed while it is open or mapped.** To leave it behind and report it is the safe answer. flyingrobots/warp-drive#88 decides.
+- **What `copy_file_range` from a staged handle copies.** A workspace keeps one node for a file, and there the copy should be of the unsaved bytes, which flyingrobots/warp-drive#91 has to show. On both experimental mounts it copies the bytes the handle opened or last saved, with no error, while a `read()` of the same handle returns what it staged. The owner ruled on 2026-12-22 that this stays visible as an unresolved consistency concern for the production write path. A private mapping of the handle's own descriptor has the same difference. Nothing was tried against either.
 - **Recovery's retention.** How long a kept proposal lives, what bounds the space, and whether Echo should hold refused proposals as history. The investigation under [Recovery](#recovery) reported on 2026-12-22, in [the recovery topic](../topics/write-path-recovery/README.md). It found that a bound forces a choice between refusing new saves and dropping old records. The owner ruled on 2026-12-22: refuse, with capacity reserved before a change is accepted, and release only at unmount while records are volatile. What is still open is whether Echo should hold refused proposals as history, and how a durable record is released, for which the owner prefers a management command.
-- **Create, unlink and rename.** Echo has a create-if-absent operation. Nothing here tests it.
+- **Create, unlink and rename.** What each would propose, and what Echo lacks for each, is in [the research page](../research/namespace-operations.md) of #85. Nothing is decided or built.
 - **Time in provenance.** Whether a kept proposal records when it was made. The membrane can read a clock, and Echo's deterministic paths may not. [The recovery topic](../topics/write-path-recovery/README.md#time) recommended a wall-clock time kept as host evidence and never used for ordering, and the owner approved it on 2026-12-22 as an optional field. This entry stays here only until the recovery task builds it.
 
 ## Not verified
