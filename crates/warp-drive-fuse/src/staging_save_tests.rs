@@ -1086,6 +1086,27 @@ fn a_refusal_is_not_acknowledged_before_its_record_is_kept() {
     assert_eq!(ids.finished_through(), 2);
 }
 
+/// A refusal whose record could not be made is not acknowledged. The mount
+/// reserves room before it takes a change, so only a fault of its own gets
+/// here, and the change is made behind the reservation's back.
+#[test]
+fn a_refusal_without_a_record_is_not_acknowledged() {
+    let refused = FileObstructionReason::PolicyDenied;
+    let aperture = Scripted::answering(&[Answer::Obstruct(refused)]);
+    let (recovery, ids) = (records(4), ids());
+    let session = aperture.as_ref().and_then(Scripted::open);
+    assert!(session.is_some());
+    let (Some(aperture), Some(mut session)) = (aperture, session) else {
+        return;
+    };
+    assert_eq!(session.write(Placement::At(0), b"NO ROOM"), Ok(()));
+
+    let answer = saved_by(&recovery, &mut session, &ids, &aperture, WriteCall::Fsync);
+
+    assert_eq!(answer, (Err(SaveError::Refused(refused)), None));
+    assert_eq!(ids.finished_through(), 0);
+}
+
 /// One handle's outcome is unknown while others go on saving. Nothing at or
 /// after its operation is acknowledged, so the aperture can still answer it.
 /// Once the window is full no save is proposed, nothing is lost, and
