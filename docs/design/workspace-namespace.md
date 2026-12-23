@@ -79,7 +79,7 @@ What it gives for the sequences the owner named, and a few more:
 
 **Why the name wins the ambiguous case.** When Vim saves, both files exist: the original under `x~` and the new one under `x`. The save of the new one is decided at its `fsync` or `close()`, before Vim removes the other. At that moment nothing tells Vim from a person who moved a file away and began an unrelated one. If the moved file kept the site, every save in Vim would begin a new history, and two people who use Vim would never hear that they overwrote each other.
 
-**What that costs.** The person who did mean two documents gets the old history under the new `foo`, and `bar` starts again with only a note of where it came from. A save makes that permanent. So the workspace's report names every file whose identity this rule decided, and a new identity can be asked for. It has to be asked for before the save.
+**What that costs.** The person who did mean two documents gets the old history under the new `foo`, and `bar` starts again with only a note of where it came from. A save makes that permanent. So the workspace's report names every file whose identity this rule decided, and a new identity can be asked for. Then the file that had the site before gets it back. It has to be asked for before the save: afterwards the site is not given back, and counts as removed here.
 
 **What can never happen** is one site on two files. Each step of the rule moves a site and none copies it.
 
@@ -120,9 +120,9 @@ An open of a file that lost its site keeps working on its own bytes. They are no
 
 | ID | Invariant | Asserted by |
 | --- | --- | --- |
-| NS-01 | No sequence of calls leaves one site on two files | Planned: #95 |
-| NS-02 | A common editor's save of an existing file is a revision of its site, and is refused on a stale basis | Planned: #95, #97 |
-| NS-03 | A file made under a name whose removal was admitted has no site until it is proposed | Planned: #95, #101 |
+| NS-01 | No sequence of calls leaves one site on two files | `no_sequence_of_calls_leaves_one_site_on_two_files`, in the model |
+| NS-02 | A common editor's save of an existing file is a revision of its site, and is refused on a stale basis | In the model: `a_save_in_vim_leaves_the_site_with_the_new_file_under_the_name`, `sed_leaves_the_site_with_the_file_it_renamed_over_the_name`, `a_file_removed_and_made_again_has_the_site`. On a mount, planned: #97 |
+| NS-03 | A file made under a name whose removal was admitted has no site until it is proposed | `a_file_made_after_an_admitted_removal_is_new`, in the model. On a mount, planned: #101 |
 | NS-04 | A new file is never proposed by a `close()`, an `fsync()` or a rename to a free name | Planned: #90, #96, #100 |
 | NS-05 | A refused replacement or rename has a readable record before its caller is answered, and never fails for want of room after its bytes were accepted | Planned: #90, #97, #102 |
 | NS-06 | Every name a workspace has not saved is in its report | Planned: #98 |
@@ -132,7 +132,7 @@ An open of a file that lost its site keeps working on its own bytes. They are no
 
 | Part | Task |
 | --- | --- |
-| The rule, as a model without a mount | #95 |
+| The rule, as a model without a mount | #95. Built: `WorkspaceNames` in `crates/warp-drive-core/src/names.rs`. No mount uses it yet |
 | Create and remove, privately | #90 |
 | Rename, privately | #96 |
 | Save by replacement | #97 |

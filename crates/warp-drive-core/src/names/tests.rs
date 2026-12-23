@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: Apache-2.0
+// © James Ross Ω FLYING•ROBOTS <https://github.com/flyingrobots>
+
+//! The sequences of `docs/design/workspace-namespace.md`, one test for each
+//! row that decides something, and a search for a sequence that breaks the
+//! invariants.
+
+use super::{NameError, NameEvent, WorkspaceNames};
+
+type Names = WorkspaceNames<&'static str, char>;
+type TestResult = Result<(), NameError>;
+
+/// `X` is the document admitted as `x`, `B` the one admitted as `b`.
+fn admitted() -> Names {
+    WorkspaceNames::new([("x", 'X'), ("b", 'B')])
+}
+
+/// The site at each of `names`.
+fn sites<const K: usize>(names: &Names, at: [&'static str; K]) -> [Option<char>; K] {
+    at.map(|name| names.site_at(&name).copied())
+}
+
+/// What Vim does to save `name` with its default settings on Linux: the
+/// original is moved to `backup`, and a new file is written.
+fn vim_writes(names: &mut Names, name: &'static str, backup: &'static str) -> TestResult {
+    names.rename(&name, backup)?;
+    names.create(name)?;
+    Ok(())
+}
+
+/// Golden: Vim's save. The new file is the document before Vim removes the
+/// backup, because that is when its content is proposed.
+#[test]
+fn a_save_in_vim_leaves_the_site_with_the_new_file_under_the_name() -> TestResult {
+    let mut names = admitted();
+    let original = names.file_at(&"x");
+    vim_writes(&mut names, "x", "x~")?;
+    assert_eq!(sites(&names, ["x", "x~"]), [Some('X'), None]);
+    assert_eq!(names.derived_from(&"x~"), Some(&'X'));
+    assert_ne!(names.file_at(&"x"), original);
+    assert_eq!(names.file_at(&"x~"), original);
+
+    names.save_admitted(&"x")?;
+    names.remove(&"x~")?;
+    assert_eq!(sites(&names, ["x", "x~"]), [Some('X'), None]);
+    // The next save goes the same way.
+    vim_writes(&mut names, "x", "x~")?;
+    assert_eq!(sites(&names, ["x", "x~"]), [Some('X'), None]);
+    Ok(())
+}
+
+/// Edge: the backup's name is an admitted file's. Each name keeps its own
+/// site, whatever object is under it.
+#[test]
+fn a_backup_over_an_admitted_file_leaves_each_name_its_site() -> TestResult {
+    let mut names = admitted();
+    vim_writes(&mut names, "x", "b")?;
+    assert_eq!(sites(&names, ["x", "b"]), [Some('X'), Some('B')]);
+    assert_eq!(names.derived_from(&"b"), None);
+    Ok(())
+}
+
+/// Golden: `sed -i` and `sed -i.bak`. The temporary file has no site until it
+/// is renamed over the document.
+#[test]
+fn sed_leaves_the_site_with_the_file_it_renamed_over_the_name() -> TestResult {
+    for backup in [None, Some("x.bak")] {
+        let mut names = admitted();
+        let temporary = names.create("sedA")?;
+        assert_eq!(sites(&names, ["x", "sedA"]), [Some('X'), None]);
+        if let Some(backup) = backup {
+            names.rename(&"x", backup)?;
+        }
+        names.rename(&"sedA", "x")?;
+        assert_eq!(names.file_at(&"x"), Some(temporary));
+        assert_eq!(
+            sites(&names, ["x", "sedA", "x.bak"]),
+            [Some('X'), None, None]
+        );
+    }
+    Ok(())
+}
+
+/// Golden: `git checkout`, which removes the file and makes it again.
+#[test]
+fn a_file_removed_and_made_again_has_the_site() -> TestResult {
+    let mut names = admitted();
+    names.remove(&"x")?;
+    assert_eq!(names.site_at(&"x"), None);
+    names.create("x")?;
+    assert_eq!(names.site_at(&"x"), Some(&'X'));
+    Ok(())
+}
+
+/// Golden: an ordinary rename takes the site along, and so does one over
+/// another document.
+#[test]
+fn a_rename_takes_the_site_along() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"x", "y")?;
+    assert_eq!(sites(&names, ["x", "y"]), [None, Some('X')]);
+    names.rename(&"y", "b")?;
+    assert_eq!(sites(&names, ["y", "b"]), [None, Some('X')]);
+    Ok(())
+}
+
+/// Edge: two documents swap names. Neither is new.
+#[test]
+fn two_files_that_swap_names_each_keep_their_site() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"x", "t")?;
+    names.rename(&"b", "x")?;
+    names.rename(&"t", "b")?;
+    assert_eq!(sites(&names, ["x", "b"]), [Some('B'), Some('X')]);
+    Ok(())
+}
+
+/// A removal that was admitted ended the site. A file made afterwards is new.
+#[test]
+fn a_file_made_after_an_admitted_removal_is_new() -> TestResult {
+    let mut names = admitted();
+    assert_eq!(names.removal_admitted(&'X'), Err(NameError::NotRemoved));
+    names.remove(&"x")?;
+    names.removal_admitted(&'X')?;
+    names.create("x")?;
+    assert_eq!(names.site_at(&"x"), None);
+    assert_eq!(names.derived_from(&"x"), None);
+    assert_eq!(names.save_admitted(&"x"), Err(NameError::NoSite));
+    Ok(())
+}
+
+/// A rename that was admitted frees the old name.
+#[test]
+fn a_file_made_after_an_admitted_rename_is_new() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"x", "y")?;
+    names.rename_admitted(&"y")?;
+    names.create("x")?;
+    assert_eq!(sites(&names, ["x", "y"]), [None, Some('X')]);
+    // `y` is the admitted name now, so a save by replacement works there.
+    vim_writes(&mut names, "y", "y~")?;
+    assert_eq!(sites(&names, ["x", "y", "y~"]), [None, Some('X'), None]);
+    Ok(())
+}
+
+/// The ambiguous case. The original was renamed, a new file took its name,
+/// and both are there. The name wins, and the original is a new file that
+/// says where it came from.
+#[test]
+fn when_the_original_and_its_replacement_both_survive_the_name_wins() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"x", "y")?;
+    names.create("x")?;
+    assert_eq!(sites(&names, ["x", "y"]), [Some('X'), None]);
+    assert_eq!(names.derived_from(&"y"), Some(&'X'));
+    assert_eq!(
+        names.events().last(),
+        Some(&NameEvent::SiteReturned {
+            site: 'X',
+            name: "x",
+            from: Some("y"),
+        })
+    );
+    Ok(())
+}
+
+/// The ambiguous case after a save of the moved file. The history went on
+/// under the new name, so the new file under the old one is another document.
+#[test]
+fn a_moved_file_that_was_saved_keeps_the_site() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"x", "y")?;
+    names.save_admitted(&"y")?;
+    names.create("x")?;
+    assert_eq!(sites(&names, ["x", "y"]), [None, Some('X')]);
+    assert_eq!(names.derived_from(&"x"), None);
+    Ok(())
+}
+
+/// Edge: a file is renamed and then saved in Vim, under a name that was never
+/// admitted.
+#[test]
+fn a_save_in_vim_under_a_name_that_was_never_admitted_keeps_the_site() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"x", "y")?;
+    vim_writes(&mut names, "y", "y~")?;
+    assert_eq!(sites(&names, ["y", "y~"]), [Some('X'), None]);
+    Ok(())
+}
+
+/// Competing replacements: two files are put under the name in turn. The last
+/// one is the document, whether the first was replaced or moved away.
+#[test]
+fn of_two_replacements_the_last_has_the_site() -> TestResult {
+    for move_the_first_away in [false, true] {
+        let mut names = admitted();
+        names.create("one")?;
+        let last = names.create("two")?;
+        names.rename(&"one", "x")?;
+        if move_the_first_away {
+            names.rename(&"x", "first")?;
+        }
+        names.rename(&"two", "x")?;
+        assert_eq!(names.file_at(&"x"), Some(last));
+        assert_eq!(sites(&names, ["x", "first"]), [Some('X'), None]);
+    }
+    Ok(())
+}
+
+/// A name no site has left gives nothing to anybody.
+#[test]
+fn a_name_no_site_has_left_makes_no_document() -> TestResult {
+    let mut names = admitted();
+    names.create("n")?;
+    names.create("m")?;
+    names.rename(&"m", "n")?;
+    assert_eq!(names.site_at(&"n"), None);
+    assert_eq!(sites(&names, ["x", "b"]), [Some('X'), Some('B')]);
+    Ok(())
+}
+
+/// Two sites left one name. The one that left last returns, and the other
+/// keeps its file.
+#[test]
+fn of_two_sites_that_left_a_name_the_last_to_leave_returns() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"x", "t")?;
+    names.rename(&"b", "x")?;
+    names.rename(&"x", "q")?;
+    names.create("x")?;
+    assert_eq!(sites(&names, ["x", "q", "t"]), [Some('B'), None, Some('X')]);
+
+    // That site is spent here, and the next to arrive gets the other one.
+    names.save_admitted(&"x")?;
+    names.rename(&"x", "r")?;
+    names.save_admitted(&"r")?;
+    names.create("x")?;
+    assert_eq!(sites(&names, ["x", "r", "t"]), [Some('X'), Some('B'), None]);
+    Ok(())
+}
+
+/// A site that passed through a name and is home again stays there.
+#[test]
+fn a_site_back_at_its_admitted_name_is_not_called_away() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"x", "t")?;
+    names.rename(&"b", "x")?;
+    names.rename(&"x", "b")?;
+    names.create("x")?;
+    assert_eq!(sites(&names, ["x", "b", "t"]), [Some('X'), Some('B'), None]);
+    Ok(())
+}
+
+/// Somebody who meant two documents says so, and the original gets its site
+/// back. The new file never takes it, wherever it goes.
+#[test]
+fn a_file_declared_new_has_no_site_and_the_original_gets_it_back() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"x", "y")?;
+    names.create("x")?;
+    names.make_new(&"x")?;
+    assert_eq!(sites(&names, ["x", "y"]), [None, Some('X')]);
+    assert_eq!(names.derived_from(&"y"), None);
+
+    names.rename(&"x", "z")?;
+    names.rename(&"z", "x")?;
+    assert_eq!(sites(&names, ["x", "y"]), [None, Some('X')]);
+    Ok(())
+}
+
+/// Edge: the moved original is declared new. The replacement keeps the site,
+/// and the original no longer counts as made from it.
+#[test]
+fn an_original_declared_new_is_not_derived_from_anything() -> TestResult {
+    let mut names = admitted();
+    names.rename(&"x", "y")?;
+    names.create("x")?;
+    names.make_new(&"y")?;
+    assert_eq!(sites(&names, ["x", "y"]), [Some('X'), None]);
+    assert_eq!(names.derived_from(&"y"), None);
+    Ok(())
+}
+
+/// Edge: there is nobody to give the site back to. The site is then removed
+/// here, and not on some other file.
+#[test]
+fn a_file_declared_new_leaves_a_site_without_an_original_removed() -> TestResult {
+    let mut replaced = admitted();
+    vim_writes(&mut replaced, "x", "x~")?;
+    replaced.remove(&"x~")?;
+    let mut saved = admitted();
+    vim_writes(&mut saved, "x", "x~")?;
+    saved.save_admitted(&"x")?;
+    for mut names in [admitted(), replaced, saved] {
+        names.make_new(&"x")?;
+        assert_eq!(sites(&names, ["x", "x~"]), [None, None]);
+        names.removal_admitted(&'X')?;
+    }
+    Ok(())
+}
+
+/// A refused call changes nothing, and is not evidence of a change.
+#[test]
+fn a_refused_change_changes_nothing() {
+    let mut names = admitted();
+    assert_eq!(names.create("x"), Err(NameError::NameTaken));
+    assert_eq!(names.rename(&"no", "x"), Err(NameError::NoSuchFile));
+    assert_eq!(names.remove(&"no"), Err(NameError::NoSuchFile));
+    assert_eq!(names.make_new(&"no"), Err(NameError::NoSuchFile));
+    assert_eq!(names.rename(&"x", "x"), Ok(()));
+    assert_eq!(sites(&names, ["x", "b"]), [Some('X'), Some('B')]);
+    assert!(names.events().is_empty());
+}
+
+const NAMES: [&str; 4] = ["x", "b", "p", "q"];
+/// How many different calls [`call`] makes.
+const CALLS: usize = 4 * 9 + 2;
+
+/// Makes the call numbered `number`. One that is refused is a call too.
+fn call(names: &mut Names, number: usize) {
+    let _ = match number {
+        36 => names.removal_admitted(&'X'),
+        37 => names.removal_admitted(&'B'),
+        _ => {
+            let name = NAMES[number / 9];
+            match number % 9 {
+                0 => names.create(name).map(|_| ()),
+                1 => names.remove(&name),
+                2 => names.save_admitted(&name),
+                3 => names.rename_admitted(&name),
+                4 => names.make_new(&name),
+                to => names.rename(&name, NAMES[to - 5]),
+            }
+        }
+    };
+}
+
+/// NS-01, and what the model's own bookkeeping needs.
+fn assert_sound(names: &Names, calls: &[usize]) {
+    for (name, file) in &names.names {
+        assert_eq!(
+            names.files.get(file).map(|f| f.name),
+            Some(*name),
+            "{calls:?}"
+        );
+        let held: Vec<_> = names
+            .sites
+            .iter()
+            .filter(|(_, state)| state.file == Some(*file))
+            .map(|(site, _)| *site)
+            .collect();
+        assert!(held.len() <= 1, "{name} is {held:?} after {calls:?}");
+        // A file that is a document is not also derived from one.
+        assert!(
+            held.is_empty() || names.derived_from(name).is_none(),
+            "{name} after {calls:?}"
+        );
+    }
+    assert_eq!(names.names.len(), names.files.len(), "{calls:?}");
+    for (site, state) in &names.sites {
+        let on: Vec<_> = NAMES
+            .iter()
+            .filter(|name| names.site_at(name) == Some(site))
+            .collect();
+        assert!(on.len() <= 1, "{site} is on {on:?} after {calls:?}");
+        // A site has a file that is there, or none.
+        assert_eq!(on.is_empty(), state.file.is_none(), "{calls:?}");
+        // It has not left the name it is at.
+        assert!(
+            on.iter().all(|name| !state.left.contains_key(**name)),
+            "{calls:?}"
+        );
+    }
+}
+
+/// Stress: every sequence of three calls, and long generated ones. After each
+/// call no site is on two files and no file is two documents. The test ending
+/// is the evidence that the rule does.
+#[test]
+fn no_sequence_of_calls_leaves_one_site_on_two_files() {
+    for first in 0..CALLS {
+        for second in 0..CALLS {
+            for third in 0..CALLS {
+                let calls = [first, second, third];
+                let mut names = admitted();
+                for number in calls {
+                    call(&mut names, number);
+                }
+                assert_sound(&names, &calls);
+            }
+        }
+    }
+
+    // Xorshift, from a fixed start, so a failure can be repeated.
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    for _ in 0..2_000 {
+        let mut names = admitted();
+        let mut calls = Vec::new();
+        for _ in 0..40 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let number = usize::try_from(state % CALLS as u64).unwrap_or(0);
+            calls.push(number);
+            call(&mut names, number);
+            assert_sound(&names, &calls);
+        }
+    }
+}
